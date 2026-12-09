@@ -572,7 +572,7 @@ config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
     - 百分比大于等于 100：只显示速度那半句。
     - 分钟/页保留 1 位小数，小时保留 1 位小数，分钟取整。
 - `src/content/pace.js`：classic script，整个文件包在 IIFE 里，负责 DOM：
-  - 从 content.js 接收位置：content.js 的 `reportPosition` 在报告位置时额外派发 `document.dispatchEvent(new CustomEvent('dra:position', { detail: { bookKey, visiblePageIds } }))`，pace.js 监听这个事件，不再自己算可见页和书 key（避免和 content.js 的判定不一致）。派发要放在 `send(...)` 之前：扩展被重新加载、阅读页还没刷新时，`chrome.runtime` 调用会同步抛出 Extension context invalidated，放在后面会被一起跳过。
+  - 从 content.js 接收位置：不用 document 上的 DOM 事件，因为 document 和页面主世界共享，阅读页自己的脚本也能派发同名事件，伪造 bookKey 往 `chrome.storage.local` 写任意 key，也能污染速度统计。两个 content script 在同一个隔离世界里，共享 `globalThis`，页面脚本访问不到。pace.js 加载时注册 `globalThis.DraPaceSink = { onPosition(bookKey, visiblePageIds) }`；content.js 的 `reportPosition` 在 `send(...)` 之前调用 `globalThis.DraPaceSink && globalThis.DraPaceSink.onPosition(book.key, pos.visiblePageIds)`，外面包 try/catch，pace 出错不能影响 content.js 的上报。pace.js 不再自己算可见页和书 key（避免和 content.js 的判定不一致）。`onPosition` 对参数做校验：bookKey 必须是非空字符串且长度不超过 200，visiblePageIds 必须是字符串数组，不符合就忽略。
   - 找进度那行字：遍历 body 下的文本节点，找包含"当前阅读至"的文本节点，从它的父元素往上最多找 3 层，取第一个 textContent 匹配 `/当前阅读至\s*(\d+(?:\.\d+)?)\s*%/` 的元素作为宿主。缓存宿主，`isConnected` 为 false 时重新找。找不到时不显示，并在控制台打印一次 `[dra] 没找到"当前阅读至"`（只打一次，找到后再丢失时可以再打一次）。
   - 显示：在宿主元素末尾追加 `<span class="dra-pace">`，字体颜色继承宿主。宿主被阅读器重新渲染导致 span 丢失时重新追加。文字没变就不写 DOM。
   - 用一个 MutationObserver 观察 `document.body`（childList、characterData、subtree），去抖约 200ms，不要只观察宿主：阅读器更新百分比时可能整个替换宿主元素，挂在旧宿主上的观察器就失效了。回调里忽略只涉及 `.dra-pace` 自身的变动；之后检查宿主是否还连着、文字有没有变、span 还在不在，需要时重新找宿主、重新追加、刷新文字。
