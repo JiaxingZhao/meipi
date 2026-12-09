@@ -11,6 +11,7 @@ Chrome MV3 插件，用在得到网页版电子书阅读器上。插件给每个
 - 内容脚本读取阅读页 DOM（每个字是一个 svg text 节点），把页数据发给侧边栏。
 - 侧边栏按 offset 和版式信号把页数据切成段落，再调用 DeepSeek 分析，结果存进 `chrome.storage.local`。
 - 内容脚本读取结果，在正文 svg 上叠加高亮层，不修改任何文字节点。
+- 高亮规则：正文只划每段的关键句（模型挑出来的句子，一段里可以划多处），可跳过的段落变淡，段落类别（核心论点、论据、案例等）在侧边栏看；划线占比在调试 tab 看。
 - 只有侧边栏打开时才会分析（调用放在侧边栏页面里，避免 service worker 被回收打断长请求），这同时也控制了花费。
 
 ## 加载和验证步骤
@@ -42,6 +43,7 @@ src/content/content.js     classic script：读 DOM、上报、画高亮、导�
 src/content/content.css    高亮层样式
 src/lib/config.js          常量：阈值、标签、默认设置、存储 key
 src/lib/segment.js         页数据 -> 段落
+src/lib/units.js           段落 -> 句子级单元（提示词编号和划线的单位）
 src/lib/prompt.js          system prompt 与每轮 user 消息
 src/lib/validate.js        解析和校验模型返回的 json
 src/lib/deepseek.js        调用 API，重试、超时、错误
@@ -55,8 +57,8 @@ test/                      node --test
 所有数据都在 `chrome.storage.local`，key 如下：
 
 - `dra:v1:settings`：设置，API key 只存在这里。
-- `dra:v1:session:<书key>:<章节id>`：一章的对话历史、分析结果、失败次数、要点、批次日志、累计 usage。
-- `dra:v1:result:<书key>:<章节id>`：只含高亮需要的字段，供内容脚本读取。
+- `dra:v1:session:<书key>:<章节id>`：一章的对话历史、分析结果、失败次数、要点、批次日志、累计 usage，以及提示词版本号。提示词版本变了（比如从 v0.1 升到 v0.2），旧会话读取时会被丢弃，这一章重新分析。
+- `dra:v1:result:<书key>:<章节id>`：只含高亮需要的字段（范围、类别、是否可跳过、划线句的范围），供内容脚本读取。
 
 ## 已知待验证项
 
