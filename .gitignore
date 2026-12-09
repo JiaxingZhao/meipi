@@ -1,0 +1,5 @@
+# 书的正文样本，只留本地
+fixtures/
+node_modules/
+.DS_Store
+*.local

@@ -1,0 +1,387 @@
+# 得到读书助手 v0.1 实现方案
+
+## 1. 目标
+
+这是一个 Chrome MV3 插件，用在得到网页版电子书阅读器上。插件给每个段落标出它的作用，并给每个段落写一句概括。可以跳过的段落额外说明为什么可以跳。每章最后生成一份要点清单。读者靠这些放心跳过修饰、重复的内容，又不会漏掉信息。
+
+v0.1 要求在浏览器里能跑通完整流程：读页面、分段、调用 DeepSeek、侧边栏展示、正文高亮。分段规则目前是在没有真实样本的情况下写的，所以必须带调试视图和"导出样本"功能，后续用真实数据校准。
+
+## 2. 已核实的事实（不要按记忆改动）
+
+### 2.1 阅读器 DOM（用户在 DevTools 里看到的）
+
+- 阅读页在 `https://www.dedao.cn/` 下，具体路径和书 ID 参数还没确认。
+- 正文用 SVG 渲染。结构如下：
+
+```
+div.reader-book-wrapper
+  div.reader-book-svg
+    div.svg-wrapper            style="left: -606px;"  翻页时 left 变化，一屏两页，每页宽 303
+      div#cover.xhtml.book-chapter-wrapper          其他章节的容器是空的
+      div#Section13.xhtml.book-chapter-wrapper      当前章
+        div#Section13.xhtml-8426-9023               一个页块
+        div#Section13.xhtml-9517-10312
+        ...
+        div#Section13.xhtml-17164-19335  style="width: 303px; position: relative;"
+          div
+            <!--?xml ...-->
+            svg  width="303" height="1289"
+              style
+              image  x y width height offset="17164" href="https://....jpg"
+              text   x="40.000000" y="220.000000" width="20.000000" top="203.000000" height="22.000000"
+                     style="font-size:20px;fill:rgb(0, 0, 0);font-family:'FZFangSong-Z02';"
+                     offset="17240" len="3">▲</text>
+              text ... offset="17243" len="3">图</text>
+              text ... offset="17246" len="1">5</text>
+```
+
+- 每个字是一个 `<text>`，文字内容就是这个字。
+- `offset`/`len`：中文是 3，ASCII 是 1，所以 offset 应该是该字在章节源文件里的 UTF-8 字节位置。两个相邻字之间 offset 不连续，说明中间有 HTML 标签。
+- 页块 id 的格式是 `<章节id>-<起始偏移>-<页底像素>`，正则写成 `^(.+?\.x?html)-(\d+)-(\d+)$`。页底像素是页高（svg height，1289）的整数倍，所以 `页序号 = round(页底像素 / 页高) - 1`，第一页的序号是 0。
+- DOM 里只保留当前章附近的约 9 页，翻页时会增删页块，是一个滑动窗口。页面接口一次返回 4 页，返回内容是加密的。插件只读 DOM，不调用这个接口，也不解密。
+- 章节容器带 `user-select: none`，但这不影响内容脚本读取。
+- 用户装了 Relingo 插件，它会改这些页块，比如加 `data-relingo-block="true"`。插件必须忽略 Relingo 造成的 DOM 变动。
+
+### 2.2 DeepSeek API（2026-12-09 查过官方文档）
+
+- 接口：`POST https://api.deepseek.com/chat/completions`，格式和 OpenAI 兼容。请求头 `Authorization: Bearer <key>`。
+- 模型名：默认 `deepseek-flash`（DeepSeek-V4.1-Flash），也可以选 `deepseek-v4-pro`。不要写成 `deepseek-chat`。
+- 思考模式默认是开着的，所以请求体里必须显式传 `"thinking": {"type": "disabled"}`。关掉思考后 temperature 才生效，速度也更快。
+- JSON 输出：传 `"response_format": {"type": "json_object"}`，同时提示词里要出现 "json" 这个词，并给出输出示例。
+- JSON 失败时返回的 content 可能全是空格，而 `finish_reason` 仍然是 `stop`。代码要处理这种情况，重试。
+- `finish_reason` 等于 `"length"` 表示输出被截断了。
+- 非思考模式下 `max_tokens` 默认是 8K，要显式设置。
+- usage 里有 `prompt_tokens`、`completion_tokens`、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`。
+- 缓存规则：每次请求会在"用户输入末尾"和"模型输出末尾"各建一个缓存单元。后续请求必须完整匹配某个单元才算命中。所以一章内的请求组织成多轮对话，后一次请求的 messages 是前一次 messages 加上新内容，前面部分逐字不变。
+- 价格（每百万 token，美元，非高峰时段）：缓存未命中输入 0.15，命中 0.003，输出 0.6。高峰时段翻倍。
+
+## 3. 架构
+
+不引入任何依赖，没有构建步骤。用户在 `chrome://extensions` 里"加载已解压的扩展程序"直接选项目根目录就能用。
+
+```
+manifest.json
+package.json              "type": "module"，scripts.test = "node --test test/"
+README.md                 加载和使用步骤
+src/background.js         只负责：点击插件图标时打开侧边栏
+src/content/content.js    classic script（不是 module）：读 DOM、上报数据、画高亮、导出样本
+src/content/content.css   高亮样式
+src/lib/config.js         常量：分段阈值、分批上限、标签定义、默认设置、storage key
+src/lib/segment.js        纯函数：页块数据 -> 段落
+src/lib/prompt.js         system prompt 和每轮 user 消息的拼装
+src/lib/validate.js       解析和校验模型返回的 JSON
+src/lib/deepseek.js       调用 API，处理重试、超时、错误
+src/lib/analyzer.js       每章一个会话：分批、排队、调用、写结果
+src/sidepanel/sidepanel.html / .css / .js    界面，同时负责调度
+test/*.test.js            node --test
+```
+
+数据流：
+
+1. 内容脚本发现新页块后，提取字符数据，通过 `chrome.runtime.sendMessage` 发给侧边栏。侧边栏没开时这个调用会报 "Receiving end does not exist"，要 catch 并忽略。
+2. 侧边栏打开时，对当前标签页发 `chrome.tabs.sendMessage({type:'dra:snapshot'})`，拿到 DOM 里现有的所有页。
+3. 侧边栏在内存里按章节保存页数据，分段，然后交给 analyzer 调 DeepSeek。结果写进 `chrome.storage.local`。
+4. 内容脚本监听 `chrome.storage.onChanged`，读结果并在正文上画高亮。侧边栏和内容脚本之间只通过 storage 传高亮结果，不需要互相发消息。
+
+LLM 调用放在侧边栏页面里，不放 service worker。原因是 MV3 的 service worker 在长时间等待 fetch 时会被回收，而一批输出可能要几十秒。这样设计的结果是只有侧边栏打开时才会分析，界面上要写明这一点。这同时也起到控制花费的作用。
+
+## 4. 模块规格
+
+### 4.1 manifest.json
+
+- `manifest_version: 3`，名称"得到读书助手"，版本 `0.1.0`。
+- permissions：`sidePanel`、`storage`、`unlimitedStorage`。
+- host_permissions：`https://*.dedao.cn/*`、`https://api.deepseek.com/*`。
+- background：`{"service_worker": "src/background.js", "type": "module"}`。
+- side_panel：`{"default_path": "src/sidepanel/sidepanel.html"}`。
+- action：只设 default_title。
+- content_scripts：matches `https://*.dedao.cn/*`，js `src/content/content.js`，css `src/content/content.css`，run_at `document_idle`。
+
+### 4.2 background.js
+
+在 `onInstalled` 和 `onStartup` 时调用 `chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })`。不做其他事。
+
+### 4.3 content.js（classic script，整个文件包在 IIFE 里）
+
+数据格式：
+
+```
+Glyph = { o, l, c, x, y, w, t, h, fs }   offset、len、字符、x、y、width、top、height、字号
+Image = { o, x, y, w, h }
+Page  = { pageId, chapterId, beginOffset, pxBottom, pageHeight, pageIndex, glyphs: Glyph[], images: Image[] }
+Book  = { key, title, url }
+```
+
+- `t` 取 `top` 属性。没有 top 属性时用 `y - h * 0.85`。`fs` 从 style 里的 `font-size:(数字)px` 取，取不到用 h。
+- `getBook()` 集中处理书的识别：依次取 URL 参数 `id`、`enid`、`bid`、`book_id`，都没有就用 `location.pathname`。title 取 `document.title`。key 的推导方式还没确认，所以要在调试视图里显示出来。
+- 扫描：
+  - 用一个 MutationObserver 观察 `document.body`，开 childList 和 subtree；另外开 attributes，`attributeFilter: ['style']`，用来感知翻页。
+  - 回调做 250ms 防抖，然后执行 `scan()`。`scan()` 是幂等的。
+  - `scan()` 查询所有 `div.book-chapter-wrapper > div[id]`，用 id 正则筛出页块。
+  - 页块里还没有任何 `text[offset]` 或 `image[offset]` 时，先跳过，不记为已发送，因为它的内容可能还没渲染。
+  - 已发送的页块 id 记在一个 Set 里，新的页块提取后批量发出 `{type:'dra:pages', book, pages}`。
+  - 只关心新出现的页块 id，所以 Relingo 的改动不会导致重复上报。
+- 位置：每次 scan 都计算当前可见的页块。判断标准是 getBoundingClientRect 和视口的交集面积超过页块面积的 30%。可见页集合有变化时，发 `{type:'dra:position', book, chapterId, visiblePageIds}`。
+- 响应侧边栏的消息：
+  - `dra:snapshot`：返回 `{book, pages: 当前 DOM 里所有页块, position}`。
+  - `dra:export`：生成一个 JSON 文件，内容是 `{exportedAt, book, pagesHtml: [每个页块的 outerHTML], pages: [提取后的 Page]}`。用 Blob 加 `<a download>` 触发下载，文件名 `dedao-sample-<章节id>-<时间戳>.json`。
+  - `dra:ping`：返回 `{ok:true}`，供侧边栏检测内容脚本是否在。
+- 高亮：
+  - 读取 storage 里的 `dra:v1:result:<bookKey>:<chapterId>` 和设置里的 `highlight` 开关。
+  - 对每个页块的 svg：删掉旧的 `g.dra-layer`，再按结果重画。
+  - 画法：找出页块里 offset 落在段落范围 `[start, end)` 内的 `text`，按 y 分行，每行算出矩形（最小 x、最小 top、最大 x+w，高度取 h）。
+  - 底色层 `<g class="dra-layer dra-under">` 插为 svg 第一个元素，放在 style 之后，位于文字下面。遮罩层 `<g class="dra-layer dra-over">` 追加为最后一个元素。两层都设 `pointer-events: none`。
+  - 已画过的 svg 记在 WeakSet 里，页块重新出现时 svg 是新元素，会自动重画。结果或开关变化时，清空 WeakSet，全部重画。
+  - 自己插入的节点都带 `dra-layer` class。scan 检查 WeakSet，所以画高亮引起的 DOM 变动不会造成死循环。
+  - 不修改任何 `<text>` 元素。
+- 各标签的样式：
+  - core：底色 `rgba(255, 214, 0, 0.28)`。
+  - evidence：段落左侧 3px 蓝色竖条 `rgba(66, 133, 244, 0.6)`，竖条 x 坐标为段落最小 x 减 6。
+  - example：同样位置的绿色竖条 `rgba(52, 168, 83, 0.6)`。
+  - filler / repeat，以及任何 skippable 为 true 的段落：遮罩层盖一层 `rgba(255, 255, 255, 0.55)`，文字看起来变淡，左侧加灰色竖条 `rgba(128, 128, 128, 0.6)`。
+  - 竖条每页、每段画一条，覆盖该段在这一页上的所有行。
+
+### 4.4 segment.js
+
+```
+export function segmentChapter(pages, opts = SEGMENT) -> { paragraphs, diagnostics }
+```
+
+输入是同一章的 Page 数组，可能乱序，也可能有重复页。
+
+1. 按 pageId 去重，再按 beginOffset 排序。
+2. 每页单独统计：
+   - 按 offset 排序后，相邻两字的 y 差不超过 `lineYTolerance`（2）就算同一行。
+   - `leftMargin`：各行首字 x 四舍五入后取众数，众数并列时取较小值。
+   - `rightEdge`：各行末字 x+w 的最大值。
+   - `bodyFontSize`：该页所有字号的众数。
+3. 页之间的连续性：下一页的 beginOffset 不超过上一页最后一项的 o+l 加上 `pageContiguityBytes`（400），就算连续。不连续时强制分段，并给前一段标 partialEnd、后一段标 partialStart。
+4. 按 offset 顺序遍历所有字和图片：
+   - 遇到图片：结束当前段落。图片本身不产生段落，但要记进 diagnostics。
+   - 某个字是一行的第一个字时，计算以下信号：
+     - `gap`：这个字的 o 大于前一项的 o+l。
+     - `indent`：这个字的 x 减去本页 leftMargin，不小于 `indentChars`（1.5）乘以字号。
+     - `prevShort`：上一行（可能在上一页）的末端，小于上一行所在页的 rightEdge 减 `shortLineChars`（1.5）乘以字号。
+     - `font`：和前一个字的字号差大于 `fontSizeDelta`（0.5）。
+   - 分段条件：`font || (gap && (indent || prevShort)) || (indent && prevShort)`。
+   - 行中间出现 offset 不连续（比如加粗之类的行内标签）时，不分段。
+5. Paragraph 结构：
+
+```
+{ id: 'p' + start, chapterId, start, end, text, kind: 'text' | 'heading',
+  pageIds: [], signals: [], partialStart, partialEnd }
+```
+
+   - end 等于最后一个字的 o+l。text 是各字按 offset 顺序直接拼接。
+   - 段落平均字号比章节正文字号大 `fontSizeDelta` 以上的，kind 记为 `heading`。
+   - partialStart：已加载范围内的第一段，满足以下任一条件时为 false，否则为 true：所在页 pageIndex 为 0；首字有 indent 信号；是 heading。页面不连续之后的那一段，partialStart 为 true。
+   - partialEnd：已加载范围内的最后一段总是 true，页面不连续之前的那一段也是 true。
+6. diagnostics 包含：每页的 pageId、beginOffset、行数、leftMargin、rightEdge、bodyFontSize、字数；图片列表；总字数。
+
+阈值全部放在 `config.js` 的 `SEGMENT` 常量里。
+
+### 4.5 prompt.js
+
+- `SYSTEM_PROMPT`：一个固定不变的字符串，任何会话都用同一份，不要往里拼变量。内容如下，可以润色措辞，但要素都要保留：
+
+```
+你是读书助理，帮读者判断书中每个段落的作用，让读者可以放心跳过不重要的段落，同时不漏掉信息。
+用户会分批发送一本书某一章的段落，每段以 [段落id] 开头。标题行以"## "开头，没有 id，只作为上下文，不用输出。
+对每个有 id 的段落输出：
+- label：段落作用，只能是下面之一：
+  core：核心论点，作者要表达的主要观点或结论
+  evidence：论据，用来支撑论点的数据、研究、推理
+  example：案例，故事、例子、类比
+  filler：修饰过渡，承上启下、铺垫、感慨、修辞，去掉不影响理解
+  repeat：重复，前文已经表达过的意思又说了一遍
+- skippable：true 或 false，表示读者跳过这一段会不会漏掉信息。filler 和 repeat 通常是 true；evidence 和 example 如果所支撑的论点在别处已经讲清楚，也可以是 true；core 一律是 false。
+- summary：一句话概括这一段讲了什么，不超过 40 个字。
+- reason：只有 skippable 为 true 时填，说明为什么可以跳过，比如"重复 p8426 的观点"，不超过 30 个字；否则填空字符串。
+另外输出：
+- keyPoints：这一批段落里新出现的要点，每条不超过 40 个字；没有就给空数组。
+- terms：这一批里读者可能不熟悉的术语或人名及解释，解释不超过 60 个字；没有就给空数组。
+判断时要结合本章前面已经发过的段落。
+输出必须是 json，格式如下：
+{"paragraphs":[{"id":"p8426","label":"core","skippable":false,"summary":"……","reason":""}],"keyPoints":["……"],"terms":[{"term":"……","explain":"……"}]}
+paragraphs 必须包含本次发送的每一个段落 id，只能包含这些 id，顺序和发送顺序一致。
+如果用户要求生成本章要点清单，改为输出 json：
+{"overview":"本章概要，不超过 120 字","checklist":[{"point":"要点，不超过 40 字","paragraphIds":["p8426"]}]}
+```
+
+- `buildBatchMessage({ bookTitle, chapterId, paragraphs, isFirstTurn, isSupplement })` 返回 user 消息字符串：
+  - 首轮开头加 `书名：…\n章节：…\n\n`。
+  - 补充轮（段落位置在已分析内容之前，用户往回翻时会出现）开头加说明："以下段落位于本章前面已发送内容之前，是补充加载的。"
+  - 正文每段一行：`[p8426] 文字`；标题写成 `## 文字`。
+  - 结尾一行：`请按要求输出 json。`
+- `buildChecklistMessage()` 返回一个固定字符串：要求根据本章目前已发送的全部段落，输出要点清单 json。
+
+### 4.6 validate.js
+
+- `parseModelJson(content)`：先 trim。空字符串返回 `{ok:false, error:'empty'}`；JSON.parse 失败返回 `{ok:false, error:'invalid_json'}`；成功返回 `{ok:true, value}`。
+- `validateBatch(value, expectedIds)`，返回 `{ results: {id: r}, missing: [], extra: [], keyPoints: [], terms: [] }`：
+  - label 不在五类里的，这一项算作缺失。
+  - skippable 可以从字符串 "true"/"false" 转换；label 是 core 时强制设为 false。
+  - summary 和 reason 转成字符串、trim，并分别截断到 80 和 60 个字。
+  - 不在 expectedIds 里的 id 放进 extra，然后丢弃。
+  - keyPoints 只保留非空字符串；terms 只保留 term 和 explain 都非空的项。
+- `validateChecklist(value, knownIds)`：overview 转成字符串。checklist 每项要有非空的 point，paragraphIds 里只保留 knownIds 中存在的 id。
+
+### 4.7 deepseek.js
+
+```
+export async function chatJson({ baseUrl, apiKey, model, messages, maxTokens, temperature, fetchImpl = fetch, timeoutMs = 120000 })
+  -> { content, finishReason, usage, ms }
+export async function testConnection(settings, fetchImpl) -> { ok, ms, error }
+```
+
+- 请求体：`{ model, messages, thinking: {type:'disabled'}, response_format: {type:'json_object'}, max_tokens, temperature, stream: false }`。
+- baseUrl 去掉末尾的 `/`，再拼 `/chat/completions`。
+- 非 2xx 时抛 `ApiError(status, message)`，message 优先用响应体里的 `error.message`。
+- 遇到 429、500、502、503 时最多重试 2 次，间隔 1s 和 3s。等待用基于 setTimeout 的 Promise。401 不重试。
+- 超时用 AbortController 实现。
+- testConnection 发一个很小的请求，内容是"只回复 json：{\"ok\":true}"，max_tokens 设为 20。
+
+### 4.8 analyzer.js
+
+内部用一个 class 或工厂函数，依赖注入 `client`（chatJson）、`storage`（get/set）、`now`，这样单测里可以全部 mock。
+
+每章一个会话，存储在 `dra:v1:session:<bookKey>:<chapterId>`：
+
+```
+{ bookKey, chapterId, bookTitle,
+  messages: [],              不含 system；user 和 assistant 交替。assistant 内容存 API 返回的原始字符串，不要 parse 后再序列化，否则前缀变化，缓存失效
+  results: { [pid]: { start, end, label, skippable, summary, reason } },
+  failures: { [pid]: 次数 },
+  keyPoints: [], terms: [], checklist: null,
+  usage: { requests, promptHit, promptMiss, completion },
+  batches: [ { at, ms, paragraphs, chars, usage, ok, error } ]   只保留最近 50 条
+}
+```
+
+`analyzePending(chapterId, paragraphs, { includeTrailing })` 的流程：
+
+1. 选出要分析的段落：kind 为 text、还没有结果、失败次数小于 2、partialStart 为 false；如果 includeTrailing 为 false，再排除 partialEnd 为 true 的。
+2. 如果某段的 start 小于已有结果里最小的 start，这一批按补充轮处理。
+3. 分批：每批不超过 `maxBatchChars`（默认 4000，可在设置里改）和 `maxBatchParagraphs`（30）。标题段不算在内，但要放进它所在批次作为上下文。
+4. 每批依次执行：
+   - 请求的 messages 是 `[system, ...session.messages, {role:'user', content}]`，max_tokens 设为 6000。
+   - content 为空：同样的 messages 重试 1 次，仍然失败就记失败。
+   - finishReason 为 `length`：把这批拆成两半，分别重新处理；只剩一段时直接记失败。
+   - 校验之后：只要有至少一个有效结果，就把这一轮的 user 消息和 assistant 原始 content 追加进 session.messages，写入结果、keyPoints、terms，累加 usage，记一条 batch 日志。missing 里的段落失败次数加 1，下次再分析。
+   - 全部无效：不追加到对话历史，只记失败。
+   - 每批结束后立即持久化 session，并写 result key（只含高亮需要的字段 start、end、label、skippable），供内容脚本使用。
+5. 同一章同一时间只跑一个分析流程。运行中又被调用时，只设一个 rerun 标记，当前流程结束后再跑一次。
+
+`generateChecklist(chapterId, paragraphs)`：
+
+1. 先执行 `analyzePending(..., { includeTrailing: true })`。
+2. 再请求 `[system, ...session.messages, {role:'user', content: buildChecklistMessage()}]`。
+3. 校验后写入 session.checklist。这一轮不追加进 session.messages。
+
+`clearChapter(chapterId)`：删除这一章的 session 和 result。
+
+### 4.9 侧边栏
+
+调度：
+
+- 当前标签页：用 `chrome.tabs.query({active:true, lastFocusedWindow:true})` 获取，并监听 `tabs.onActivated`、`tabs.onUpdated`，变化时重新拿 snapshot。
+- `runtime.onMessage` 收到消息时，只处理 `sender.tab.id` 等于当前标签页的消息。
+- 收到 `dra:pages` 后，把页数据合并进内存。如果开着自动分析、已填 key，就对这一章做 500ms 防抖，然后调 analyzePending。
+- 当前章节取最近一次 position 消息里的 chapterId。还没有 position 消息时，取最近一次上报页所属的章节。
+- 切换到新章节时，对上一章执行一次 `analyzePending(..., { includeTrailing: true })`，让最后一段也得到分析。
+- snapshot 失败时，如果当前标签页是 dedao.cn，提示"请刷新阅读页（插件装好之前打开的页面没有加载插件脚本）"；其他网站提示"请打开得到电子书阅读页"。
+
+界面分四个 tab：段落、要点、调试、设置。顶部固定区域显示：
+
+- 书名、当前章节。
+- 状态行，例如：已加载 9 页 · 已分析 42 段 · 待分析 6 段 · 分析中。
+- 按钮：立即分析（包含最后一段）、生成本章清单。
+- 开关：自动分析、高亮。
+- 提示文字："侧边栏打开时才会分析"。
+- 没填 key 时提示"请先在设置里填 API key"，并说明分段预览不需要 key。
+
+各 tab 内容：
+
+- 段落：按顺序列出当前章的段落卡片。卡片内容：
+  - 标签色块，中文名分别是核心论点、论据、案例、修饰过渡、重复。
+  - 可跳过标记。
+  - summary。
+  - 可跳过的段落用灰色显示 reason。
+  - 段首 24 个字，用来对照原文定位。
+  - 状态：未分析、分析中、失败。
+  - 当前可见页上的段落要加边框突出，位置变化时自动滚动到第一张这样的卡片。
+  - 提供"只看当前页"开关。
+- 要点：累积的 keyPoints（按批次顺序）、terms、清单。清单生成后显示 overview 和 checklist，每条后面标上关联的段落 id。
+- 调试：
+  - book 的 key、url、title。
+  - 页列表：pageId、beginOffset、pageIndex、字数、leftMargin、rightEdge、bodyFontSize。
+  - 分段预览：每段的 start、kind、signals、partialStart 和 partialEnd 标记、前 40 个字。
+  - 批次日志：时间、耗时、段数、字数、缓存命中和未命中 token、输出 token、成功或失败及错误信息。
+  - 本章累计 usage。
+  - 按钮：导出样本（发 `dra:export`）、清除本章缓存。
+- 设置：
+  - 输入项：API key（password 输入框）、baseUrl（默认 `https://api.deepseek.com`）、模型（文本输入框，用 datalist 提供 `deepseek-flash` 和 `deepseek-v4-pro`）、temperature（默认 0.3）、每批字数上限（默认 4000）。
+  - 按钮：保存、测试连接（显示结果和耗时）。
+  - 注明：baseUrl 换成别的域名，需要在 manifest 里加对应的 host 权限。
+
+设置存储在 `dra:v1:settings`：`{ apiKey, baseUrl, model, temperature, maxBatchChars, autoAnalyze: true, highlight: true }`。默认值放在 config.js 里。key 只存在 `chrome.storage.local`。
+
+界面用原生 DOM 实现，不引入任何库。样式简洁，宽度适配侧边栏（约 360px）。
+
+## 5. 测试要求
+
+运行 `node --test test/`，至少覆盖以下内容。测试里写辅助函数，用"若干行文字、每行的 x、y、字号、offset 步长"来构造 Page。
+
+- segment：
+  - 普通段落按缩进和 offset 不连续分段。
+  - 段落跨页时 offset 连续，不能被拆开。
+  - 行中间 offset 不连续（行内标签）不分段。
+  - 图片打断段落。
+  - 字号变大的行识别为 heading。
+  - 页面不连续时强制分段，并设置 partial 标记。
+  - 乱序、重复页的输入结果不变。
+- prompt：system prompt 是常量；首轮和后续轮的格式正确；标题行没有 id。
+- validate：空内容、非法 JSON、缺失 id、多余 id、非法 label、core 被强制设为不可跳过、字段截断。
+- deepseek：用 mock fetch 验证请求体，包括必须有 thinking disabled 和 json_object；429 会重试；401 不重试；超时。
+- analyzer：用 mock client 和 mock storage 验证以下行为：
+  - 多轮对话的 messages 只追加不修改，assistant 存原始字符串。
+  - content 为空时会重试。
+  - length 截断时拆成两半。
+  - 缺失的 id 下次会再分析，失败 2 次后不再尝试。
+  - 跑完一批后 result key 已写入。
+  - 补充轮的判定。
+  - 运行中再次调用只会追加一次运行。
+
+## 6. 开发约束（执行者必须遵守）
+
+- 不安装任何 npm 依赖，不加构建步骤。lib、sidepanel、background 用 ES module；content.js 是 classic script。
+- 代码注释写纯文本中文，不要使用 markdown 语法（不加粗、不画表格、不用 # 标题）。
+- 修改已有文件前先读一遍。
+- 禁止在前台执行 sleep 命令等待。
+- 临时文件放在会话 scratchpad 目录，用完删除。
+- 不要碰 `fixtures/` 目录，不要 push，不要调用真实的 DeepSeek API。
+- 每完成一个逻辑单元就提交一次。commit message 格式为 `type(scope): 中文描述`，例如 `feat(segment): 按 offset 和版式信号分段`，末尾加一行 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`。message 先写进 scratchpad 里的文件，用 `git commit -F`，提交后删除这个文件。建议按以下单元拆分：
+  1. 项目骨架：manifest、package.json、README、background、config。
+  2. segment 及其测试。
+  3. prompt、validate、deepseek 及其测试。
+  4. analyzer 及其测试。
+  5. content script 和样式。
+  6. 侧边栏。
+- 每个 js 文件用 `node --check` 检查语法，最后跑一遍全部测试。
+- 在这个环境里无法运行 Chrome。最终报告里只能写"单测通过、浏览器里尚未验证"，不要声称功能可用。
+
+## 7. 交付后用户的验证步骤（写进 README）
+
+1. 打开 `chrome://extensions`，开启开发者模式，点"加载已解压的扩展程序"，选择项目根目录。
+2. 刷新得到的阅读页。
+3. 点插件图标，打开侧边栏。
+4. 不填 key，先看调试 tab 里的分段预览是否合理。点"导出样本"，把下载的文件放进 `fixtures/`。
+5. 在设置里填 DeepSeek API key，点"测试连接"。
+6. 打开自动分析，往后翻页，观察段落卡片、正文高亮和批次耗时。
+
+## 8. 已知待验证项
+
+- 分段规则还没用真实样本校准，导出样本后再调阈值。
+- 书 ID 的取法没确认。
+- 阅读器预加载的页数够不够，要用批次耗时和翻页速度来对照判断。
+- 正文有没有字体混淆，需要通过导出样本检查。
