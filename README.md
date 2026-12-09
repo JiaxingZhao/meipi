@@ -30,7 +30,7 @@ Chrome MV3 插件，用在得到网页版电子书阅读器上。插件给每个
 npm test
 ```
 
-等价于 `node --test test/`。测试全部使用 mock fetch，不会调用真实的 DeepSeek API。
+等价于 `node --test "test/**/*.test.js"`。方案里写的 `node --test test/` 在 Node 24 下会把 `test/` 当成模块路径而报错，所以改用显式的 glob。测试全部使用 mock fetch，不会调用真实的 DeepSeek API。
 
 ## 目录
 
