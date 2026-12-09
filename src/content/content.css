@@ -1,0 +1,11 @@
+/* 高亮层样式。矩形的颜色由内容脚本用属性设置，这里只保证高亮层不拦截鼠标事件、
+   不被用户选中，也不影响正文的点击和选择。 */
+g.dra-layer {
+  pointer-events: none;
+  user-select: none;
+}
+
+g.dra-layer rect {
+  shape-rendering: crispEdges;
+  pointer-events: none;
+}
