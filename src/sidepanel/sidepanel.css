@@ -216,6 +216,24 @@ h3 {
   font-size: 11px;
 }
 
+/* 划线类型：下划线画出和正文一样的线型，颜色用正文划线的橙色。
+   线型（solid、wavy、dashed）由脚本按 MARK_TYPES 设置 text-decoration-style。 */
+.mark {
+  text-decoration-line: underline;
+  text-decoration-color: rgba(214, 120, 0, 0.85);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+/* 段落 tab 工具栏里的图例 */
+.legend {
+  display: flex;
+  gap: 14px;
+  margin-top: 4px;
+  color: #b85c00;
+  font-size: 11px;
+}
+
 .reason {
   margin-top: 2px;
   color: #80868b;

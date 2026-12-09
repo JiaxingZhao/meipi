@@ -3,7 +3,7 @@
 // 分析结果写进 chrome.storage.local，内容脚本自己读取并画高亮，两边不互相发消息。
 // 所有来自书里的文字都用 textContent 渲染，不使用 innerHTML。
 
-import { MSG, SETTINGS_KEY, DEFAULT_SETTINGS, LABELS, MODEL_OPTIONS } from '../lib/config.js';
+import { MSG, SETTINGS_KEY, DEFAULT_SETTINGS, LABELS, MARK_TYPES, MARK_TYPE_IDS, MODEL_OPTIONS } from '../lib/config.js';
 import { segmentChapter } from '../lib/segment.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
@@ -399,6 +399,24 @@ function statusOf(session, p, inflight) {
   return 'pending';
 }
 
+// 一个划线类型的文字，用 CSS 下划线画出和正文一样的线型。
+// 线型取自 MARK_TYPES（solid、wavy、dashed 正好是 text-decoration-style 的取值），颜色和粗细在 .mark 里。
+function markSpan(type, text) {
+  const span = h('span', { class: 'mark', text });
+  span.style.textDecorationStyle = MARK_TYPES[type].line;
+  return span;
+}
+
+// 划线句：每句单独一个 span，多句之间用省略号连接。keys 是 keySentences 的返回值。
+function keyLineNodes(keys) {
+  const nodes = [];
+  keys.forEach((k, i) => {
+    if (i > 0) nodes.push('……');
+    nodes.push(markSpan(k.type, k.text));
+  });
+  return nodes;
+}
+
 function paragraphsView(ch) {
   const seg = ch ? segmentOf(ch) : null;
   if (!seg || seg.paragraphs.length === 0) {
@@ -426,6 +444,8 @@ function paragraphsView(ch) {
       }),
       ' 只看当前页',
     ),
+    // 图例：三种线型各配名称，画法和段落卡片里的划线句一样
+    h('div', { class: 'legend' }, MARK_TYPE_IDS.map((id) => markSpan(id, MARK_TYPES[id].name))),
   );
 
   const cards = [];
@@ -450,7 +470,7 @@ function paragraphsView(ch) {
     if (status === 'failed') row.append(h('span', { class: 'chip failed', text: '失败' }));
     if (p.partialStart) row.append(h('span', { class: 'chip partial', text: '段首未加载全' }));
 
-    // 划线句原文：已分析且 marks 非空时显示，多句之间用省略号连接
+    // 划线句原文：已分析且 marks 非空时显示，每句按类型画线，多句之间用省略号连接
     const keys = keySentences(p, result);
     const card = h(
       'div',
@@ -459,7 +479,7 @@ function paragraphsView(ch) {
       },
       row,
       result && result.summary ? h('div', { class: 'summary', text: result.summary }) : null,
-      keys.length ? h('div', { class: 'keyline', text: keys.map((k) => k.text).join('……') }) : null,
+      keys.length ? h('div', { class: 'keyline' }, keyLineNodes(keys)) : null,
       result && result.skippable && result.reason ? h('div', { class: 'reason', text: `跳过理由：${result.reason}` }) : null,
       h('div', { class: 'snippet', text: `${p.id} · ${snippet}` }),
     );
@@ -561,11 +581,12 @@ function debugView(ch) {
   const byLabel = Object.keys(LABELS)
     .map((id) => `${LABELS[id].name} ${stat.byLabel[id]}`)
     .join(' · ');
+  const byMark = MARK_TYPE_IDS.map((id) => `${MARK_TYPES[id].name} ${stat.byMark[id]}`).join(' · ');
   const ratio = stat.ratio == null ? '-' : `${(stat.ratio * 100).toFixed(1)}%（划线 ${stat.keyChars} 字 / 正文 ${stat.chars} 字）`;
   out.push(
     h('div', {
       class: 'msg',
-      text: `已分析 ${stat.analyzed} 段 · ${byLabel} · 可跳过 ${stat.skippable} 段 · 划线占比 ${ratio}`,
+      text: `已分析 ${stat.analyzed} 段 · ${byLabel} · 可跳过 ${stat.skippable} 段 · 划线句 ${byMark} · 划线占比 ${ratio}`,
     }),
   );
 
