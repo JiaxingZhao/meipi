@@ -196,6 +196,11 @@
     if (key === lastVisibleKey) return;
     lastVisibleKey = key;
     if (pos.chapterId === null) return; // 没有可见页时没有可报告的章节
+    // 先把位置派发给 pace.js（同一个内容脚本环境里的另一个文件），它用来算阅读速度。
+    // 放在 send 之前，和侧边栏有没有打开、消息发不发得出去都无关。
+    document.dispatchEvent(
+      new CustomEvent('dra:position', { detail: { bookKey: book.key, visiblePageIds: pos.visiblePageIds } }),
+    );
     send({ type: MSG.POSITION, book, chapterId: pos.chapterId, visiblePageIds: pos.visiblePageIds });
   }
 
@@ -493,14 +498,19 @@
     timer = setTimeout(scan, DEBOUNCE_MS);
   }
 
-  // 只由自己的高亮层造成的 DOM 变动不需要重新扫描。
+  // 只由自己的高亮层，或 pace.js 的速度文字（.dra-pace）造成的 DOM 变动不需要重新扫描。
   function isOwnLayerNode(node) {
     return node.nodeType === 1 && node.classList && node.classList.contains('dra-layer');
   }
+  function isPaceNode(node) {
+    return node.nodeType === 1 && node.classList && node.classList.contains('dra-pace');
+  }
   function isOwnMutation(m) {
     if (m.type !== 'childList') return false;
+    // pace.js 改写速度文字时，变动发生在 .dra-pace 里面（换掉里面的文字节点），变动的目标就是它
+    if (isPaceNode(m.target)) return true;
     const nodes = [...m.addedNodes, ...m.removedNodes];
-    return nodes.length > 0 && nodes.every(isOwnLayerNode);
+    return nodes.length > 0 && nodes.every((n) => isOwnLayerNode(n) || isPaceNode(n));
   }
 
   // ---------- 侧边栏请求 ----------
