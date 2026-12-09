@@ -5,7 +5,7 @@
 
 import { MSG, SETTINGS_KEY, DEFAULT_SETTINGS, LABELS, MODEL_OPTIONS } from '../lib/config.js';
 import { segmentChapter } from '../lib/segment.js';
-import { createAnalyzer, selectCandidates, emptySession } from '../lib/analyzer.js';
+import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
 
 const ANALYZE_DEBOUNCE_MS = 500;
@@ -450,6 +450,8 @@ function paragraphsView(ch) {
     if (status === 'failed') row.append(h('span', { class: 'chip failed', text: '失败' }));
     if (p.partialStart) row.append(h('span', { class: 'chip partial', text: '段首未加载全' }));
 
+    // 划线句原文：已分析且 key 非空时显示，多句之间用省略号连接
+    const keys = keySentences(p, result);
     const card = h(
       'div',
       {
@@ -457,6 +459,7 @@ function paragraphsView(ch) {
       },
       row,
       result && result.summary ? h('div', { class: 'summary', text: result.summary }) : null,
+      keys.length ? h('div', { class: 'keyline', text: keys.join('……') }) : null,
       result && result.skippable && result.reason ? h('div', { class: 'reason', text: `跳过理由：${result.reason}` }) : null,
       h('div', { class: 'snippet', text: `${p.id} · ${snippet}` }),
     );
@@ -551,6 +554,18 @@ function debugView(ch) {
         `请求 ${u.requests} 次 · 输入命中 ${u.promptHit} / 未命中 ${u.promptMiss}` +
         `（命中率 ${total ? Math.round((u.promptHit / total) * 100) : 0}%） · 输出 ${u.completion}` +
         ` · 按非高峰价估算约 $${cost.toFixed(4)}`,
+    }),
+  );
+
+  const stat = summarizeResults(session.results);
+  const byLabel = Object.keys(LABELS)
+    .map((id) => `${LABELS[id].name} ${stat.byLabel[id]}`)
+    .join(' · ');
+  const ratio = stat.ratio == null ? '-' : `${(stat.ratio * 100).toFixed(1)}%（划线 ${stat.keyChars} 字 / 正文 ${stat.chars} 字）`;
+  out.push(
+    h('div', {
+      class: 'msg',
+      text: `已分析 ${stat.analyzed} 段 · ${byLabel} · 可跳过 ${stat.skippable} 段 · 划线占比 ${ratio}`,
     }),
   );
 

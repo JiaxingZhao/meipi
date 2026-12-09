@@ -13,7 +13,7 @@
 // v0.1 旧数据）就整个丢弃、按空 session 处理：旧对话历史是旧格式，和新提示词混用会让模型不输出 key。
 // 存储里的旧数据在下次 persist 时被覆盖。
 
-import { ANALYZE, DEFAULT_SETTINGS, resultKey, sessionKey } from './config.js';
+import { ANALYZE, DEFAULT_SETTINGS, LABEL_IDS, resultKey, sessionKey } from './config.js';
 import { PROMPT_VERSION, SYSTEM_PROMPT, buildBatchMessage, buildChecklistMessage } from './prompt.js';
 import { parseModelJson, validateBatch, validateChecklist } from './validate.js';
 
@@ -79,6 +79,47 @@ function sumUsage(a, b) {
 
 function unitsOf(p) {
   return Array.isArray(p.units) ? p.units : [];
+}
+
+// 一个段落里被划线的句子原文，给侧边栏卡片显示用。key 为空时返回空数组。
+// 按 spans（字节 offset）找单元，而不是按 key 编号取 units[k-1]：结果是按分析当时的切句存的，
+// 后来加载了更多页，段落末尾的单元可能变长、编号可能对不上，用 offset 才能始终对应正文上划线的位置。
+// 与 span 有重叠的单元都算，所以单元变长时显示的是变长后的整句。
+export function keySentences(p, result) {
+  if (!result || !Array.isArray(result.key) || result.key.length === 0 || !Array.isArray(result.spans)) return [];
+  const units = unitsOf(p);
+  const out = [];
+  for (const span of result.spans) {
+    if (!Array.isArray(span) || !Number.isFinite(span[0]) || !Number.isFinite(span[1])) continue;
+    const text = units
+      .filter((u) => u.start < span[1] && u.end > span[0])
+      .map((u) => u.text)
+      .join('');
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+// 汇总一章的分析结果，给调试 tab 用。
+// 返回 { analyzed, byLabel, skippable, keyChars, chars, ratio }：
+//   analyzed：有结果的段落数；byLabel：各类段落数；skippable：可跳过的段落数
+//   keyChars、chars：划线字数合计、正文字数合计，只统计带 chars 字段的结果（旧结果没有）
+//   ratio：划线占比 keyChars / chars，chars 合计为 0 时是 null
+export function summarizeResults(results) {
+  const out = { analyzed: 0, byLabel: {}, skippable: 0, keyChars: 0, chars: 0, ratio: null };
+  for (const id of LABEL_IDS) out.byLabel[id] = 0;
+  for (const r of Object.values(results || {})) {
+    if (!r || typeof r !== 'object') continue;
+    out.analyzed += 1;
+    if (Object.hasOwn(out.byLabel, r.label)) out.byLabel[r.label] += 1;
+    if (r.skippable === true) out.skippable += 1;
+    if (Number.isFinite(r.chars)) {
+      out.chars += r.chars;
+      out.keyChars += Number.isFinite(r.keyChars) ? r.keyChars : 0;
+    }
+  }
+  if (out.chars > 0) out.ratio = out.keyChars / out.chars;
+  return out;
 }
 
 // 选出这一轮要分析的段落：

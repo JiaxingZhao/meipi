@@ -210,6 +210,12 @@ h3 {
   margin-top: 2px;
 }
 
+.keyline {
+  margin-top: 2px;
+  color: #b85c00;
+  font-size: 11px;
+}
+
 .reason {
   margin-top: 2px;
   color: #80868b;

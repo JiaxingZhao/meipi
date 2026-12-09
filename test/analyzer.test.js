@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createAnalyzer, planBatches, splitBatch, selectCandidates, emptySession } from '../src/lib/analyzer.js';
+import { createAnalyzer, planBatches, splitBatch, selectCandidates, emptySession, keySentences, summarizeResults } from '../src/lib/analyzer.js';
 import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE } from '../src/lib/prompt.js';
 import { ApiError } from '../src/lib/deepseek.js';
 import { sessionKey, resultKey } from '../src/lib/config.js';
@@ -835,4 +835,76 @@ test('已分析段落的 end 随后续加载变长时，只同步 end，不重�
   assert.equal(after.end, 60);
   assert.deepEqual({ ...after, end: before.end }, before);
   assert.deepEqual(storage.map.get(RKEY).p0.spans, [[0, 9]]);
+});
+
+test('keySentences：按 spans 取划线句原文，key 为空或没有 spans 时返回空数组', () => {
+  const p = withUnits(para(0), 4);
+  const base = { label: 'evidence', skippable: false };
+  assert.deepEqual(
+    keySentences(p, { ...base, key: [1, 3], spans: [[0, 9], [18, 27]] }),
+    ['第1句话的文字。', '第3句话的文字。'],
+  );
+  assert.deepEqual(keySentences(p, { ...base, key: [], spans: [] }), []);
+  assert.deepEqual(keySentences(p, { ...base, key: [1] }), []); // 没有 spans 的旧结果
+  assert.deepEqual(keySentences(p, null), []);
+  assert.deepEqual(keySentences(p, undefined), []);
+  // 没有 units 的段落、畸形的 span
+  assert.deepEqual(keySentences(para(0), { ...base, key: [1], spans: [[0, 9]] }), []);
+  assert.deepEqual(keySentences(p, { ...base, key: [1], spans: ['x', [1], [NaN, 5], null, [400, 500]] }), []);
+});
+
+test('keySentences：后来加载了更多页、末尾的单元变长后，按 offset 重叠仍然能找到对应的单元', () => {
+  // 分析时最后一个单元是 [18, 27)，之后同一个句子变长成 [18, 45)
+  const grown = {
+    ...para(0),
+    units: [
+      { start: 0, end: 9, text: '第1句话的文字。' },
+      { start: 9, end: 18, text: '第2句话的文字。' },
+      { start: 18, end: 45, text: '第3句话的文字，后来才加载出来的后半句。' },
+    ],
+  };
+  const r = { label: 'core', skippable: false, key: [3], spans: [[18, 27]] };
+  assert.deepEqual(keySentences(grown, r), ['第3句话的文字，后来才加载出来的后半句。']);
+  // 相邻的单元只是首尾相接，不算重叠
+  assert.deepEqual(keySentences(grown, { ...r, key: [2], spans: [[9, 18]] }), ['第2句话的文字。']);
+});
+
+test('summarizeResults：已分析段数、各类段数、可跳过段数、划线占比', () => {
+  const results = {
+    p0: { label: 'core', skippable: false, chars: 100, keyChars: 30 },
+    p1: { label: 'evidence', skippable: false, chars: 100, keyChars: 10 },
+    p2: { label: 'evidence', skippable: true, chars: 50, keyChars: 0 },
+    p3: { label: 'filler', skippable: true, chars: 50, keyChars: 0 },
+    p4: { label: 'repeat', skippable: true }, // 旧结果，没有 chars，不计入占比
+    p5: { label: 'example', skippable: false, chars: 100, keyChars: 10 },
+    p6: null,
+  };
+  const r = summarizeResults(results);
+  assert.equal(r.analyzed, 6);
+  assert.deepEqual(r.byLabel, { core: 1, evidence: 2, example: 1, filler: 1, repeat: 1 });
+  assert.equal(r.skippable, 3);
+  assert.equal(r.chars, 400);
+  assert.equal(r.keyChars, 50);
+  assert.equal(r.ratio, 50 / 400);
+});
+
+test('summarizeResults：没有带 chars 的结果时占比为 null，空输入不报错', () => {
+  const none = summarizeResults({ p0: { label: 'core', skippable: false } });
+  assert.equal(none.analyzed, 1);
+  assert.equal(none.chars, 0);
+  assert.equal(none.ratio, null);
+  for (const input of [{}, null, undefined]) {
+    const r = summarizeResults(input);
+    assert.deepEqual(
+      [r.analyzed, r.skippable, r.chars, r.keyChars, r.ratio],
+      [0, 0, 0, 0, null],
+    );
+    assert.deepEqual(r.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0 });
+  }
+  // chars 为 0 的结果不会造成除零
+  assert.equal(summarizeResults({ p0: { label: 'core', skippable: false, chars: 0, keyChars: 0 } }).ratio, null);
+  // 未知的 label 不计入各类，但仍算已分析
+  const odd = summarizeResults({ p0: { label: 'bogus', skippable: false, chars: 10, keyChars: 5 } });
+  assert.equal(odd.analyzed, 1);
+  assert.deepEqual(odd.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0 });
 });
