@@ -70,11 +70,12 @@ export const LABELS = {
 export const LABEL_IDS = Object.keys(LABELS);
 
 // 正文高亮样式的参考定义（content.js 里有一份副本，以那份为准）。
-// 只分三档：核心论点画下划线；可跳过的段落用页面背景色遮罩变淡并加灰色竖条；论据和案例不标记。
+// 只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落用页面背景色遮罩变淡并加灰色竖条。
+// 段落整体不画线。
 export const HIGHLIGHT = {
-  coreLine: { rgb: '214,120,0', opacity: 0.85 },
-  coreLineWidth: 2,
-  coreLineDrop: 0.2,
+  keyLine: { rgb: '214,120,0', opacity: 0.85 },
+  keyLineWidth: 2,
+  keyLineDrop: 0.2,
   veilOpacity: 0.6,
   skipBar: { rgb: '128,128,128', opacity: 0.45 },
   barWidth: 2,

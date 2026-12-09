@@ -19,12 +19,13 @@
     PING: 'dra:ping',
   };
   const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
-  // 正文上只分三档：核心论点画下划线；可跳过的段落变淡；论据和案例不做标记，类别看侧边栏。
+  // 正文上只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落变淡。
+  // 段落整体不画线，论据、案例、核心论点的类别看侧边栏。
   // 不用底色填充，因为阅读器有白、米黄、护眼绿等多种背景，填充色叠上去容易发脏。
   const HIGHLIGHT = {
-    coreLine: { rgb: '214,120,0', opacity: 0.85 }, // 下划线颜色
-    coreLineWidth: 2, // 下划线粗细
-    coreLineDrop: 0.2, // 下划线在基线下方多远，以字号的倍数计
+    keyLine: { rgb: '214,120,0', opacity: 0.85 }, // 下划线颜色
+    keyLineWidth: 2, // 下划线粗细
+    keyLineDrop: 0.2, // 下划线在基线下方多远，以字号的倍数计
     veilOpacity: 0.6, // 可跳过段落的遮罩不透明度，遮罩颜色取页面背景色
     skipBar: { rgb: '128,128,128', opacity: 0.45 },
     barWidth: 2,
@@ -269,6 +270,24 @@
     return range.skippable === true || range.label === 'filler' || range.label === 'repeat';
   }
 
+  // 在按 offset 升序排好的 glyphs 里取 s <= o < e 的字：二分找到第一个 o >= s 的位置，再往后取。
+  function glyphsIn(glyphs, s, e) {
+    let lo = 0;
+    let hi = glyphs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (glyphs[mid].o < s) lo = mid + 1;
+      else hi = mid;
+    }
+    const out = [];
+    for (let i = lo; i < glyphs.length && glyphs[i].o < e; i++) out.push(glyphs[i]);
+    return out;
+  }
+
+  function isSpan(span) {
+    return Array.isArray(span) && span.length >= 2 && Number.isFinite(span[0]) && Number.isFinite(span[1]);
+  }
+
   // 在 svg 上画高亮：底色层是第一个元素（style 之后，位于文字下面），遮罩层追加为最后一个元素。
   // 每次都先删掉旧的 g.dra-layer 再重画，即使这一页没有任何高亮也会放两个空层，
   // 这样可以靠层是否存在判断 svg 有没有被页面重新渲染掉。
@@ -299,32 +318,34 @@
     const ranges = Object.values(result || {})
       .filter((r) => r && Number.isFinite(r.start) && Number.isFinite(r.end))
       .sort((a, b) => a.start - b.start);
-    const groups = ranges.map(() => []);
-    let j = 0;
-    for (const g of glyphs) {
-      while (j < ranges.length && ranges[j].end <= g.o) j += 1;
-      if (j < ranges.length && ranges[j].start <= g.o) groups[j].push(g);
-    }
 
-    ranges.forEach((range, idx) => {
-      if (groups[idx].length === 0) return;
-      const lines = lineRects(groups[idx]);
-      const minX = Math.min(...lines.map((l) => l.minX));
-      const top = lines[0].top;
-      const bottom = lines[lines.length - 1].top + lines[lines.length - 1].h;
-      const barX = minX - HIGHLIGHT.barOffset;
+    for (const range of ranges) {
       if (isSkip(range)) {
+        // 可跳过的段落：遮罩变淡，左侧加灰色竖条，不画下划线
+        const group = glyphsIn(glyphs, range.start, range.end);
+        if (group.length === 0) continue;
+        const lines = lineRects(group);
+        const minX = Math.min(...lines.map((l) => l.minX));
+        const top = lines[0].top;
+        const bottom = lines[lines.length - 1].top + lines[lines.length - 1].h;
         // 遮罩用页面背景色，文字像是淡进背景里，不会出现白色方块
         const veil = { rgb: bg, opacity: HIGHLIGHT.veilOpacity };
         for (const l of lines) addRect(over, l.minX, l.top, l.maxX - l.minX, l.h, veil);
-        addRect(under, barX, top, HIGHLIGHT.barWidth, bottom - top, HIGHLIGHT.skipBar);
-      } else if (range.label === 'core') {
-        for (const l of lines) {
-          const y = l.base + l.fs * HIGHLIGHT.coreLineDrop;
-          addRect(over, l.minX, y, l.maxX - l.minX, HIGHLIGHT.coreLineWidth, HIGHLIGHT.coreLine);
+        addRect(under, minX - HIGHLIGHT.barOffset, top, HIGHLIGHT.barWidth, bottom - top, HIGHLIGHT.skipBar);
+      } else if (Array.isArray(range.spans)) {
+        // 其他段落：只给 spans 里的关键句画下划线。每个 span 单独取字、单独分行，
+        // 同一行上不相邻的两句不会被连成一条线。没有 spans 字段的旧结果不画线。
+        for (const span of range.spans) {
+          if (!isSpan(span)) continue;
+          const group = glyphsIn(glyphs, span[0], span[1]);
+          if (group.length === 0) continue;
+          for (const l of lineRects(group)) {
+            const y = l.base + l.fs * HIGHLIGHT.keyLineDrop;
+            addRect(over, l.minX, y, l.maxX - l.minX, HIGHLIGHT.keyLineWidth, HIGHLIGHT.keyLine);
+          }
         }
       }
-    });
+    }
     over.setAttribute('data-bg', bg);
 
     const styleEl = svg.querySelector(':scope > style');
