@@ -524,3 +524,75 @@ config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
 ### 10.8 README
 
 高亮规则那句改成三种线型的说明。
+
+## 11. v0.4：阅读速度和剩余时间
+
+目标：阅读器左下角原有一行"当前阅读至37%"，在它后面接一段话：
+"，目前阅读速度为 1.8 分钟/页，预计还需要 6.5 小时可以阅读完本书。"
+全部在本地计算，不调用模型，不依赖侧边栏是否打开。
+
+### 11.1 口径
+
+- 页：一屏，也就是翻一次页看到的内容（用户确认的口径）。双页并排显示时两个页块合起来算 1 页。代码里叫 screen，显示给用户时叫"页"。
+- 可见页：沿用 content.js 的判定（页块与视口交集超过页块面积 30%）。
+- 计时只算标签页可见的时间（`document.visibilityState === 'visible'`），切到别的标签页或最小化时暂停。
+- 进度百分比：直接读阅读器那行字里的数字，不自己算。
+
+### 11.2 估算方法
+
+阅读速度（分钟/页）：
+- 每次可见页集合变化，结算上一屏：上一屏的有效时长就是一个"每屏秒数"样本。
+- 只结算"新屏"：上一屏里至少有一个页块是本次页面加载以来第一次出现。往回翻、重看的屏不计入速度，也不计入屏数，避免回看把速度拉偏。
+- 每屏秒数小于 `PACE.minSecPerScreen`（3 秒，视为快速翻过）或大于 `PACE.maxSecPerScreen`（600 秒，视为中途离开）时，不计入速度样本；但这一屏照样计入下面的屏数统计。
+- 保留最近 `PACE.maxSamples`（30）个样本，取中位数。样本少于 `PACE.minSamples`（3）时不显示速度。
+
+每 1% 对应多少屏：
+- 百分比只有整数，所以只在百分比跳变的边界之间计数：从某次 +1 跳变开始，累计看过的新屏数，到下一次跳变时把屏数和百分比增量计入总数（`screens`、`pct` 两个累加值）。
+- 页面刚加载或发生跳读后的第一次跳变只用来定起点，不计数（起点位于某个百分比的中间，计进去会偏小）。
+- 跳读：百分比一次变化超过 `PACE.maxPctStep`（3）或者变小，起点作废，等下一次跳变重新定起点。
+- 累计的百分比增量少于 `PACE.minPct`（2）时不显示剩余时间。
+
+剩余时间（小时）= (100 - 当前百分比) × (screens / pct) × 每屏分钟数 / 60。
+
+注意：窗口大小或字号变化会改变每屏的字数，统计会逐渐适应，不做特殊处理。
+
+### 11.3 文件
+
+- `src/content/pace-core.js`：classic script，纯逻辑，不碰 DOM 和 chrome。定义 `globalThis.DraPace = { createPaceTracker, formatPace, PACE }`。测试里用 `node:vm` 读入这个文件后取 `DraPace`。
+  - `createPaceTracker({ now, saved })`：`saved` 是存储里读出来的 `{ samples, screens, pct }`，可以为空。
+  - `tracker.view(pageIds, pct)`：可见页集合变化时调用，`pct` 为数字或 null（读不到时）。
+  - `tracker.setHidden(hidden)`：可见性变化时调用。
+  - `tracker.summary(pct)`：返回 `{ minPerScreen, remainingHours }`，数据不够时对应字段为 null。
+  - `tracker.saved()`：返回要持久化的 `{ samples, screens, pct }`。
+  - `formatPace(summary, pct)`：返回要显示的文字，开头带"，"：
+    - 两个都有：`，目前阅读速度为 1.8 分钟/页，预计还需要 6.5 小时可以阅读完本书。`
+    - 剩余不足 1 小时：`……预计还需要 40 分钟可以阅读完本书。`
+    - 只有速度：`，目前阅读速度为 1.8 分钟/页，剩余时间还在统计。`
+    - 都没有：`，阅读速度还在统计。`
+    - 百分比大于等于 100：只显示速度那半句。
+    - 分钟/页保留 1 位小数，小时保留 1 位小数，分钟取整。
+- `src/content/pace.js`：classic script，整个文件包在 IIFE 里，负责 DOM：
+  - 从 content.js 接收位置：content.js 的 `reportPosition` 在报告位置时额外派发 `document.dispatchEvent(new CustomEvent('dra:position', { detail: { bookKey, visiblePageIds } }))`，pace.js 监听这个事件，不再自己算可见页和书 key（避免和 content.js 的判定不一致）。派发要放在 `send(...)` 之前：扩展被重新加载、阅读页还没刷新时，`chrome.runtime` 调用会同步抛出 Extension context invalidated，放在后面会被一起跳过。
+  - 找进度那行字：遍历 body 下的文本节点，找包含"当前阅读至"的文本节点，从它的父元素往上最多找 3 层，取第一个 textContent 匹配 `/当前阅读至\s*(\d+(?:\.\d+)?)\s*%/` 的元素作为宿主。缓存宿主，`isConnected` 为 false 时重新找。找不到时不显示，并在控制台打印一次 `[dra] 没找到"当前阅读至"`（只打一次，找到后再丢失时可以再打一次）。
+  - 显示：在宿主元素末尾追加 `<span class="dra-pace">`，字体颜色继承宿主。宿主被阅读器重新渲染导致 span 丢失时重新追加。文字没变就不写 DOM。
+  - 用一个 MutationObserver 观察 `document.body`（childList、characterData、subtree），去抖约 200ms，不要只观察宿主：阅读器更新百分比时可能整个替换宿主元素，挂在旧宿主上的观察器就失效了。回调里忽略只涉及 `.dra-pace` 自身的变动；之后检查宿主是否还连着、文字有没有变、span 还在不在，需要时重新找宿主、重新追加、刷新文字。
+  - content.js 现有的 MutationObserver 也要忽略只涉及 `.dra-pace` 的变动（和现在忽略 `dra-layer` 的做法一样），否则每次刷新速度文字都会触发一次完整 scan。
+  - 持久化：`chrome.storage.local` 的 `dra:v1:pace:<bookKey>`，存 `{ samples, screens, pct }`。可见页变化后最多每 5 秒写一次，`pagehide` 时再写一次。换书时（bookKey 变化）先保存旧书，再加载新书。
+- manifest.json 的 content_scripts.js 顺序：`content.js`、`pace-core.js`、`pace.js`。
+- config.js 加 `PACE` 的参考副本和 `paceKey(bookKey)`；以 pace-core.js 里的为准。
+
+### 11.4 测试
+
+新增 test/pace.test.js（通过 vm 加载 pace-core.js），用注入的 now 模拟时间：
+- 中位数和样本上限；少于 3 个样本时速度为 null。
+- 小于 3 秒、大于 600 秒的屏不计入速度，但计入每 1% 屏数的统计。
+- 隐藏期间的时间不计入。
+- 双页并排的一屏只算 1 屏；回看的屏（页块都已出现过）不计入速度和屏数。
+- 每 1% 屏数只在两次跳变之间计数；加载后的第一次跳变只定起点；跳读（增量大于 3 或变小）后重新定起点。
+- 剩余时间的计算；累计增量少于 2 时为 null。
+- formatPace 各种情况的文字。
+- saved() 与 createPaceTracker({ saved }) 往返一致。
+
+### 11.5 README
+
+"工作方式"加一句：阅读进度后面显示阅读速度和剩余时间，本地计算，不需要打开侧边栏。
