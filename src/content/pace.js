@@ -210,6 +210,7 @@
     tracker = null;
     pendingIds = null;
     dirty = false;
+    removeSpan(); // 新书的记录读回来之前，不能留着上一本书的文字
     const seq = ++loadSeq;
     load(key).then((saved) => {
       if (stopped || seq !== loadSeq) return; // 读取期间又换书了，这份结果已经过期
