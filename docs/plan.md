@@ -463,3 +463,64 @@ config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
 ### 9.9 README
 
 "工作方式"里补一句高亮规则：正文只划每段的关键句，可跳过段落变淡，段落类别在侧边栏看；划线占比在调试 tab 看。
+
+## 10. v0.3：三种线型区分划线句的类型
+
+背景：v0.2 的划线全是同一种实线。改成按每一句划线句的内容类型用三种线型，颜色仍然只用一种橙色，不再加颜色。类型按句子判断，不按段落 label：同一段里可以同时有观点句和方法句。
+
+| 类型 id | 名称 | 线型 | 含义 |
+|---|---|---|---|
+| claim | 观点 | 实线 | 作者的主张、判断、结论 |
+| method | 方法 | 波浪线 | 读者可以照着做的做法、步骤、规则、原则 |
+| fact | 事实 | 虚线 | 数据、研究结果、案例里的关键事实 |
+
+### 10.1 config.js
+
+新增 `MARK_TYPES`，按上表顺序（也是去重时的优先级）：
+`{ claim: { name: '观点', line: 'solid' }, method: { name: '方法', line: 'wavy' }, fact: { name: '事实', line: 'dashed' } }`，并导出 `MARK_TYPE_IDS = ['claim', 'method', 'fact']`。
+
+### 10.2 prompt.js
+
+- `PROMPT_VERSION = 3`。
+- 段落输出里的 `key` 从编号数组改成对象：`"key":{"claim":[1],"method":[3],"fact":[]}`。SYSTEM_PROMPT 里说明三类的含义（按上表），同一个编号只能出现在一类里，没有的类给空数组。原有的划线标准、"skippable 为 true 不划"、"全章约五分之一、宁少勿多"保留。
+- 示例 json 改成新格式。
+
+### 10.3 validate.js
+
+- 结果里的 `key` 字段改名为 `marks`：`[{ n, type }]`，按 n 升序。
+- 解析规则：`key` 是对象时，按 claim、method、fact 的顺序处理三个数组，每个数组沿用现在 toKey 的规则（数字或数字字符串、1 到单元数、去重）；同一个编号出现在多类时保留先处理到的那一类。`key` 是数组时（模型偶尔用旧格式），全部当 claim。其他情况、未知的类型名一律忽略。
+- skippable 为 true 或 unitCounts 里没有这个 id 时 `marks` 为 `[]`。
+
+### 10.4 analyzer.js
+
+- 每段结果把 `key` 换成 `marks`；`spans` 改成 `[start, end, type]` 三元组，按 n 的顺序；`keyChars` 不变。
+- compactResults 照旧输出 `spans`（现在带 type）。
+- `keySentences(p, result)` 返回 `[{ type, text }]`，判断条件从 `result.key` 改成 `result.marks`，type 取自 span 的第三项，缺失时当 claim。
+- `summarizeResults` 增加 `byMark: { claim, method, fact }`，统计各类划线句的数量（按 spans 计，缺 type 当 claim）。
+
+### 10.5 content.js
+
+- 每个 span 按 type 画线，三种线都用 SVG 描边（stroke），颜色沿用现在的橙色和不透明度，位置沿用现在的基线下方（`base + fs * keyLineDrop`）。尺寸都按这一行的字号 fs 计，不写死像素：
+  - claim：实线，`<line>`，线宽 `0.08 * fs`。
+  - fact：虚线，`<line>` 加 `stroke-dasharray`，划 `0.3 * fs`、空 `0.2 * fs`，线宽同上。
+  - method：波浪线，`<path>`，振幅 `0.1 * fs`、波长 `0.45 * fs`，用二次贝塞尔（Q 起头、后面接 T）从行首画到行尾，`fill="none"`，线宽 `0.07 * fs`；中心线比另外两种再往下 `0.1 * fs`，避免波峰碰到字。
+  - 没有 type 或 type 未知：按 claim 画。
+- 尺寸参数放进 HIGHLIGHT，config.js 里的参考副本同步修改。
+- 可跳过段落的遮罩和竖条不变。
+
+### 10.6 侧边栏
+
+- 段落卡片的划线句：每句单独一个 span，用 CSS `text-decoration` 画出和正文一样的线型（`underline solid|wavy|dashed`，颜色同橙色），多句之间仍用"……"连接。
+- 段落 tab 的工具栏里加一行图例：三种线型各配名称（"观点""方法""事实"），用同样的 CSS 画出来。
+- 调试 tab 的统计行加上各类划线句的数量。
+
+### 10.7 测试
+
+- validate：对象格式；旧的数组格式当 claim；同一编号出现在多类时的优先级；未知类型名忽略；越界和非法编号；skippable 为 true 时为空。
+- analyzer：spans 带 type、顺序按编号；keySentences 返回 type；summarizeResults 的 byMark；PROMPT_VERSION 为 3。
+- prompt：示例 json 是新格式，SYSTEM_PROMPT 仍不含变量。
+- 现有测试按新字段更新，全部通过。
+
+### 10.8 README
+
+高亮规则那句改成三种线型的说明。
