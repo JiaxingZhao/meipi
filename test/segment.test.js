@@ -302,3 +302,61 @@ test('空输入和只有图片的页不会报错', () => {
   assert.equal(mixed.paragraphs.length, 2);
   assert.equal(mixed.diagnostics.discontinuities.length, 0);
 });
+
+test('正文段落带 units，标题段落 units 为空数组，草稿里的字数组不会出现在输出里', () => {
+  const page = makePage({
+    pageIndex: 3,
+    lines: [
+      { text: '第一章', fs: 28 },
+      { text: '这是第一句话说完', x: 80 },
+      { text: '了。这是第二句话说完' },
+      { text: '了。' }, // 短行，段落结尾
+    ],
+  });
+  const { paragraphs } = segmentChapter([page]);
+  assert.equal(paragraphs.length, 2);
+  const [heading, body] = paragraphs;
+  assert.equal(heading.kind, 'heading');
+  assert.deepEqual(heading.units, []);
+  assert.equal(body.kind, 'text');
+  assert.deepEqual(body.units, [
+    { start: 9, end: 39, text: '这是第一句话说完了。' },
+    { start: 39, end: 69, text: '这是第二句话说完了。' },
+  ]);
+  for (const p of paragraphs) assert.ok(!Object.hasOwn(p, 'chars'), '输出不带字数组');
+});
+
+test('跨页段落：units 的 offset 取真实字的 offset，句子可以跨页', () => {
+  const p1 = makePage({
+    beginOffset: 0,
+    pageIndex: 0,
+    lines: [{ text: '这是第一句话说完', x: 80 }, { text: '了。这是第二句话说完' }],
+  });
+  // 两页之间隔着 100 字节的 HTML 标签，仍在连续阈值之内
+  const p2 = makePage({
+    beginOffset: p1.endOffset + 100,
+    pageIndex: 1,
+    lines: [{ text: '了。这是第三句话说完' }, { text: '了。' }],
+  });
+  const { paragraphs } = segmentChapter([p1, p2]);
+  assert.equal(paragraphs.length, 1);
+  const g = [...p1.glyphs, ...p2.glyphs];
+  assert.equal(g.length, 30);
+  assert.equal(g[18].o - g[17].o, 103); // 第二页开头确实有 offset 跳变
+
+  const { units } = paragraphs[0];
+  assert.deepEqual(
+    units.map((u) => u.text),
+    ['这是第一句话说完了。', '这是第二句话说完了。', '这是第三句话说完了。'],
+  );
+  // 第二句从第一页的行中间开始，到第二页的句号结束
+  assert.equal(units[0].start, g[0].o);
+  assert.equal(units[0].end, g[9].o + g[9].l);
+  assert.equal(units[1].start, g[10].o);
+  assert.equal(units[1].end, g[19].o + g[19].l);
+  assert.equal(units[2].start, g[20].o);
+  assert.equal(units[2].end, g[29].o + g[29].l);
+  // 单元的范围都在段落范围之内
+  assert.equal(units[0].start, paragraphs[0].start);
+  assert.equal(units[2].end, paragraphs[0].end);
+});

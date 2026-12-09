@@ -37,6 +37,12 @@ export const SEGMENT = {
   pageContiguityBytes: 400, // 相邻两页的 offset 间隔不超过它算连续
 };
 
+// 切句阈值，字数按字符计。
+export const SENTENCE = {
+  maxChars: 40, // 句子超过这个字数，就在逗号、冒号处再切成分句
+  minChars: 8, // 单元少于这个字数，并进相邻单元
+};
+
 // 分析相关的限制。
 export const ANALYZE = {
   maxBatchParagraphs: 30, // 每批段落数上限（标题不计）

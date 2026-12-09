@@ -4,9 +4,11 @@
 //   { pageId, chapterId, beginOffset, pxBottom, pageHeight, pageIndex,
 //     glyphs: [{ o, l, c, x, y, w, t, h, fs }], images: [{ o, x, y, w, h }] }
 // 输出的 Paragraph 结构：
-//   { id, chapterId, start, end, text, kind, pageIds, signals, partialStart, partialEnd }
+//   { id, chapterId, start, end, text, kind, pageIds, signals, partialStart, partialEnd, units }
+//   units 是正文段落按句子切出来的单元 [{ start, end, text }]（见 units.js），标题段落为空数组。
 
 import { SEGMENT } from './config.js';
+import { splitUnits } from './units.js';
 
 // 众数。并列时取较小值，保证结果与输入顺序无关。空数组返回 null。
 function modeOf(values) {
@@ -216,6 +218,7 @@ export function segmentChapter(pages, opts = SEGMENT) {
           start: g.o,
           end: g.o + g.l,
           text: g.c,
+          chars: [{ c: g.c, o: g.o, l: g.l }], // 切句用，不会出现在最终输出里
           kind: 'text',
           pageIds: [page.pageId],
           signals,
@@ -230,6 +233,7 @@ export function segmentChapter(pages, opts = SEGMENT) {
         breakReason = 'start';
       } else {
         cur.text += g.c;
+        cur.chars.push({ c: g.c, o: g.o, l: g.l });
         cur.end = g.o + g.l;
         if (cur.pageIds[cur.pageIds.length - 1] !== page.pageId) cur.pageIds.push(page.pageId);
         cur.fsSum += g.fs;
@@ -252,17 +256,19 @@ export function segmentChapter(pages, opts = SEGMENT) {
       partialStart = true;
     }
     const partialEnd = d.partialEnd || i === drafts.length - 1;
+    const kind = isHeading ? 'heading' : 'text';
     return {
       id: d.id,
       chapterId: d.chapterId,
       start: d.start,
       end: d.end,
       text: d.text,
-      kind: isHeading ? 'heading' : 'text',
+      kind,
       pageIds: d.pageIds,
       signals: d.signals,
       partialStart,
       partialEnd,
+      units: kind === 'text' ? splitUnits(d.chars) : [],
     };
   });
 
