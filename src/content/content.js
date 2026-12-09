@@ -19,13 +19,15 @@
     PING: 'dra:ping',
   };
   const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
+  // 正文上只分三档：核心论点画下划线；可跳过的段落变淡；论据和案例不做标记，类别看侧边栏。
+  // 不用底色填充，因为阅读器有白、米黄、护眼绿等多种背景，填充色叠上去容易发脏。
   const HIGHLIGHT = {
-    core: { rgb: '255,214,0', opacity: 0.28 },
-    evidence: { rgb: '66,133,244', opacity: 0.6 },
-    example: { rgb: '52,168,83', opacity: 0.6 },
-    veil: { rgb: '255,255,255', opacity: 0.55 },
-    skipBar: { rgb: '128,128,128', opacity: 0.6 },
-    barWidth: 3,
+    coreLine: { rgb: '214,120,0', opacity: 0.85 }, // 下划线颜色
+    coreLineWidth: 2, // 下划线粗细
+    coreLineDrop: 0.2, // 下划线在基线下方多远，以字号的倍数计
+    veilOpacity: 0.6, // 可跳过段落的遮罩不透明度，遮罩颜色取页面背景色
+    skipBar: { rgb: '128,128,128', opacity: 0.45 },
+    barWidth: 2,
     barOffset: 6,
   };
 
@@ -248,13 +250,15 @@
     let lastY = null;
     for (const g of glyphs) {
       if (cur === null || Math.abs(g.y - lastY) > LINE_TOLERANCE) {
-        cur = { minX: g.x, maxX: g.x + g.w, top: g.t, h: g.h };
+        cur = { minX: g.x, maxX: g.x + g.w, top: g.t, h: g.h, base: g.y, fs: g.fs };
         lines.push(cur);
       } else {
         cur.minX = Math.min(cur.minX, g.x);
         cur.maxX = Math.max(cur.maxX, g.x + g.w);
         cur.top = Math.min(cur.top, g.t);
         cur.h = Math.max(cur.h, g.h);
+        cur.base = Math.max(cur.base, g.y);
+        cur.fs = Math.max(cur.fs, g.fs);
       }
       lastY = g.y;
     }
@@ -268,7 +272,7 @@
   // 在 svg 上画高亮：底色层是第一个元素（style 之后，位于文字下面），遮罩层追加为最后一个元素。
   // 每次都先删掉旧的 g.dra-layer 再重画，即使这一页没有任何高亮也会放两个空层，
   // 这样可以靠层是否存在判断 svg 有没有被页面重新渲染掉。
-  function drawLayers(svg, result) {
+  function drawLayers(svg, result, bg) {
     removeLayers(svg);
     const under = makeG('dra-layer dra-under');
     const over = makeG('dra-layer dra-over');
@@ -279,6 +283,7 @@
       if (!Number.isFinite(o)) continue;
       const y = num(t, 'y', 0);
       const h = num(t, 'height', 0);
+      const fsMatch = /font-size:\s*([\d.]+)px/.exec(t.getAttribute('style') || '');
       glyphs.push({
         o,
         x: num(t, 'x', 0),
@@ -286,6 +291,7 @@
         w: num(t, 'width', 0),
         t: t.hasAttribute('top') ? num(t, 'top', y - h * 0.85) : y - h * 0.85,
         h,
+        fs: fsMatch ? parseFloat(fsMatch[1]) : h,
       });
     }
     glyphs.sort((a, b) => a.o - b.o);
@@ -308,14 +314,18 @@
       const bottom = lines[lines.length - 1].top + lines[lines.length - 1].h;
       const barX = minX - HIGHLIGHT.barOffset;
       if (isSkip(range)) {
-        for (const l of lines) addRect(over, l.minX, l.top, l.maxX - l.minX, l.h, HIGHLIGHT.veil);
+        // 遮罩用页面背景色，文字像是淡进背景里，不会出现白色方块
+        const veil = { rgb: bg, opacity: HIGHLIGHT.veilOpacity };
+        for (const l of lines) addRect(over, l.minX, l.top, l.maxX - l.minX, l.h, veil);
         addRect(under, barX, top, HIGHLIGHT.barWidth, bottom - top, HIGHLIGHT.skipBar);
       } else if (range.label === 'core') {
-        for (const l of lines) addRect(under, l.minX, l.top, l.maxX - l.minX, l.h, HIGHLIGHT.core);
-      } else if (range.label === 'evidence' || range.label === 'example') {
-        addRect(under, barX, top, HIGHLIGHT.barWidth, bottom - top, HIGHLIGHT[range.label]);
+        for (const l of lines) {
+          const y = l.base + l.fs * HIGHLIGHT.coreLineDrop;
+          addRect(over, l.minX, y, l.maxX - l.minX, HIGHLIGHT.coreLineWidth, HIGHLIGHT.coreLine);
+        }
       }
     });
+    over.setAttribute('data-bg', bg);
 
     const styleEl = svg.querySelector(':scope > style');
     if (styleEl) styleEl.after(under);
@@ -323,7 +333,21 @@
     svg.appendChild(over);
   }
 
+  // 页面背景色，形如 '167,200,160'。从页块往上找第一个不透明的背景色，找不到按白色处理。
+  function pageBackground(el) {
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      const m = /rgba?\(([^)]+)\)/.exec(getComputedStyle(n).backgroundColor || '');
+      if (!m) continue;
+      const parts = m[1].split(/[\s,/]+/).filter(Boolean).map(parseFloat);
+      const alpha = parts.length > 3 ? parts[3] : 1;
+      if (parts.length >= 3 && alpha > 0.5) return parts.slice(0, 3).map(Math.round).join(',');
+    }
+    return '255,255,255';
+  }
+
   function drawAll(book, blocks) {
+    // 切换阅读主题后背景色会变，记在遮罩层上，变了就重画
+    const bg = blocks.length ? pageBackground(blocks[0].el) : '255,255,255';
     for (const b of blocks) {
       const svg = b.el.querySelector('svg');
       if (!svg) continue;
@@ -337,8 +361,9 @@
         if (hasLayers(svg)) removeLayers(svg); // 结果被清除了
         continue;
       }
-      if (drawn.has(svg) && svg.querySelector(':scope > g.dra-over')) continue;
-      drawLayers(svg, result);
+      const over = svg.querySelector(':scope > g.dra-over');
+      if (drawn.has(svg) && over && over.getAttribute('data-bg') === bg) continue;
+      drawLayers(svg, result, bg);
       drawn.add(svg);
     }
   }

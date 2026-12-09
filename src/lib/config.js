@@ -62,13 +62,15 @@ export const LABELS = {
 };
 export const LABEL_IDS = Object.keys(LABELS);
 
-// 正文高亮样式的参考定义（content.js 里有一份副本）。
+// 正文高亮样式的参考定义（content.js 里有一份副本，以那份为准）。
+// 只分三档：核心论点画下划线；可跳过的段落用页面背景色遮罩变淡并加灰色竖条；论据和案例不标记。
 export const HIGHLIGHT = {
-  core: { type: 'fill', rgb: '255,214,0', opacity: 0.28 },
-  evidence: { type: 'bar', rgb: '66,133,244', opacity: 0.6 },
-  example: { type: 'bar', rgb: '52,168,83', opacity: 0.6 },
-  skip: { type: 'veil', veilRgb: '255,255,255', veilOpacity: 0.55, barRgb: '128,128,128', barOpacity: 0.6 },
-  barWidth: 3,
+  coreLine: { rgb: '214,120,0', opacity: 0.85 },
+  coreLineWidth: 2,
+  coreLineDrop: 0.2,
+  veilOpacity: 0.6,
+  skipBar: { rgb: '128,128,128', opacity: 0.45 },
+  barWidth: 2,
   barOffset: 6,
 };
 
