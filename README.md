@@ -1,0 +1,66 @@
+# 得到读书助手 v0.1
+
+Chrome MV3 插件，用在得到网页版电子书阅读器上。插件给每个段落标出它的作用（核心论点、论据、案例、修饰过渡、重复），写一句概括；可以跳过的段落额外说明原因；每章末尾可以生成一份要点清单。读者靠这些放心跳过修饰和重复的内容，又不会漏掉信息。
+
+没有依赖，没有构建步骤。分段规则目前没有用真实样本校准，所以带了调试视图和"导出样本"功能。
+
+当前状态：单测通过，浏览器里尚未验证。
+
+## 工作方式
+
+- 内容脚本读取阅读页 DOM（每个字是一个 svg text 节点），把页数据发给侧边栏。
+- 侧边栏按 offset 和版式信号把页数据切成段落，再调用 DeepSeek 分析，结果存进 `chrome.storage.local`。
+- 内容脚本读取结果，在正文 svg 上叠加高亮层，不修改任何文字节点。
+- 只有侧边栏打开时才会分析（调用放在侧边栏页面里，避免 service worker 被回收打断长请求），这同时也控制了花费。
+
+## 加载和验证步骤
+
+1. 打开 `chrome://extensions`，开启开发者模式，点"加载已解压的扩展程序"，选择本项目根目录。
+2. 刷新得到的阅读页（插件装好之前打开的页面没有加载内容脚本）。
+3. 点插件图标，打开侧边栏。
+4. 不填 key，先看"调试"tab 里的分段预览是否合理。点"导出样本"，把下载的文件放进 `fixtures/`（该目录已被 git 忽略，只留本地）。
+5. 在"设置"里填 DeepSeek API key，点"测试连接"。
+6. 打开"自动分析"，往后翻页，观察段落卡片、正文高亮和批次耗时。
+
+## 运行测试
+
+用 Node 内置测试运行器，开发时用的是 Node v24，没有 npm 依赖：
+
+```
+npm test
+```
+
+等价于 `node --test test/`。测试全部使用 mock fetch，不会调用真实的 DeepSeek API。
+
+## 目录
+
+```
+manifest.json
+src/background.js          点击图标时打开侧边栏
+src/content/content.js     classic script：读 DOM、上报、画高亮、导出样本
+src/content/content.css    高亮层样式
+src/lib/config.js          常量：阈值、标签、默认设置、存储 key
+src/lib/segment.js         页数据 -> 段落
+src/lib/prompt.js          system prompt 与每轮 user 消息
+src/lib/validate.js        解析和校验模型返回的 json
+src/lib/deepseek.js        调用 API，重试、超时、错误
+src/lib/analyzer.js        每章一个会话：分批、排队、调用、写结果
+src/sidepanel/             界面与调度
+test/                      node --test
+```
+
+## 存储
+
+所有数据都在 `chrome.storage.local`，key 如下：
+
+- `dra:v1:settings`：设置，API key 只存在这里。
+- `dra:v1:session:<书key>:<章节id>`：一章的对话历史、分析结果、失败次数、要点、批次日志、累计 usage。
+- `dra:v1:result:<书key>:<章节id>`：只含高亮需要的字段，供内容脚本读取。
+
+## 已知待验证项
+
+- 分段规则还没用真实样本校准，导出样本后再调 `src/lib/config.js` 里的 `SEGMENT` 阈值。
+- 书 ID 的取法没确认，调试 tab 里会显示当前推导出的 key。
+- 阅读器预加载的页数够不够，要用批次耗时和翻页速度来对照判断。
+- 正文有没有字体混淆，需要通过导出样本检查。
+- baseUrl 换成别的域名，需要在 `manifest.json` 的 `host_permissions` 里加上对应的域名。

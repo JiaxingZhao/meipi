@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "得到读书助手",
+  "version": "0.1.0",
+  "description": "给得到电子书的每个段落标注作用并概括，帮读者放心跳读。",
+  "permissions": ["sidePanel", "storage", "unlimitedStorage"],
+  "host_permissions": ["https://*.dedao.cn/*", "https://api.deepseek.com/*"],
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "src/sidepanel/sidepanel.html"
+  },
+  "action": {
+    "default_title": "得到读书助手"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.dedao.cn/*"],
+      "js": ["src/content/content.js"],
+      "css": ["src/content/content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "dedao-reading-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "得到读书助手：Chrome MV3 插件，无依赖、无构建步骤。",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}
