@@ -11,7 +11,8 @@ export function sessionKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}session:${bookKey}:${chapterId}`;
 }
 
-// result key 的值是 { [段落id]: { start, end, label, skippable } }，只给内容脚本画高亮用。
+// result key 的值是 { [段落id]: { start, end, label, skippable, spans } }，只给内容脚本画高亮用。
+// spans 是这一段里要划线的句子范围 [[start, end], ...]，start 和 end 是字节 offset。
 export function resultKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}result:${bookKey}:${chapterId}`;
 }

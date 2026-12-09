@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAnalyzer, planBatches, splitBatch, selectCandidates, emptySession } from '../src/lib/analyzer.js';
-import { SYSTEM_PROMPT, SUPPLEMENT_NOTE } from '../src/lib/prompt.js';
+import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE } from '../src/lib/prompt.js';
 import { ApiError } from '../src/lib/deepseek.js';
 import { sessionKey, resultKey } from '../src/lib/config.js';
 
@@ -34,6 +34,15 @@ function heading(i, text = '标题') {
 function paras(n, from = 0) {
   return Array.from({ length: n }, (_, k) => para(from + k));
 }
+// 给段落加上 n 个单元。每个单元 8 个字（"第1句话的文字。"），offset 间隔 9。
+function withUnits(p, n = 3) {
+  const units = Array.from({ length: n }, (_, k) => ({
+    start: p.start + k * 9,
+    end: p.start + k * 9 + 9,
+    text: `第${k + 1}句话的文字。`,
+  }));
+  return { ...p, units };
+}
 
 // mock storage：存取时都做深拷贝，模拟 chrome.storage.local 的序列化行为。
 function mockStorage() {
@@ -53,11 +62,18 @@ function mockStorage() {
 }
 
 // 内容故意带上奇怪的空白，这样任何"parse 后再 stringify"的做法都会让 assistant 内容发生变化。
-function validContent(ids, { omit = [], label = 'evidence' } = {}) {
+function validContent(ids, { omit = [], label = 'evidence', keys = {} } = {}) {
   const obj = {
     paragraphs: ids
       .filter((id) => !omit.includes(id))
-      .map((id) => ({ id, label, skippable: false, summary: '概括' + id, reason: '' })),
+      .map((id) => ({
+        id,
+        label,
+        skippable: false,
+        summary: '概括' + id,
+        reason: '',
+        ...(Object.hasOwn(keys, id) ? { key: keys[id] } : {}),
+      })),
     keyPoints: ['要点 ' + ids[0]],
     terms: [],
   };
@@ -274,7 +290,7 @@ test('跑完一批后 result key 立即写入，不必等整个流程结束', as
 
   const mid = storage.map.get(RKEY);
   assert.deepEqual(Object.keys(mid), ['p0', 'p100']);
-  assert.deepEqual(mid.p0, { start: 0, end: 30, label: 'evidence', skippable: false }); // 只含高亮需要的字段
+  assert.deepEqual(mid.p0, { start: 0, end: 30, label: 'evidence', skippable: false, spans: [] }); // 只含高亮需要的字段
   assert.equal(storage.map.get(SKEY).messages.length, 2);
   assert.equal(analyzer.isRunning(CH), true);
   assert.deepEqual([...analyzer.getInflight(CH)], ['p200', 'p300']);
@@ -605,4 +621,218 @@ test('生成清单失败：返回错误，不改变 session.messages', async () 
   assert.equal(session.checklist, null);
   assert.equal(session.messages.length, 2);
   assert.equal(session.batches.at(-1).ok, false);
+});
+
+test('结果带 key、spans、chars、keyChars，result key 只带 start、end、label、skippable、spans', async () => {
+  const list = [withUnits(para(0), 3), withUnits(para(1), 3), withUnits(para(2), 2)];
+  const { analyzer, client, storage } = setup({
+    handler: ({ ids }) => ({
+      // p100 的 key 里有越界和重复的编号；p200 不划线
+      content: validContent(ids, { keys: { p0: [1, 3], p100: [2, 2, 9, 0], p200: [] } }),
+    }),
+  });
+  await analyzer.analyzePending(CH, list);
+
+  // 请求里的段落行带句子编号
+  assert.ok(client.calls[0].last.includes('[p0] {1}第1句话的文字。{2}第2句话的文字。{3}第3句话的文字。\n'));
+  assert.ok(client.calls[0].last.includes('[p200] {1}第1句话的文字。{2}第2句话的文字。\n'));
+
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(session.results.p0, {
+    start: 0,
+    end: 30,
+    label: 'evidence',
+    skippable: false,
+    summary: '概括p0',
+    reason: '',
+    key: [1, 3],
+    spans: [
+      [0, 9],
+      [18, 27],
+    ],
+    chars: 10, // 整段正文的字数
+    keyChars: 16, // 第 1、3 句各 8 个字
+  });
+  assert.deepEqual(session.results.p100, {
+    start: 100,
+    end: 130,
+    label: 'evidence',
+    skippable: false,
+    summary: '概括p100',
+    reason: '',
+    key: [2],
+    spans: [[109, 118]],
+    chars: 10,
+    keyChars: 8,
+  });
+  assert.deepEqual(session.results.p200.key, []);
+  assert.deepEqual(session.results.p200.spans, []);
+  assert.equal(session.results.p200.keyChars, 0);
+  assert.equal(session.results.p200.chars, 10);
+
+  const compact = storage.map.get(RKEY);
+  assert.deepEqual(compact.p0, {
+    start: 0,
+    end: 30,
+    label: 'evidence',
+    skippable: false,
+    spans: [
+      [0, 9],
+      [18, 27],
+    ],
+  });
+  assert.deepEqual(compact.p100.spans, [[109, 118]]);
+  assert.deepEqual(compact.p200.spans, []);
+  for (const r of Object.values(compact)) {
+    assert.deepEqual(Object.keys(r).sort(), ['end', 'label', 'skippable', 'spans', 'start']);
+  }
+});
+
+test('可跳过的段落：key 被强制清空，spans 为空数组', async () => {
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({
+      content: JSON.stringify({
+        paragraphs: ids.map((id) => ({ id, label: 'filler', skippable: true, summary: 's', reason: '过渡', key: [1, 2] })),
+        keyPoints: [],
+        terms: [],
+      }),
+    }),
+  });
+  await analyzer.analyzePending(CH, [withUnits(para(0), 3)]);
+  const r = storage.map.get(SKEY).results.p0;
+  assert.equal(r.skippable, true);
+  assert.deepEqual([r.key, r.spans, r.keyChars], [[], [], 0]);
+  assert.equal(storage.map.get(RKEY).p0.skippable, true);
+  assert.deepEqual(storage.map.get(RKEY).p0.spans, []);
+});
+
+test('没有 units 的段落：模型返回的 key 一律丢弃，结果仍带 chars', async () => {
+  const { analyzer, client, storage } = setup({
+    handler: ({ ids }) => ({ content: validContent(ids, { keys: { p0: [1, 2] } }) }),
+  });
+  await analyzer.analyzePending(CH, [para(0)]);
+  assert.ok(client.calls[0].last.includes('[p0] 第00段的文字内容。\n')); // 旧格式，没有花括号编号
+  const r = storage.map.get(SKEY).results.p0;
+  assert.deepEqual([r.key, r.spans, r.chars, r.keyChars], [[], [], 10, 0]);
+});
+
+test('chars 和 keyChars 按码点计数，而不是 UTF-16 单元', async () => {
+  const p = {
+    ...para(0),
+    text: '😀😀😀😀。',
+    units: [{ start: 0, end: 15, text: '😀😀😀😀。' }],
+  };
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({ content: validContent(ids, { keys: { p0: [1] } }) }),
+  });
+  await analyzer.analyzePending(CH, [p]);
+  const r = storage.map.get(SKEY).results.p0;
+  assert.equal(r.chars, 5);
+  assert.equal(r.keyChars, 5);
+});
+
+test('新建的 session 带当前的 promptVersion，并随 persist 写入存储', async () => {
+  const { analyzer, storage } = setup();
+  assert.equal(emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }).promptVersion, PROMPT_VERSION);
+  await analyzer.analyzePending(CH, paras(1));
+  assert.equal(storage.map.get(SKEY).promptVersion, PROMPT_VERSION);
+  assert.equal(PROMPT_VERSION, 2);
+});
+
+test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）和版本号不等都一样', async () => {
+  for (const version of [undefined, 1, 0, 3, '2', null]) {
+    const storage = mockStorage();
+    const old = {
+      bookKey: BOOK,
+      chapterId: CH,
+      bookTitle: '旧书名',
+      messages: [
+        { role: 'user', content: '书名：旧\n\n[p0] 旧格式的段落\n请按要求输出 json。' },
+        { role: 'assistant', content: '{"paragraphs":[{"id":"p0","label":"core","skippable":false,"summary":"旧","reason":""}]}' },
+      ],
+      results: { p0: { start: 0, end: 30, label: 'core', skippable: false, summary: '旧', reason: '' } },
+      failures: { p100: 1 },
+      keyPoints: ['旧要点'],
+      terms: [{ term: '旧术语', explain: '旧' }],
+      checklist: { overview: '旧', checklist: [], at: 1 },
+      usage: { requests: 9, promptHit: 1, promptMiss: 1, completion: 1 },
+      batches: [{ at: 1, ms: 1, paragraphs: 1, chars: 1, usage: {}, ok: true, error: null }],
+    };
+    if (version !== undefined) old.promptVersion = version;
+    storage.map.set(SKEY, structuredClone(old));
+    storage.map.set(RKEY, { p0: { start: 0, end: 30, label: 'core', skippable: false } });
+
+    const { analyzer, client } = setup({ storage });
+    const loaded = await analyzer.getSession(CH);
+    assert.equal(loaded.promptVersion, PROMPT_VERSION, String(version));
+    assert.deepEqual(loaded.messages, [], String(version));
+    assert.deepEqual(loaded.results, {}, String(version));
+    assert.deepEqual(loaded.failures, {}, String(version));
+    assert.deepEqual(loaded.keyPoints, [], String(version));
+    assert.deepEqual(loaded.terms, [], String(version));
+    assert.equal(loaded.checklist, null, String(version));
+    assert.equal(loaded.usage.requests, 0, String(version));
+    assert.deepEqual(loaded.batches, [], String(version));
+    // 读取不会改动存储，旧数据留到下次 persist 才被覆盖
+    assert.deepEqual(storage.map.get(SKEY), old, String(version));
+
+    // 旧会话里已有结果的段落要重新分析，而且按首轮处理（没有旧的对话历史）
+    await analyzer.analyzePending(CH, paras(2));
+    assert.equal(client.calls.length, 1, String(version));
+    assert.deepEqual(client.calls[0].ids, ['p0', 'p100'], String(version));
+    assert.equal(client.calls[0].messages.length, 2, '请求里没有旧的对话历史');
+    assert.ok(client.calls[0].last.startsWith('书名：示例之书\n章节：' + CH), '按首轮处理，用的是新的书名');
+
+    const saved = storage.map.get(SKEY);
+    assert.equal(saved.promptVersion, PROMPT_VERSION, String(version));
+    assert.equal(saved.messages.length, 2);
+    assert.deepEqual(Object.keys(saved.results), ['p0', 'p100']);
+    assert.deepEqual(saved.keyPoints, ['要点 p0']);
+    assert.equal(saved.checklist, null);
+    assert.equal(saved.usage.requests, 1);
+    assert.deepEqual(Object.keys(storage.map.get(RKEY)), ['p0', 'p100']);
+    assert.deepEqual(storage.map.get(RKEY).p0.spans, []);
+  }
+});
+
+test('promptVersion 相同的 session 照常恢复；result 里缺 spans 的旧结果在 compact 时补成空数组', async () => {
+  const storage = mockStorage();
+  const kept = {
+    ...emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: '示例之书' }),
+    messages: [
+      { role: 'user', content: '书名：示例之书\n\n[p0] 第00段的文字内容。\n请按要求输出 json。' },
+      { role: 'assistant', content: validContent(['p0']) },
+    ],
+    results: { p0: { start: 0, end: 30, label: 'evidence', skippable: false, summary: 's', reason: '' } },
+    keyPoints: ['保留的要点'],
+  };
+  storage.map.set(SKEY, structuredClone(kept));
+
+  const { analyzer, client } = setup({ storage });
+  await analyzer.analyzePending(CH, paras(2));
+  assert.equal(client.calls.length, 1);
+  assert.deepEqual(client.calls[0].ids, ['p100']); // p0 已有结果，不重复分析
+  assert.equal(client.calls[0].messages.length, 4); // system + 旧的一轮 + 新 user
+  assert.equal(client.calls[0].messages[2].content, kept.messages[1].content);
+  const compact = storage.map.get(RKEY);
+  assert.deepEqual(compact.p0, { start: 0, end: 30, label: 'evidence', skippable: false, spans: [] });
+  assert.deepEqual(storage.map.get(SKEY).keyPoints, ['保留的要点', '要点 p100']);
+});
+
+test('已分析段落的 end 随后续加载变长时，只同步 end，不重算 spans 和 key', async () => {
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({ content: validContent(ids, { keys: { p0: [1] } }) }),
+  });
+  const first = withUnits(para(0, { partialEnd: true }), 2);
+  await analyzer.analyzePending(CH, [first], { includeTrailing: true });
+  const before = structuredClone(storage.map.get(SKEY).results.p0);
+  assert.deepEqual(before.spans, [[0, 9]]);
+
+  // 之后加载了更多页：同一个段落变长，单元也变多了
+  const longer = { ...withUnits(para(0), 4), end: 60 };
+  await analyzer.analyzePending(CH, [longer]);
+  const after = storage.map.get(SKEY).results.p0;
+  assert.equal(after.end, 60);
+  assert.deepEqual({ ...after, end: before.end }, before);
+  assert.deepEqual(storage.map.get(RKEY).p0.spans, [[0, 9]]);
 });

@@ -37,12 +37,30 @@ function toBool(value) {
   return undefined;
 }
 
+// 校验 key：整数数组，接受数字和数字字符串，只保留 1 到 count 之间的整数，去重，升序。
+// 不是数组、count 不是正整数时返回空数组。
+// 只转换 number 和 string 两种类型：Number(true) 是 1，Number(null) 是 0，不能直接套 Number()。
+function toKey(value, count) {
+  if (!Array.isArray(value) || !Number.isInteger(count) || count < 1) return [];
+  const seen = new Set();
+  for (const v of value) {
+    let n = NaN;
+    if (typeof v === 'number') n = v;
+    else if (typeof v === 'string' && /^\s*\d+\s*$/.test(v)) n = Number(v);
+    if (Number.isInteger(n) && n >= 1 && n <= count) seen.add(n);
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
 // 校验一批段落的返回。
 //   expectedIds：本批发送的段落 id。
-// 返回 { results: { id: { label, skippable, summary, reason } }, missing, extra, keyPoints, terms }
+//   unitCounts：{ 段落id: 该段的单元数 }，用来限定 key 的范围；缺省或没有这个 id 时 key 为空数组。
+// 返回 { results: { id: { label, skippable, summary, reason, key } }, missing, extra, keyPoints, terms }
 //   missing：expectedIds 里没有得到有效结果的 id（缺失、label 非法都算）。
 //   extra：返回里出现、但不在 expectedIds 里的 id（已丢弃）。
-export function validateBatch(value, expectedIds) {
+//   key 缺失或不合法不算这一段缺失，给空数组；skippable 为 true 的段落 key 一律为空数组。
+export function validateBatch(value, expectedIds, unitCounts = {}) {
+  const counts = unitCounts && typeof unitCounts === 'object' ? unitCounts : {};
   const expected = Array.from(expectedIds || []);
   const expectedSet = new Set(expected);
   const results = {};
@@ -69,6 +87,7 @@ export function validateBatch(value, expectedIds) {
       skippable,
       summary: toText(item.summary, LIMITS.summary),
       reason: toText(item.reason, LIMITS.reason),
+      key: skippable || !Object.hasOwn(counts, id) ? [] : toKey(item.key, counts[id]),
     };
   }
 

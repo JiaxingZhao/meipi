@@ -31,8 +31,8 @@ test('validateBatch：正常返回', () => {
   const r = validateBatch(value, ['p1', 'p2']);
   assert.deepEqual(r.missing, []);
   assert.deepEqual(r.extra, []);
-  assert.deepEqual(r.results.p1, { label: 'core', skippable: false, summary: '概括', reason: '' });
-  assert.deepEqual(r.results.p2, { label: 'filler', skippable: true, summary: '概括', reason: '过渡' });
+  assert.deepEqual(r.results.p1, { label: 'core', skippable: false, summary: '概括', reason: '', key: [] });
+  assert.deepEqual(r.results.p2, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', key: [] });
   assert.deepEqual(r.keyPoints, ['要点一']);
   assert.deepEqual(r.terms, [{ term: '术语', explain: '解释' }]);
 });
@@ -168,4 +168,82 @@ test('validateChecklist：overview 转成字符串，结构不对时返回空结
   // knownIds 可以是 Set
   const r = validateChecklist({ checklist: [{ point: 'a', paragraphIds: ['p1'] }] }, new Set(['p1']));
   assert.deepEqual(r.checklist[0].paragraphIds, ['p1']);
+});
+
+// ---------- key ----------
+
+function keyOf(key, count, extra = {}) {
+  const r = validateBatch({ paragraphs: [item('p1', { key, ...extra })] }, ['p1'], { p1: count });
+  assert.deepEqual(r.missing, [], 'key 的问题不算缺失');
+  return r.results.p1.key;
+}
+
+test('validateBatch：key 是整数数组，保留范围内的编号', () => {
+  assert.deepEqual(keyOf([1, 3], 3), [1, 3]);
+  assert.deepEqual(keyOf([2], 5), [2]);
+  assert.deepEqual(keyOf([], 3), []);
+  // 恰好等于单元数的编号保留，等于 0 或多 1 的丢弃
+  assert.deepEqual(keyOf([1, 3], 3), [1, 3]);
+  assert.deepEqual(keyOf([0, 4], 3), []);
+});
+
+test('validateBatch：key 越界的编号被丢弃', () => {
+  assert.deepEqual(keyOf([0, 1, 4, 99, -1, -3, 2], 3), [1, 2]);
+  assert.deepEqual(keyOf([1, 2], 1), [1]);
+});
+
+test('validateBatch：key 里不是整数的项被丢弃，布尔值和 null 不会被当成 1 和 0', () => {
+  assert.deepEqual(keyOf([1.5, 'a', null, true, false, {}, [1], undefined, 2.0, '', '  ', '1.5', '-1', '1e1', 'x2'], 3), [2]);
+  assert.deepEqual(keyOf([NaN, Infinity, -Infinity, 1], 3), [1]);
+});
+
+test('validateBatch：key 接受数字字符串', () => {
+  assert.deepEqual(keyOf(['2', ' 3 ', 1], 3), [1, 2, 3]);
+  assert.deepEqual(keyOf(['01'], 3), [1]);
+});
+
+test('validateBatch：key 去重并按升序排列', () => {
+  assert.deepEqual(keyOf([3, 1, 3, 2, 1, '2'], 3), [1, 2, 3]);
+  assert.deepEqual(keyOf([5, 2, 4], 5), [2, 4, 5]);
+});
+
+test('validateBatch：key 缺失或不是数组时给空数组，不算这一段缺失', () => {
+  for (const bad of [undefined, null, 1, '1,2', '[1,2]', true, { 0: 1 }]) {
+    assert.deepEqual(keyOf(bad, 3), [], String(bad));
+  }
+  const r = validateBatch({ paragraphs: [{ id: 'p1', label: 'evidence', skippable: false, summary: 's', reason: '' }] }, ['p1'], { p1: 3 });
+  assert.deepEqual(r.missing, []);
+  assert.deepEqual(r.results.p1.key, []);
+});
+
+test('validateBatch：skippable 为 true 的段落 key 强制为空数组', () => {
+  assert.deepEqual(keyOf([1, 2], 3, { label: 'filler', skippable: true }), []);
+  assert.deepEqual(keyOf([1, 2], 3, { label: 'evidence', skippable: 'true' }), []);
+  // skippable 缺失时按 label 推断：filler 和 repeat 是 true，所以 key 也是空
+  assert.deepEqual(keyOf([1, 2], 3, { label: 'repeat', skippable: undefined }), []);
+  // 不可跳过的段落保留 key；core 的 skippable 被强制为 false，所以 key 保留
+  assert.deepEqual(keyOf([1, 2], 3, { label: 'evidence', skippable: false }), [1, 2]);
+  assert.deepEqual(keyOf([1, 2], 3, { label: 'core', skippable: true }), [1, 2]);
+  // skippable 为 true 时其余字段照常
+  const r = validateBatch({ paragraphs: [item('p1', { label: 'filler', skippable: true, reason: '过渡', key: [1] })] }, ['p1'], { p1: 2 });
+  assert.deepEqual(r.results.p1, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', key: [] });
+});
+
+test('validateBatch：没有 unitCounts、或 unitCounts 里没有这个 id、或单元数为 0 时 key 为空数组', () => {
+  const value = { paragraphs: [item('p1', { key: [1, 2] }), item('p2', { key: [1] })] };
+  assert.deepEqual(validateBatch(value, ['p1', 'p2']).results.p1.key, []);
+  assert.deepEqual(validateBatch(value, ['p1', 'p2'], null).results.p1.key, []);
+  assert.deepEqual(validateBatch(value, ['p1', 'p2'], {}).results.p1.key, []);
+  const partial = validateBatch(value, ['p1', 'p2'], { p1: 2 });
+  assert.deepEqual(partial.results.p1.key, [1, 2]);
+  assert.deepEqual(partial.results.p2.key, []);
+  assert.deepEqual(validateBatch(value, ['p1', 'p2'], { p1: 0, p2: 0 }).results.p1.key, []);
+  assert.deepEqual(partial.missing, []);
+});
+
+test('validateBatch：各段的 key 按各自的单元数校验', () => {
+  const value = { paragraphs: [item('p1', { key: [1, 2, 3] }), item('p2', { key: [1, 2, 3] })] };
+  const r = validateBatch(value, ['p1', 'p2'], { p1: 2, p2: 3 });
+  assert.deepEqual(r.results.p1.key, [1, 2]);
+  assert.deepEqual(r.results.p2.key, [1, 2, 3]);
 });

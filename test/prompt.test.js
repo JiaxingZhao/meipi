@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as promptModule from '../src/lib/prompt.js';
 import {
+  PROMPT_VERSION,
   SYSTEM_PROMPT,
   SUPPLEMENT_NOTE,
   BATCH_TAIL,
@@ -24,7 +25,7 @@ test('SYSTEM_PROMPT 是固定字符串常量，包含必需的要素', () => {
   for (const label of ['core', 'evidence', 'example', 'filler', 'repeat']) {
     assert.ok(SYSTEM_PROMPT.includes(label), label);
   }
-  for (const word of ['skippable', 'summary', 'reason', 'keyPoints', 'terms', 'overview', 'checklist', 'json']) {
+  for (const word of ['skippable', 'summary', 'reason', 'key', 'keyPoints', 'terms', 'overview', 'checklist', 'json']) {
     assert.ok(SYSTEM_PROMPT.includes(word), word);
   }
   assert.ok(SYSTEM_PROMPT.includes('## '));
@@ -107,4 +108,73 @@ test('要点清单消息是固定字符串', () => {
   assert.equal(a, b);
   assert.ok(a.includes('json'));
   assert.ok(a.includes('要点清单'));
+});
+
+test('PROMPT_VERSION 是 2', () => {
+  assert.equal(PROMPT_VERSION, 2);
+});
+
+test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带 key，且仍然不含任何变量', () => {
+  assert.ok(SYSTEM_PROMPT.includes('{1}'));
+  assert.ok(SYSTEM_PROMPT.includes('{2}'));
+  assert.ok(SYSTEM_PROMPT.includes('"key":[1,3]'));
+  assert.ok(SYSTEM_PROMPT.includes('五分之一'));
+  assert.ok(SYSTEM_PROMPT.includes('宁少勿多'));
+  assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT));
+});
+
+const unitsA = [
+  { start: 0, end: 12, text: '第一句。' },
+  { start: 12, end: 24, text: '第二句。' },
+  { start: 24, end: 36, text: '第三句。' },
+];
+
+test('段落行：每个单元前加花括号编号，从 1 开始，单元之间没有空白', () => {
+  const msg = buildBatchMessage({
+    bookTitle: 'x',
+    chapterId: 'c',
+    paragraphs: [
+      { id: 'p0', kind: 'text', text: '\u3000\u3000第一句。 第二句。\u3000第三句。', units: unitsA },
+      { id: 'p36', kind: 'text', text: '独句。', units: [{ start: 36, end: 45, text: '独句。' }] },
+    ],
+  });
+  assert.equal(msg, '[p0] {1}第一句。{2}第二句。{3}第三句。\n[p36] {1}独句。\n' + BATCH_TAIL);
+});
+
+test('首轮消息里的段落行也带编号，标题行不变', () => {
+  const msg = buildBatchMessage({
+    bookTitle: '示例之书',
+    chapterId: 'Section13.xhtml',
+    isFirstTurn: true,
+    paragraphs: [
+      { id: 'p100', kind: 'heading', text: '第一节 起点', units: [] },
+      { id: 'p110', kind: 'text', text: '第一句。第二句。', units: unitsA.slice(0, 2) },
+    ],
+  });
+  assert.equal(
+    msg,
+    ['书名：示例之书', '章节：Section13.xhtml', '', '## 第一节 起点', '[p110] {1}第一句。{2}第二句。', BATCH_TAIL].join('\n'),
+  );
+});
+
+test('units 为空数组或缺失的正文段落按旧格式输出，且可以和带编号的段落混在一批里', () => {
+  const msg = buildBatchMessage({
+    bookTitle: 'x',
+    chapterId: 'c',
+    paragraphs: [
+      { id: 'p1', kind: 'text', text: '没有单元。', units: [] },
+      { id: 'p2', kind: 'text', text: '带单元。', units: [{ start: 0, end: 12, text: '带单元。' }] },
+      { id: 'p3', kind: 'text', text: '没有 units 字段。' },
+    ],
+  });
+  assert.equal(msg, ['[p1] 没有单元。', '[p2] {1}带单元。', '[p3] 没有 units 字段。', BATCH_TAIL].join('\n'));
+});
+
+test('单元文字里的换行也被压成空格，保证一段一行', () => {
+  const msg = buildBatchMessage({
+    bookTitle: 'x',
+    chapterId: 'c',
+    paragraphs: [{ id: 'p1', kind: 'text', text: '', units: [{ start: 0, end: 9, text: '甲\n乙。' }] }],
+  });
+  assert.equal(msg, '[p1] {1}甲 乙。\n' + BATCH_TAIL);
 });

@@ -8,9 +8,13 @@
 //
 // 对话历史（session.messages）只追加、不修改，assistant 一侧存 API 返回的原始字符串，
 // 这样后一次请求的前缀与前一次逐字相同，才能命中 DeepSeek 的上下文缓存。
+//
+// session 里记着 promptVersion。读出来的 session 版本与当前 PROMPT_VERSION 不一致（包括没有这个字段的
+// v0.1 旧数据）就整个丢弃、按空 session 处理：旧对话历史是旧格式，和新提示词混用会让模型不输出 key。
+// 存储里的旧数据在下次 persist 时被覆盖。
 
 import { ANALYZE, DEFAULT_SETTINGS, resultKey, sessionKey } from './config.js';
-import { SYSTEM_PROMPT, buildBatchMessage, buildChecklistMessage } from './prompt.js';
+import { PROMPT_VERSION, SYSTEM_PROMPT, buildBatchMessage, buildChecklistMessage } from './prompt.js';
 import { parseModelJson, validateBatch, validateChecklist } from './validate.js';
 
 function zeroUsage() {
@@ -22,6 +26,7 @@ export function emptySession({ bookKey, chapterId, bookTitle }) {
     bookKey,
     chapterId,
     bookTitle,
+    promptVersion: PROMPT_VERSION,
     messages: [],
     results: {},
     failures: {},
@@ -34,8 +39,11 @@ export function emptySession({ bookKey, chapterId, bookTitle }) {
 }
 
 // 把存储里读出来的 session 补齐缺失字段，避免旧数据或残缺数据让后面的代码报错。
+// promptVersion 要先在原始数据上检查：下面合并时空 session 自带当前版本号，
+// 先合并再检查的话，没有这个字段的旧数据会继承当前版本而被放过。
 function normalizeSession(stored, base) {
-  const s = { ...emptySession(base), ...(stored && typeof stored === 'object' ? stored : {}) };
+  const usable = stored && typeof stored === 'object' && stored.promptVersion === PROMPT_VERSION;
+  const s = { ...emptySession(base), ...(usable ? stored : {}) };
   s.messages = Array.isArray(s.messages) ? s.messages : [];
   s.results = s.results && typeof s.results === 'object' ? s.results : {};
   s.failures = s.failures && typeof s.failures === 'object' ? s.failures : {};
@@ -67,6 +75,10 @@ function sumUsage(a, b) {
     promptMiss: a.promptMiss + b.promptMiss,
     completion: a.completion + b.completion,
   };
+}
+
+function unitsOf(p) {
+  return Array.isArray(p.units) ? p.units : [];
 }
 
 // 选出这一轮要分析的段落：
@@ -169,11 +181,17 @@ export function createAnalyzer({
     return sessions.get(session.chapterId) !== session;
   }
 
-  // 高亮只需要 start、end、label、skippable。
+  // 高亮只需要 start、end、label、skippable、spans。
   function compactResults(session) {
     const out = {};
     for (const [id, r] of Object.entries(session.results)) {
-      out[id] = { start: r.start, end: r.end, label: r.label, skippable: r.skippable };
+      out[id] = {
+        start: r.start,
+        end: r.end,
+        label: r.label,
+        skippable: r.skippable,
+        spans: Array.isArray(r.spans) ? r.spans : [],
+      };
     }
     return out;
   }
@@ -226,6 +244,8 @@ export function createAnalyzer({
     const texts = items.filter((p) => p.kind !== 'heading');
     const ids = texts.map((p) => p.id);
     const chars = texts.reduce((sum, p) => sum + p.text.length, 0);
+    // 每段的单元数，用来限定模型返回的 key。没有 units 的段落按 0 个单元处理。
+    const unitCounts = Object.fromEntries(texts.map((p) => [p.id, unitsOf(p).length]));
     const userContent = buildBatchMessage({
       bookTitle: session.bookTitle,
       chapterId: session.chapterId,
@@ -275,7 +295,7 @@ export function createAnalyzer({
       return;
     }
 
-    const v = validateBatch(parsed.value, ids);
+    const v = validateBatch(parsed.value, ids, unitCounts);
     const okIds = Object.keys(v.results);
     if (okIds.length === 0) {
       markFailed(session, ids);
@@ -289,7 +309,24 @@ export function createAnalyzer({
     const byId = new Map(texts.map((p) => [p.id, p]));
     for (const id of okIds) {
       const p = byId.get(id);
-      session.results[id] = { start: p.start, end: p.end, ...v.results[id] };
+      const r = v.results[id];
+      // spans：key 里每个编号对应单元的 [start, end]（字节 offset）。
+      // chars 和 keyChars 按同一种方式计字（码点数），后者是划线单元的字数合计，前者是整段正文的字数。
+      const units = unitsOf(p);
+      const spans = r.key.map((n) => [units[n - 1].start, units[n - 1].end]);
+      const keyChars = r.key.reduce((sum, n) => sum + Array.from(units[n - 1].text).length, 0);
+      session.results[id] = {
+        start: p.start,
+        end: p.end,
+        label: r.label,
+        skippable: r.skippable,
+        summary: r.summary,
+        reason: r.reason,
+        key: r.key,
+        spans,
+        chars: Array.from(p.text).length,
+        keyChars,
+      };
     }
     markFailed(session, v.missing);
     for (const k of v.keyPoints) if (!session.keyPoints.includes(k)) session.keyPoints.push(k);
