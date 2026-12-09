@@ -564,7 +564,7 @@ function debugView(ch) {
         disabled: state.tab.id == null || !state.contentOk,
         onclick: onExport,
       }),
-      h('button', { type: 'button', text: '清除本章缓存', disabled: !ch, onclick: onClear }),
+      h('button', { type: 'button', text: state.ui.clearArmed ? '再点一次确认清除' : '清除本章缓存', disabled: !ch, onclick: onClear }),
     ),
   );
   if (state.ui.exportMsg) out.push(h('div', { class: 'msg' + (state.ui.exportErr ? ' err' : ''), text: state.ui.exportMsg }));
@@ -724,7 +724,18 @@ async function onClear() {
   const ch = currentChapter();
   const analyzer = currentAnalyzer();
   if (!ch || !analyzer) return;
-  if (!confirm('清除本章的分析缓存？已分析的结果和对话历史都会被删除。')) return;
+  // 侧边栏里不一定支持 confirm 弹窗，改成点两次确认：第一次只改按钮文字，5 秒内再点才清除。
+  if (!state.ui.clearArmed) {
+    state.ui.clearArmed = true;
+    renderPanel(true);
+    setTimeout(() => {
+      if (!state.ui.clearArmed) return;
+      state.ui.clearArmed = false;
+      renderPanel(true);
+    }, 5000);
+    return;
+  }
+  state.ui.clearArmed = false;
   await analyzer.clearChapter(ch);
   state.errors.delete(ch);
   state.ui.checklistError = '';
