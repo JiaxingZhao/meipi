@@ -87,6 +87,10 @@ function analyzePage(page, opts) {
   }
   for (const ln of lines) {
     const last = ln.glyphs[ln.glyphs.length - 1];
+    // 行首第一个非空白字的 x。阅读器可能用全角空格字符做首行缩进，
+    // 这时行首字的 x 等于左边距，要看空格后面第一个字的位置才能判断缩进。
+    const ink = ln.glyphs.find((g) => !/^\s*$/.test(g.c));
+    ln.inkX = ink ? ink.x : ln.glyphs[0].x;
     ln.endX = last.x + last.w;
     ln.endFs = last.fs;
     ln.rightEdge = info.rightEdge;
@@ -185,7 +189,7 @@ export function segmentChapter(pages, opts = SEGMENT) {
       }
 
       const g = entry.g;
-      const indent = entry.first && g.x - entry.line.leftMargin >= opts.indentChars * g.fs;
+      const indent = entry.first && entry.line.inkX - entry.line.leftMargin >= opts.indentChars * g.fs;
       let startNew = false;
       const signals = [];
 

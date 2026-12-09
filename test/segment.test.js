@@ -57,6 +57,23 @@ test('分段条件逐项验证：font || (gap && (indent || prevShort)) || (inde
   }
 });
 
+test('用全角空格做首行缩进时，同样识别为缩进', () => {
+  const page = makePage({
+    lines: [
+      { text: '\u3000\u3000' + chars(8, 0) },
+      { text: chars(10, 1) },
+      { text: '\u3000\u3000' + chars(8, 2) }, // 上一行是满行，没有 offset 断开，只靠缩进不分段
+      { text: chars(4, 3) }, // 短行
+      { text: '\u3000\u3000' + chars(8, 4), gapBefore: 12 }, // 缩进 + gap + 上一行短
+    ],
+  });
+  const { paragraphs } = segmentChapter([page]);
+  assert.equal(paragraphs.length, 2);
+  assert.equal(paragraphs[0].partialStart, false, '首段有缩进，是真正的段首');
+  assert.ok(paragraphs[0].signals.includes('indent'));
+  for (const s of ['gap', 'indent', 'prevShort']) assert.ok(paragraphs[1].signals.includes(s), s);
+});
+
 test('段落跨页时 offset 连续，不能被拆开', () => {
   const p1 = makePage({
     beginOffset: 0,
