@@ -36,7 +36,7 @@ function oneLine(text) {
 }
 
 // 拼装一批段落的 user 消息。
-//   paragraphs：这一批的段落（含标题段），按顺序；标题写成 "## 文字"，没有 id。
+//   paragraphs：这一批的段落（含标题段），按顺序；标题行以两个井号加空格开头，没有 id。
 //   isFirstTurn：本章会话的第一轮，开头加书名和章节。
 //   isSupplement：补充轮，开头加说明。
 export function buildBatchMessage({ bookTitle, chapterId, paragraphs, isFirstTurn = false, isSupplement = false }) {
