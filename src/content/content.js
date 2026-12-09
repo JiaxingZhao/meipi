@@ -266,8 +266,10 @@
     return lines;
   }
 
+  // 只看 skippable。模型偶尔给出 filler 加 skippable 为 false，这时按不可跳过处理，
+  // 和侧边栏的判断保持一致（skippable 缺失时，校验阶段已经按 label 补好）。
   function isSkip(range) {
-    return range.skippable === true || range.label === 'filler' || range.label === 'repeat';
+    return range.skippable === true;
   }
 
   // 在按 offset 升序排好的 glyphs 里取 s <= o < e 的字：二分找到第一个 o >= s 的位置，再往后取。
