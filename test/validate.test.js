@@ -31,8 +31,8 @@ test('validateBatch：正常返回', () => {
   const r = validateBatch(value, ['p1', 'p2']);
   assert.deepEqual(r.missing, []);
   assert.deepEqual(r.extra, []);
-  assert.deepEqual(r.results.p1, { label: 'core', skippable: false, summary: '概括', reason: '', key: [] });
-  assert.deepEqual(r.results.p2, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', key: [] });
+  assert.deepEqual(r.results.p1, { label: 'core', skippable: false, summary: '概括', reason: '', marks: [] });
+  assert.deepEqual(r.results.p2, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', marks: [] });
   assert.deepEqual(r.keyPoints, ['要点一']);
   assert.deepEqual(r.terms, [{ term: '术语', explain: '解释' }]);
 });
@@ -170,12 +170,18 @@ test('validateChecklist：overview 转成字符串，结构不对时返回空结
   assert.deepEqual(r.checklist[0].paragraphIds, ['p1']);
 });
 
-// ---------- key ----------
+// ---------- key 与 marks ----------
 
-function keyOf(key, count, extra = {}) {
+// 返回完整的 marks：[{ n, type }]
+function marksOf(key, count, extra = {}) {
   const r = validateBatch({ paragraphs: [item('p1', { key, ...extra })] }, ['p1'], { p1: count });
   assert.deepEqual(r.missing, [], 'key 的问题不算缺失');
-  return r.results.p1.key;
+  return r.results.p1.marks;
+}
+
+// 只看编号：下面这些测试关心的是编号的过滤规则，类型在后面单独测。key 用数组（旧格式）时全部是 claim。
+function keyOf(key, count, extra = {}) {
+  return marksOf(key, count, extra).map((m) => m.n);
 }
 
 test('validateBatch：key 是整数数组，保留范围内的编号', () => {
@@ -207,43 +213,134 @@ test('validateBatch：key 去重并按升序排列', () => {
   assert.deepEqual(keyOf([5, 2, 4], 5), [2, 4, 5]);
 });
 
-test('validateBatch：key 缺失或不是数组时给空数组，不算这一段缺失', () => {
-  for (const bad of [undefined, null, 1, '1,2', '[1,2]', true, { 0: 1 }]) {
-    assert.deepEqual(keyOf(bad, 3), [], String(bad));
+test('validateBatch：key 缺失或既不是数组也不是对象时 marks 为空数组，不算这一段缺失', () => {
+  for (const bad of [undefined, null, 1, '1,2', '[1,2]', true, false, '']) {
+    assert.deepEqual(marksOf(bad, 3), [], String(bad));
   }
   const r = validateBatch({ paragraphs: [{ id: 'p1', label: 'evidence', skippable: false, summary: 's', reason: '' }] }, ['p1'], { p1: 3 });
   assert.deepEqual(r.missing, []);
-  assert.deepEqual(r.results.p1.key, []);
+  assert.deepEqual(r.results.p1.marks, []);
 });
 
-test('validateBatch：skippable 为 true 的段落 key 强制为空数组', () => {
+test('validateBatch：skippable 为 true 的段落 marks 强制为空数组', () => {
   assert.deepEqual(keyOf([1, 2], 3, { label: 'filler', skippable: true }), []);
   assert.deepEqual(keyOf([1, 2], 3, { label: 'evidence', skippable: 'true' }), []);
-  // skippable 缺失时按 label 推断：filler 和 repeat 是 true，所以 key 也是空
+  // skippable 缺失时按 label 推断：filler 和 repeat 是 true，所以 marks 也是空
   assert.deepEqual(keyOf([1, 2], 3, { label: 'repeat', skippable: undefined }), []);
-  // 不可跳过的段落保留 key；core 的 skippable 被强制为 false，所以 key 保留
+  // 不可跳过的段落保留 marks；core 的 skippable 被强制为 false，所以 marks 保留
   assert.deepEqual(keyOf([1, 2], 3, { label: 'evidence', skippable: false }), [1, 2]);
   assert.deepEqual(keyOf([1, 2], 3, { label: 'core', skippable: true }), [1, 2]);
   // skippable 为 true 时其余字段照常
   const r = validateBatch({ paragraphs: [item('p1', { label: 'filler', skippable: true, reason: '过渡', key: [1] })] }, ['p1'], { p1: 2 });
-  assert.deepEqual(r.results.p1, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', key: [] });
+  assert.deepEqual(r.results.p1, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', marks: [] });
+  // 对象格式同样被清空
+  assert.deepEqual(marksOf({ claim: [1], method: [2], fact: [3] }, 3, { label: 'filler', skippable: true }), []);
 });
 
-test('validateBatch：没有 unitCounts、或 unitCounts 里没有这个 id、或单元数为 0 时 key 为空数组', () => {
-  const value = { paragraphs: [item('p1', { key: [1, 2] }), item('p2', { key: [1] })] };
-  assert.deepEqual(validateBatch(value, ['p1', 'p2']).results.p1.key, []);
-  assert.deepEqual(validateBatch(value, ['p1', 'p2'], null).results.p1.key, []);
-  assert.deepEqual(validateBatch(value, ['p1', 'p2'], {}).results.p1.key, []);
-  const partial = validateBatch(value, ['p1', 'p2'], { p1: 2 });
-  assert.deepEqual(partial.results.p1.key, [1, 2]);
-  assert.deepEqual(partial.results.p2.key, []);
-  assert.deepEqual(validateBatch(value, ['p1', 'p2'], { p1: 0, p2: 0 }).results.p1.key, []);
-  assert.deepEqual(partial.missing, []);
+test('validateBatch：没有 unitCounts、或 unitCounts 里没有这个 id、或单元数为 0 时 marks 为空数组', () => {
+  const obj = { claim: [1], method: [2] };
+  for (const key of [[1, 2], obj]) {
+    const value = { paragraphs: [item('p1', { key }), item('p2', { key })] };
+    assert.deepEqual(validateBatch(value, ['p1', 'p2']).results.p1.marks, []);
+    assert.deepEqual(validateBatch(value, ['p1', 'p2'], null).results.p1.marks, []);
+    assert.deepEqual(validateBatch(value, ['p1', 'p2'], {}).results.p1.marks, []);
+    const partial = validateBatch(value, ['p1', 'p2'], { p1: 2 });
+    assert.deepEqual(partial.results.p1.marks.map((m) => m.n), [1, 2]);
+    assert.deepEqual(partial.results.p2.marks, []);
+    assert.deepEqual(validateBatch(value, ['p1', 'p2'], { p1: 0, p2: 0 }).results.p1.marks, []);
+    assert.deepEqual(partial.missing, []);
+  }
 });
 
 test('validateBatch：各段的 key 按各自的单元数校验', () => {
   const value = { paragraphs: [item('p1', { key: [1, 2, 3] }), item('p2', { key: [1, 2, 3] })] };
   const r = validateBatch(value, ['p1', 'p2'], { p1: 2, p2: 3 });
-  assert.deepEqual(r.results.p1.key, [1, 2]);
-  assert.deepEqual(r.results.p2.key, [1, 2, 3]);
+  assert.deepEqual(r.results.p1.marks.map((m) => m.n), [1, 2]);
+  assert.deepEqual(r.results.p2.marks.map((m) => m.n), [1, 2, 3]);
+});
+
+test('validateBatch：key 是对象时按类型给出 marks，按编号升序，类型顺序和编号顺序可以交错', () => {
+  assert.deepEqual(marksOf({ claim: [1], method: [3], fact: [] }, 3), [
+    { n: 1, type: 'claim' },
+    { n: 3, type: 'method' },
+  ]);
+  // 对象里键的书写顺序、各类的编号顺序都不影响结果：按编号升序
+  assert.deepEqual(marksOf({ fact: [4, 2], method: [5, 1], claim: [3] }, 5), [
+    { n: 1, type: 'method' },
+    { n: 2, type: 'fact' },
+    { n: 3, type: 'claim' },
+    { n: 4, type: 'fact' },
+    { n: 5, type: 'method' },
+  ]);
+  // 缺少某一类、整个对象为空，都不报错
+  assert.deepEqual(marksOf({ fact: [2] }, 3), [{ n: 2, type: 'fact' }]);
+  assert.deepEqual(marksOf({}, 3), []);
+  assert.deepEqual(marksOf({ claim: [], method: [], fact: [] }, 3), []);
+});
+
+test('validateBatch：每一类的编号沿用同样的规则：数字字符串、去重、越界和非法值丢弃', () => {
+  assert.deepEqual(
+    marksOf({ claim: ['2', ' 1 ', 1, 9, 0, -1, 1.5, null, true, 'x'], method: [3, 3, '3'], fact: 'abc' }, 3),
+    [
+      { n: 1, type: 'claim' },
+      { n: 2, type: 'claim' },
+      { n: 3, type: 'method' },
+    ],
+  );
+  // 某一类不是数组（对象、数字、null）时这一类为空，其余类照常
+  assert.deepEqual(marksOf({ claim: { 0: 1 }, method: 2, fact: [3] }, 3), [{ n: 3, type: 'fact' }]);
+  assert.deepEqual(marksOf({ claim: null, method: undefined, fact: [1] }, 3), [{ n: 1, type: 'fact' }]);
+  // 编号上限按单元数
+  assert.deepEqual(marksOf({ claim: [1, 2], fact: [2, 3] }, 2), [
+    { n: 1, type: 'claim' },
+    { n: 2, type: 'claim' },
+  ]);
+});
+
+test('validateBatch：同一个编号出现在多类时，保留先处理到的类，优先级是 claim、method、fact', () => {
+  // 类型顺序和编号顺序交错：3 同时在 claim 和 method，1 在 method 和 fact，2 只在 fact
+  assert.deepEqual(marksOf({ claim: [3], method: [1, 3], fact: [2, 1] }, 3), [
+    { n: 1, type: 'method' },
+    { n: 2, type: 'fact' },
+    { n: 3, type: 'claim' },
+  ]);
+  assert.deepEqual(marksOf({ claim: [1], method: [1], fact: [1] }, 1), [{ n: 1, type: 'claim' }]);
+  assert.deepEqual(marksOf({ method: [2], fact: [2] }, 2), [{ n: 2, type: 'method' }]);
+  // 键的书写顺序不影响优先级
+  assert.deepEqual(marksOf({ fact: [1], method: [1], claim: [1] }, 1), [{ n: 1, type: 'claim' }]);
+  assert.deepEqual(marksOf({ fact: [1], method: [1] }, 1), [{ n: 1, type: 'method' }]);
+});
+
+test('validateBatch：key 是旧格式的数组时全部当 claim', () => {
+  assert.deepEqual(marksOf([3, 1, '2', 1, 9], 3), [
+    { n: 1, type: 'claim' },
+    { n: 2, type: 'claim' },
+    { n: 3, type: 'claim' },
+  ]);
+  assert.deepEqual(marksOf([], 3), []);
+});
+
+test('validateBatch：对象里未知的类型名一律忽略，大小写不同也算未知', () => {
+  assert.deepEqual(marksOf({ claim: [1], opinion: [2], Method: [3], FACT: [3], other: [1, 2, 3] }, 3), [{ n: 1, type: 'claim' }]);
+  assert.deepEqual(marksOf({ opinion: [1], bogus: [2] }, 3), []);
+  // 对象自带的名字不会被当成类型
+  assert.deepEqual(marksOf({ constructor: [1], toString: [2] }, 3), []);
+  assert.deepEqual(marksOf(JSON.parse('{"__proto__":[1],"claim":[2]}'), 3), [{ n: 2, type: 'claim' }]);
+});
+
+test('validateBatch：对象格式的 key 同样受 unitCounts 限制，且各段按各自的单元数', () => {
+  const value = {
+    paragraphs: [item('p1', { key: { claim: [1, 2, 3], fact: [4] } }), item('p2', { key: { claim: [1, 2, 3], fact: [4] } })],
+  };
+  const r = validateBatch(value, ['p1', 'p2'], { p1: 2, p2: 4 });
+  assert.deepEqual(r.results.p1.marks, [
+    { n: 1, type: 'claim' },
+    { n: 2, type: 'claim' },
+  ]);
+  assert.deepEqual(r.results.p2.marks, [
+    { n: 1, type: 'claim' },
+    { n: 2, type: 'claim' },
+    { n: 3, type: 'claim' },
+    { n: 4, type: 'fact' },
+  ]);
 });

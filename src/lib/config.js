@@ -12,7 +12,8 @@ export function sessionKey(bookKey, chapterId) {
 }
 
 // result key 的值是 { [段落id]: { start, end, label, skippable, spans } }，只给内容脚本画高亮用。
-// spans 是这一段里要划线的句子范围 [[start, end], ...]，start 和 end 是字节 offset。
+// spans 是这一段里要划线的句子 [[start, end, type], ...]，start 和 end 是字节 offset，
+// type 是 MARK_TYPE_IDS 之一，决定画哪种线型（缺失或未知时按 claim 处理）。
 export function resultKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}result:${bookKey}:${chapterId}`;
 }
@@ -68,6 +69,17 @@ export const LABELS = {
   repeat: { name: '重复', color: '#b0a090' },
 };
 export const LABEL_IDS = Object.keys(LABELS);
+
+// 划线句的三种类型，按句子判断，不按段落的 label：同一段里可以同时有观点句和方法句。
+// name 是界面上的中文名，line 是线型：solid 实线、wavy 波浪线、dashed 虚线，
+// 同时也是侧边栏 CSS text-decoration-style 的取值。颜色三种都一样，只靠线型区分。
+// 这里的顺序（claim、method、fact）也是同一个句子被模型标成多类时的优先级。
+export const MARK_TYPES = {
+  claim: { name: '观点', line: 'solid' }, // 作者的主张、判断、结论
+  method: { name: '方法', line: 'wavy' }, // 读者可以照着做的做法、步骤、规则、原则
+  fact: { name: '事实', line: 'dashed' }, // 数据、研究结果、案例里的关键事实
+};
+export const MARK_TYPE_IDS = ['claim', 'method', 'fact'];
 
 // 正文高亮样式的参考定义（content.js 里有一份副本，以那份为准）。
 // 只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落用页面背景色遮罩变淡并加灰色竖条。

@@ -623,12 +623,20 @@ test('生成清单失败：返回错误，不改变 session.messages', async () 
   assert.equal(session.batches.at(-1).ok, false);
 });
 
-test('结果带 key、spans、chars、keyChars，result key 只带 start、end、label、skippable、spans', async () => {
+test('结果带 marks、spans（带类型的三元组）、chars、keyChars，result key 只带 start、end、label、skippable、spans', async () => {
   const list = [withUnits(para(0), 3), withUnits(para(1), 3), withUnits(para(2), 2)];
   const { analyzer, client, storage } = setup({
     handler: ({ ids }) => ({
-      // p100 的 key 里有越界和重复的编号；p200 不划线
-      content: validContent(ids, { keys: { p0: [1, 3], p100: [2, 2, 9, 0], p200: [] } }),
+      content: validContent(ids, {
+        keys: {
+          // p0：类型的顺序和编号的顺序交错，结果要按编号排
+          p0: { claim: [3], method: [1], fact: [2] },
+          // p100：旧格式的数组，当成 claim，里面有越界和重复的编号
+          p100: [2, 2, 9, 0],
+          // p200 不划线
+          p200: { claim: [], method: [], fact: [] },
+        },
+      }),
     }),
   });
   await analyzer.analyzePending(CH, list);
@@ -645,13 +653,18 @@ test('结果带 key、spans、chars、keyChars，result key 只带 start、end�
     skippable: false,
     summary: '概括p0',
     reason: '',
-    key: [1, 3],
+    marks: [
+      { n: 1, type: 'method' },
+      { n: 2, type: 'fact' },
+      { n: 3, type: 'claim' },
+    ],
     spans: [
-      [0, 9],
-      [18, 27],
+      [0, 9, 'method'],
+      [9, 18, 'fact'],
+      [18, 27, 'claim'],
     ],
     chars: 10, // 整段正文的字数
-    keyChars: 16, // 第 1、3 句各 8 个字
+    keyChars: 24, // 三句各 8 个字
   });
   assert.deepEqual(session.results.p100, {
     start: 100,
@@ -660,15 +673,16 @@ test('结果带 key、spans、chars、keyChars，result key 只带 start、end�
     skippable: false,
     summary: '概括p100',
     reason: '',
-    key: [2],
-    spans: [[109, 118]],
+    marks: [{ n: 2, type: 'claim' }],
+    spans: [[109, 118, 'claim']],
     chars: 10,
     keyChars: 8,
   });
-  assert.deepEqual(session.results.p200.key, []);
+  assert.deepEqual(session.results.p200.marks, []);
   assert.deepEqual(session.results.p200.spans, []);
   assert.equal(session.results.p200.keyChars, 0);
   assert.equal(session.results.p200.chars, 10);
+  assert.ok(!Object.hasOwn(session.results.p0, 'key'), '结果里不再有旧的 key 字段');
 
   const compact = storage.map.get(RKEY);
   assert.deepEqual(compact.p0, {
@@ -677,22 +691,23 @@ test('结果带 key、spans、chars、keyChars，result key 只带 start、end�
     label: 'evidence',
     skippable: false,
     spans: [
-      [0, 9],
-      [18, 27],
+      [0, 9, 'method'],
+      [9, 18, 'fact'],
+      [18, 27, 'claim'],
     ],
   });
-  assert.deepEqual(compact.p100.spans, [[109, 118]]);
+  assert.deepEqual(compact.p100.spans, [[109, 118, 'claim']]);
   assert.deepEqual(compact.p200.spans, []);
   for (const r of Object.values(compact)) {
     assert.deepEqual(Object.keys(r).sort(), ['end', 'label', 'skippable', 'spans', 'start']);
   }
 });
 
-test('可跳过的段落：key 被强制清空，spans 为空数组', async () => {
+test('可跳过的段落：marks 被强制清空，spans 为空数组', async () => {
   const { analyzer, storage } = setup({
     handler: ({ ids }) => ({
       content: JSON.stringify({
-        paragraphs: ids.map((id) => ({ id, label: 'filler', skippable: true, summary: 's', reason: '过渡', key: [1, 2] })),
+        paragraphs: ids.map((id) => ({ id, label: 'filler', skippable: true, summary: 's', reason: '过渡', key: { claim: [1], method: [2] } })),
         keyPoints: [],
         terms: [],
       }),
@@ -701,19 +716,19 @@ test('可跳过的段落：key 被强制清空，spans 为空数组', async () =
   await analyzer.analyzePending(CH, [withUnits(para(0), 3)]);
   const r = storage.map.get(SKEY).results.p0;
   assert.equal(r.skippable, true);
-  assert.deepEqual([r.key, r.spans, r.keyChars], [[], [], 0]);
+  assert.deepEqual([r.marks, r.spans, r.keyChars], [[], [], 0]);
   assert.equal(storage.map.get(RKEY).p0.skippable, true);
   assert.deepEqual(storage.map.get(RKEY).p0.spans, []);
 });
 
-test('没有 units 的段落：模型返回的 key 一律丢弃，结果仍带 chars', async () => {
+test('没有 units 的段落：模型返回的 key 一律丢弃，marks 和 spans 为空，结果仍带 chars', async () => {
   const { analyzer, client, storage } = setup({
-    handler: ({ ids }) => ({ content: validContent(ids, { keys: { p0: [1, 2] } }) }),
+    handler: ({ ids }) => ({ content: validContent(ids, { keys: { p0: { claim: [1], fact: [2] } } }) }),
   });
   await analyzer.analyzePending(CH, [para(0)]);
   assert.ok(client.calls[0].last.includes('[p0] 第00段的文字内容。\n')); // 旧格式，没有花括号编号
   const r = storage.map.get(SKEY).results.p0;
-  assert.deepEqual([r.key, r.spans, r.chars, r.keyChars], [[], [], 10, 0]);
+  assert.deepEqual([r.marks, r.spans, r.chars, r.keyChars], [[], [], 10, 0]);
 });
 
 test('chars 和 keyChars 按码点计数，而不是 UTF-16 单元', async () => {
@@ -736,11 +751,11 @@ test('新建的 session 带当前的 promptVersion，并随 persist 写入存储
   assert.equal(emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }).promptVersion, PROMPT_VERSION);
   await analyzer.analyzePending(CH, paras(1));
   assert.equal(storage.map.get(SKEY).promptVersion, PROMPT_VERSION);
-  assert.equal(PROMPT_VERSION, 2);
+  assert.equal(PROMPT_VERSION, 3);
 });
 
-test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）和版本号不等都一样', async () => {
-  for (const version of [undefined, 1, 0, 3, '2', null]) {
+test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2 和其他版本号都一样', async () => {
+  for (const version of [undefined, 1, 2, 0, 4, '3', null]) {
     const storage = mockStorage();
     const old = {
       bookKey: BOOK,
@@ -750,7 +765,9 @@ test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段
         { role: 'user', content: '书名：旧\n\n[p0] 旧格式的段落\n请按要求输出 json。' },
         { role: 'assistant', content: '{"paragraphs":[{"id":"p0","label":"core","skippable":false,"summary":"旧","reason":""}]}' },
       ],
-      results: { p0: { start: 0, end: 30, label: 'core', skippable: false, summary: '旧', reason: '' } },
+      results: {
+        p0: { start: 0, end: 30, label: 'core', skippable: false, summary: '旧', reason: '', key: [1], spans: [[0, 9]], chars: 10, keyChars: 8 },
+      },
       failures: { p100: 1 },
       keyPoints: ['旧要点'],
       terms: [{ term: '旧术语', explain: '旧' }],
@@ -760,7 +777,7 @@ test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段
     };
     if (version !== undefined) old.promptVersion = version;
     storage.map.set(SKEY, structuredClone(old));
-    storage.map.set(RKEY, { p0: { start: 0, end: 30, label: 'core', skippable: false } });
+    storage.map.set(RKEY, { p0: { start: 0, end: 30, label: 'core', skippable: false, spans: [[0, 9]] } });
 
     const { analyzer, client } = setup({ storage });
     const loaded = await analyzer.getSession(CH);
@@ -820,14 +837,14 @@ test('promptVersion 相同的 session 照常恢复；result 里缺 spans 的旧�
   assert.deepEqual(storage.map.get(SKEY).keyPoints, ['保留的要点', '要点 p100']);
 });
 
-test('已分析段落的 end 随后续加载变长时，只同步 end，不重算 spans 和 key', async () => {
+test('已分析段落的 end 随后续加载变长时，只同步 end，不重算 spans 和 marks', async () => {
   const { analyzer, storage } = setup({
-    handler: ({ ids }) => ({ content: validContent(ids, { keys: { p0: [1] } }) }),
+    handler: ({ ids }) => ({ content: validContent(ids, { keys: { p0: { fact: [1] } } }) }),
   });
   const first = withUnits(para(0, { partialEnd: true }), 2);
   await analyzer.analyzePending(CH, [first], { includeTrailing: true });
   const before = structuredClone(storage.map.get(SKEY).results.p0);
-  assert.deepEqual(before.spans, [[0, 9]]);
+  assert.deepEqual(before.spans, [[0, 9, 'fact']]);
 
   // 之后加载了更多页：同一个段落变长，单元也变多了
   const longer = { ...withUnits(para(0), 4), end: 60 };
@@ -835,26 +852,58 @@ test('已分析段落的 end 随后续加载变长时，只同步 end，不重�
   const after = storage.map.get(SKEY).results.p0;
   assert.equal(after.end, 60);
   assert.deepEqual({ ...after, end: before.end }, before);
-  assert.deepEqual(storage.map.get(RKEY).p0.spans, [[0, 9]]);
+  assert.deepEqual(storage.map.get(RKEY).p0.spans, [[0, 9, 'fact']]);
 });
 
-test('keySentences：按 spans 取划线句原文，key 为空或没有 spans 时返回空数组', () => {
+test('keySentences：按 spans 取划线句，返回 { type, text }，type 取自 span 的第三项', () => {
   const p = withUnits(para(0), 4);
   const base = { label: 'evidence', skippable: false };
+  // 类型不按编号排列，返回顺序跟 spans 的顺序
   assert.deepEqual(
-    keySentences(p, { ...base, key: [1, 3], spans: [[0, 9], [18, 27]] }),
-    ['第1句话的文字。', '第3句话的文字。'],
+    keySentences(p, {
+      ...base,
+      marks: [{ n: 1, type: 'method' }, { n: 2, type: 'claim' }, { n: 4, type: 'fact' }],
+      spans: [[0, 9, 'method'], [9, 18, 'claim'], [27, 36, 'fact']],
+    }),
+    [
+      { type: 'method', text: '第1句话的文字。' },
+      { type: 'claim', text: '第2句话的文字。' },
+      { type: 'fact', text: '第4句话的文字。' },
+    ],
   );
-  assert.deepEqual(keySentences(p, { ...base, key: [], spans: [] }), []);
-  assert.deepEqual(keySentences(p, { ...base, key: [1] }), []); // 没有 spans 的旧结果
+});
+
+test('keySentences：span 缺少 type 或 type 未知时当 claim', () => {
+  const p = withUnits(para(0), 4);
+  const base = { label: 'evidence', skippable: false, marks: [{ n: 1, type: 'claim' }] };
+  assert.deepEqual(
+    keySentences(p, { ...base, spans: [[0, 9], [9, 18, undefined], [18, 27, 'opinion'], [27, 36, null]] }),
+    [
+      { type: 'claim', text: '第1句话的文字。' },
+      { type: 'claim', text: '第2句话的文字。' },
+      { type: 'claim', text: '第3句话的文字。' },
+      { type: 'claim', text: '第4句话的文字。' },
+    ],
+  );
+});
+
+test('keySentences：marks 为空、缺失，或没有 spans 时返回空数组', () => {
+  const p = withUnits(para(0), 4);
+  const base = { label: 'evidence', skippable: false };
+  assert.deepEqual(keySentences(p, { ...base, marks: [], spans: [] }), []);
+  assert.deepEqual(keySentences(p, { ...base, marks: [], spans: [[0, 9, 'claim']] }), []); // 判断条件是 marks
+  assert.deepEqual(keySentences(p, { ...base, spans: [[0, 9, 'claim']] }), []); // 没有 marks 的旧结果
+  assert.deepEqual(keySentences(p, { ...base, key: [1], spans: [[0, 9]] }), []); // v0.2 的旧结果只有 key
+  assert.deepEqual(keySentences(p, { ...base, marks: [{ n: 1, type: 'claim' }] }), []); // 没有 spans
   assert.deepEqual(keySentences(p, null), []);
   assert.deepEqual(keySentences(p, undefined), []);
   // 没有 units 的段落、畸形的 span
-  assert.deepEqual(keySentences(para(0), { ...base, key: [1], spans: [[0, 9]] }), []);
-  assert.deepEqual(keySentences(p, { ...base, key: [1], spans: ['x', [1], [NaN, 5], null, [400, 500]] }), []);
+  const one = { marks: [{ n: 1, type: 'claim' }] };
+  assert.deepEqual(keySentences(para(0), { ...base, ...one, spans: [[0, 9, 'claim']] }), []);
+  assert.deepEqual(keySentences(p, { ...base, ...one, spans: ['x', [1], [NaN, 5, 'fact'], null, [400, 500, 'fact']] }), []);
 });
 
-test('keySentences：后来加载了更多页、末尾的单元变长后，按 offset 重叠仍然能找到对应的单元', () => {
+test('keySentences：后来加载了更多页、末尾的单元变长后，按 offset 重叠仍然能找到对应的单元，类型不变', () => {
   // 分析时最后一个单元是 [18, 27)，之后同一个句子变长成 [18, 45)
   const grown = {
     ...para(0),
@@ -864,29 +913,42 @@ test('keySentences：后来加载了更多页、末尾的单元变长后，按 o
       { start: 18, end: 45, text: '第3句话的文字，后来才加载出来的后半句。' },
     ],
   };
-  const r = { label: 'core', skippable: false, key: [3], spans: [[18, 27]] };
-  assert.deepEqual(keySentences(grown, r), ['第3句话的文字，后来才加载出来的后半句。']);
+  const r = { label: 'core', skippable: false, marks: [{ n: 3, type: 'method' }], spans: [[18, 27, 'method']] };
+  assert.deepEqual(keySentences(grown, r), [{ type: 'method', text: '第3句话的文字，后来才加载出来的后半句。' }]);
   // 相邻的单元只是首尾相接，不算重叠
-  assert.deepEqual(keySentences(grown, { ...r, key: [2], spans: [[9, 18]] }), ['第2句话的文字。']);
+  assert.deepEqual(
+    keySentences(grown, { ...r, marks: [{ n: 2, type: 'fact' }], spans: [[9, 18, 'fact']] }),
+    [{ type: 'fact', text: '第2句话的文字。' }],
+  );
 });
 
-test('summarizeResults：已分析段数、各类段数、可跳过段数、划线占比', () => {
+test('summarizeResults：已分析段数、各类段数、各类划线句数、可跳过段数、划线占比', () => {
   const results = {
-    p0: { label: 'core', skippable: false, chars: 100, keyChars: 30 },
-    p1: { label: 'evidence', skippable: false, chars: 100, keyChars: 10 },
-    p2: { label: 'evidence', skippable: true, chars: 50, keyChars: 0 },
+    p0: { label: 'core', skippable: false, chars: 100, keyChars: 30, spans: [[0, 9, 'claim'], [9, 18, 'method'], [18, 27, 'fact']] },
+    p1: { label: 'evidence', skippable: false, chars: 100, keyChars: 10, spans: [[0, 9, 'fact'], [9, 18, 'fact']] },
+    p2: { label: 'evidence', skippable: true, chars: 50, keyChars: 0, spans: [] },
     p3: { label: 'filler', skippable: true, chars: 50, keyChars: 0 },
     p4: { label: 'repeat', skippable: true }, // 旧结果，没有 chars，不计入占比
-    p5: { label: 'example', skippable: false, chars: 100, keyChars: 10 },
+    p5: { label: 'example', skippable: false, chars: 100, keyChars: 10, spans: [[0, 9, 'method']] },
     p6: null,
   };
   const r = summarizeResults(results);
   assert.equal(r.analyzed, 6);
   assert.deepEqual(r.byLabel, { core: 1, evidence: 2, example: 1, filler: 1, repeat: 1 });
+  assert.deepEqual(r.byMark, { claim: 1, method: 2, fact: 3 });
   assert.equal(r.skippable, 3);
   assert.equal(r.chars, 400);
   assert.equal(r.keyChars, 50);
   assert.equal(r.ratio, 50 / 400);
+});
+
+test('summarizeResults：spans 里缺 type 或 type 未知的算 claim，畸形的 span 不计', () => {
+  const r = summarizeResults({
+    p0: { label: 'core', skippable: false, spans: [[0, 9], [9, 18, undefined], [18, 27, 'opinion'], [27, 36, 'fact'], 'x', null, 5] },
+    p1: { label: 'core', skippable: false, spans: 'abc' }, // spans 不是数组
+  });
+  assert.deepEqual(r.byMark, { claim: 3, method: 0, fact: 1 });
+  assert.equal(r.analyzed, 2);
 });
 
 test('summarizeResults：没有带 chars 的结果时占比为 null，空输入不报错', () => {
@@ -894,6 +956,7 @@ test('summarizeResults：没有带 chars 的结果时占比为 null，空输入�
   assert.equal(none.analyzed, 1);
   assert.equal(none.chars, 0);
   assert.equal(none.ratio, null);
+  assert.deepEqual(none.byMark, { claim: 0, method: 0, fact: 0 }); // 没有 spans 的旧结果
   for (const input of [{}, null, undefined]) {
     const r = summarizeResults(input);
     assert.deepEqual(
@@ -901,6 +964,7 @@ test('summarizeResults：没有带 chars 的结果时占比为 null，空输入�
       [0, 0, 0, 0, null],
     );
     assert.deepEqual(r.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0 });
+    assert.deepEqual(r.byMark, { claim: 0, method: 0, fact: 0 });
   }
   // chars 为 0 的结果不会造成除零
   assert.equal(summarizeResults({ p0: { label: 'core', skippable: false, chars: 0, keyChars: 0 } }).ratio, null);

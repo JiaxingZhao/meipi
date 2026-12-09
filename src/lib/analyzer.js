@@ -10,10 +10,10 @@
 // 这样后一次请求的前缀与前一次逐字相同，才能命中 DeepSeek 的上下文缓存。
 //
 // session 里记着 promptVersion。读出来的 session 版本与当前 PROMPT_VERSION 不一致（包括没有这个字段的
-// v0.1 旧数据）就整个丢弃、按空 session 处理：旧对话历史是旧格式，和新提示词混用会让模型不输出 key。
+// v0.1 旧数据）就整个丢弃、按空 session 处理：旧对话历史是旧格式，和新提示词混用会让模型照着旧格式输出 key。
 // 存储里的旧数据在下次 persist 时被覆盖。
 
-import { ANALYZE, DEFAULT_SETTINGS, LABEL_IDS, resultKey, sessionKey } from './config.js';
+import { ANALYZE, DEFAULT_SETTINGS, LABEL_IDS, MARK_TYPE_IDS, resultKey, sessionKey } from './config.js';
 import { PROMPT_VERSION, SYSTEM_PROMPT, buildBatchMessage, buildChecklistMessage } from './prompt.js';
 import { parseModelJson, validateBatch, validateChecklist } from './validate.js';
 
@@ -81,12 +81,17 @@ function unitsOf(p) {
   return Array.isArray(p.units) ? p.units : [];
 }
 
-// 一个段落里被划线的句子原文，给侧边栏卡片显示用。key 为空时返回空数组。
-// 按 spans（字节 offset）找单元，而不是按 key 编号取 units[k-1]：结果是按分析当时的切句存的，
+// 划线句的类型：span 的第三项。缺失或不是已知类型时按 claim 处理（和内容脚本画线的规则一致）。
+function markTypeOf(span) {
+  return MARK_TYPE_IDS.includes(span[2]) ? span[2] : 'claim';
+}
+
+// 一个段落里被划线的句子，给侧边栏卡片显示用，返回 [{ type, text }]。marks 为空时返回空数组。
+// 按 spans（字节 offset）找单元，而不是按 marks 的编号取 units[n-1]：结果是按分析当时的切句存的，
 // 后来加载了更多页，段落末尾的单元可能变长、编号可能对不上，用 offset 才能始终对应正文上划线的位置。
 // 与 span 有重叠的单元都算，所以单元变长时显示的是变长后的整句。
 export function keySentences(p, result) {
-  if (!result || !Array.isArray(result.key) || result.key.length === 0 || !Array.isArray(result.spans)) return [];
+  if (!result || !Array.isArray(result.marks) || result.marks.length === 0 || !Array.isArray(result.spans)) return [];
   const units = unitsOf(p);
   const out = [];
   for (const span of result.spans) {
@@ -95,24 +100,29 @@ export function keySentences(p, result) {
       .filter((u) => u.start < span[1] && u.end > span[0])
       .map((u) => u.text)
       .join('');
-    if (text) out.push(text);
+    if (text) out.push({ type: markTypeOf(span), text });
   }
   return out;
 }
 
 // 汇总一章的分析结果，给调试 tab 用。
-// 返回 { analyzed, byLabel, skippable, keyChars, chars, ratio }：
+// 返回 { analyzed, byLabel, byMark, skippable, keyChars, chars, ratio }：
 //   analyzed：有结果的段落数；byLabel：各类段落数；skippable：可跳过的段落数
+//   byMark：{ claim, method, fact }，各类划线句的数量，按 spans 计，缺 type 或 type 未知的算 claim
 //   keyChars、chars：划线字数合计、正文字数合计，只统计带 chars 字段的结果（旧结果没有）
 //   ratio：划线占比 keyChars / chars，chars 合计为 0 时是 null
 export function summarizeResults(results) {
-  const out = { analyzed: 0, byLabel: {}, skippable: 0, keyChars: 0, chars: 0, ratio: null };
+  const out = { analyzed: 0, byLabel: {}, byMark: {}, skippable: 0, keyChars: 0, chars: 0, ratio: null };
   for (const id of LABEL_IDS) out.byLabel[id] = 0;
+  for (const id of MARK_TYPE_IDS) out.byMark[id] = 0;
   for (const r of Object.values(results || {})) {
     if (!r || typeof r !== 'object') continue;
     out.analyzed += 1;
     if (Object.hasOwn(out.byLabel, r.label)) out.byLabel[r.label] += 1;
     if (r.skippable === true) out.skippable += 1;
+    if (Array.isArray(r.spans)) {
+      for (const span of r.spans) if (Array.isArray(span)) out.byMark[markTypeOf(span)] += 1;
+    }
     if (Number.isFinite(r.chars)) {
       out.chars += r.chars;
       out.keyChars += Number.isFinite(r.keyChars) ? r.keyChars : 0;
@@ -229,7 +239,7 @@ export function createAnalyzer({
     return sessions.get(session.chapterId) !== session;
   }
 
-  // 高亮只需要 start、end、label、skippable、spans。
+  // 高亮只需要 start、end、label、skippable、spans（[start, end, type] 三元组的数组）。
   function compactResults(session) {
     const out = {};
     for (const [id, r] of Object.entries(session.results)) {
@@ -292,7 +302,7 @@ export function createAnalyzer({
     const texts = items.filter((p) => p.kind !== 'heading');
     const ids = texts.map((p) => p.id);
     const chars = texts.reduce((sum, p) => sum + p.text.length, 0);
-    // 每段的单元数，用来限定模型返回的 key。没有 units 的段落按 0 个单元处理。
+    // 每段的单元数，用来限定模型返回的 key 里的编号。没有 units 的段落按 0 个单元处理。
     const unitCounts = Object.fromEntries(texts.map((p) => [p.id, unitsOf(p).length]));
     const userContent = buildBatchMessage({
       bookTitle: session.bookTitle,
@@ -358,11 +368,11 @@ export function createAnalyzer({
     for (const id of okIds) {
       const p = byId.get(id);
       const r = v.results[id];
-      // spans：key 里每个编号对应单元的 [start, end]（字节 offset）。
+      // marks 是 [{ n, type }]，按 n 升序。spans：每个 mark 对应单元的 [start, end, type]（start、end 是字节 offset）。
       // chars 和 keyChars 按同一种方式计字（码点数），后者是划线单元的字数合计，前者是整段正文的字数。
       const units = unitsOf(p);
-      const spans = r.key.map((n) => [units[n - 1].start, units[n - 1].end]);
-      const keyChars = r.key.reduce((sum, n) => sum + Array.from(units[n - 1].text).length, 0);
+      const spans = r.marks.map(({ n, type }) => [units[n - 1].start, units[n - 1].end, type]);
+      const keyChars = r.marks.reduce((sum, { n }) => sum + Array.from(units[n - 1].text).length, 0);
       session.results[id] = {
         start: p.start,
         end: p.end,
@@ -370,7 +380,7 @@ export function createAnalyzer({
         skippable: r.skippable,
         summary: r.summary,
         reason: r.reason,
-        key: r.key,
+        marks: r.marks,
         spans,
         chars: Array.from(p.text).length,
         keyChars,

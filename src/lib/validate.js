@@ -1,6 +1,6 @@
 // 解析和校验模型返回的 json。纯函数。
 
-import { LABEL_IDS, LIMITS } from './config.js';
+import { LABEL_IDS, LIMITS, MARK_TYPE_IDS } from './config.js';
 
 // 先 trim 再解析。内容为空（包括全是空格，这是 DeepSeek JSON 模式失败时的常见表现）
 // 返回 empty，解析失败返回 invalid_json。
@@ -37,10 +37,10 @@ function toBool(value) {
   return undefined;
 }
 
-// 校验 key：整数数组，接受数字和数字字符串，只保留 1 到 count 之间的整数，去重，升序。
+// 校验一个编号数组：接受数字和数字字符串，只保留 1 到 count 之间的整数，去重，升序。
 // 不是数组、count 不是正整数时返回空数组。
 // 只转换 number 和 string 两种类型：Number(true) 是 1，Number(null) 是 0，不能直接套 Number()。
-function toKey(value, count) {
+function toNumbers(value, count) {
   if (!Array.isArray(value) || !Number.isInteger(count) || count < 1) return [];
   const seen = new Set();
   for (const v of value) {
@@ -52,13 +52,34 @@ function toKey(value, count) {
   return [...seen].sort((a, b) => a - b);
 }
 
+// 校验 key，得到划线句的类型标注 [{ n, type }]，按 n 升序。
+//   key 是对象：按 claim、method、fact 的顺序处理三个编号数组（规则同 toNumbers），
+//     同一个编号出现在多类时，保留先处理到的那一类。对象里其他名字的键一律忽略。
+//   key 是数组：模型偶尔会沿用旧格式，全部当 claim。
+//   其他情况返回空数组。
+function toMarks(value, count) {
+  if (Array.isArray(value)) return toNumbers(value, count).map((n) => ({ n, type: 'claim' }));
+  if (!value || typeof value !== 'object') return [];
+  const seen = new Set();
+  const marks = [];
+  for (const type of MARK_TYPE_IDS) {
+    for (const n of toNumbers(value[type], count)) {
+      if (seen.has(n)) continue;
+      seen.add(n);
+      marks.push({ n, type });
+    }
+  }
+  return marks.sort((a, b) => a.n - b.n);
+}
+
 // 校验一批段落的返回。
 //   expectedIds：本批发送的段落 id。
-//   unitCounts：{ 段落id: 该段的单元数 }，用来限定 key 的范围；缺省或没有这个 id 时 key 为空数组。
-// 返回 { results: { id: { label, skippable, summary, reason, key } }, missing, extra, keyPoints, terms }
+//   unitCounts：{ 段落id: 该段的单元数 }，用来限定 key 里编号的范围；缺省或没有这个 id 时 marks 为空数组。
+// 返回 { results: { id: { label, skippable, summary, reason, marks } }, missing, extra, keyPoints, terms }
 //   missing：expectedIds 里没有得到有效结果的 id（缺失、label 非法都算）。
 //   extra：返回里出现、但不在 expectedIds 里的 id（已丢弃）。
-//   key 缺失或不合法不算这一段缺失，给空数组；skippable 为 true 的段落 key 一律为空数组。
+//   marks：[{ n, type }]，n 是句子编号，type 是 claim、method、fact 之一，按 n 升序，解析规则见 toMarks。
+//   key 缺失或不合法不算这一段缺失，marks 给空数组；skippable 为 true 的段落 marks 一律为空数组。
 export function validateBatch(value, expectedIds, unitCounts = {}) {
   const counts = unitCounts && typeof unitCounts === 'object' ? unitCounts : {};
   const expected = Array.from(expectedIds || []);
@@ -87,7 +108,7 @@ export function validateBatch(value, expectedIds, unitCounts = {}) {
       skippable,
       summary: toText(item.summary, LIMITS.summary),
       reason: toText(item.reason, LIMITS.reason),
-      key: skippable || !Object.hasOwn(counts, id) ? [] : toKey(item.key, counts[id]),
+      marks: skippable || !Object.hasOwn(counts, id) ? [] : toMarks(item.key, counts[id]),
     };
   }
 

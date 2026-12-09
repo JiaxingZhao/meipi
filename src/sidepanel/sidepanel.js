@@ -450,7 +450,7 @@ function paragraphsView(ch) {
     if (status === 'failed') row.append(h('span', { class: 'chip failed', text: '失败' }));
     if (p.partialStart) row.append(h('span', { class: 'chip partial', text: '段首未加载全' }));
 
-    // 划线句原文：已分析且 key 非空时显示，多句之间用省略号连接
+    // 划线句原文：已分析且 marks 非空时显示，多句之间用省略号连接
     const keys = keySentences(p, result);
     const card = h(
       'div',
@@ -459,7 +459,7 @@ function paragraphsView(ch) {
       },
       row,
       result && result.summary ? h('div', { class: 'summary', text: result.summary }) : null,
-      keys.length ? h('div', { class: 'keyline', text: keys.join('……') }) : null,
+      keys.length ? h('div', { class: 'keyline', text: keys.map((k) => k.text).join('……') }) : null,
       result && result.skippable && result.reason ? h('div', { class: 'reason', text: `跳过理由：${result.reason}` }) : null,
       h('div', { class: 'snippet', text: `${p.id} · ${snippet}` }),
     );

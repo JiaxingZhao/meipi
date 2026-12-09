@@ -9,6 +9,8 @@ import {
   buildBatchMessage,
   buildChecklistMessage,
 } from '../src/lib/prompt.js';
+import { validateBatch } from '../src/lib/validate.js';
+import { MARK_TYPES, MARK_TYPE_IDS } from '../src/lib/config.js';
 
 const paragraphs = [
   { id: 'p100', kind: 'heading', text: '第一节 起点' },
@@ -110,17 +112,44 @@ test('要点清单消息是固定字符串', () => {
   assert.ok(a.includes('要点清单'));
 });
 
-test('PROMPT_VERSION 是 2', () => {
-  assert.equal(PROMPT_VERSION, 2);
+test('PROMPT_VERSION 是 3', () => {
+  assert.equal(PROMPT_VERSION, 3);
 });
 
-test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带 key，且仍然不含任何变量', () => {
+test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格式的 key，且仍然不含任何变量', () => {
   assert.ok(SYSTEM_PROMPT.includes('{1}'));
   assert.ok(SYSTEM_PROMPT.includes('{2}'));
-  assert.ok(SYSTEM_PROMPT.includes('"key":[1,3]'));
+  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[1],"method":[3],"fact":[]}'));
+  assert.ok(!SYSTEM_PROMPT.includes('"key":[1,3]'), '旧格式的示例已经删掉');
   assert.ok(SYSTEM_PROMPT.includes('五分之一'));
   assert.ok(SYSTEM_PROMPT.includes('宁少勿多'));
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT));
+});
+
+test('SYSTEM_PROMPT 逐一说明三类划线句的含义，并要求同一个编号只出现在一类里', () => {
+  for (const id of MARK_TYPE_IDS) {
+    // 每一类都有一行说明：类型 id、冒号、中文名
+    assert.ok(SYSTEM_PROMPT.includes(`${id}：${MARK_TYPES[id].name}，`), id);
+  }
+  for (const word of ['主张、判断、结论', '照着做的做法、步骤、规则、原则', '数据、研究结果、案例里的关键事实']) {
+    assert.ok(SYSTEM_PROMPT.includes(word), word);
+  }
+  assert.ok(SYSTEM_PROMPT.includes('同一个编号只能出现在一类里'));
+  assert.ok(SYSTEM_PROMPT.includes('不按段落的 label'));
+  assert.ok(SYSTEM_PROMPT.includes('三类都给空数组'));
+});
+
+test('SYSTEM_PROMPT 里的示例 json 是合法 json，key 是对象，且能通过 validateBatch', () => {
+  const line = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"paragraphs"'));
+  assert.ok(line, '找得到示例行');
+  const example = JSON.parse(line);
+  assert.deepEqual(example.paragraphs[0].key, { claim: [1], method: [3], fact: [] });
+  const r = validateBatch(example, ['p8426'], { p8426: 3 });
+  assert.deepEqual(r.missing, []);
+  assert.deepEqual(r.results.p8426.marks, [
+    { n: 1, type: 'claim' },
+    { n: 3, type: 'method' },
+  ]);
 });
 
 const unitsA = [
