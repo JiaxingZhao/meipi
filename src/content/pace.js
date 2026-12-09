@@ -7,7 +7,8 @@
 // 位置不走 document 上的 DOM 事件：document 和页面主世界共享，页面自己的脚本也能派发同名事件，
 // 伪造 bookKey 往存储里写任意 key，污染统计。内容脚本的 globalThis 在隔离世界里，页面脚本访问不到。
 //
-// manifest 里本文件排在 pace-core.js 后面。
+// manifest 里的顺序是 pace-core.js、pace.js、content.js：content.js 加载时会同步扫描并上报一次位置，
+// 那时 DraPaceSink 必须已经注册，否则第一屏的位置会丢，要等第一次翻页才开始统计。
 // 下面的 PREFIX 是 config.js 里 paceKey 的前缀副本，改动 config.js 时必须同步修改这里。
 (function () {
   'use strict';
@@ -31,6 +32,8 @@
   let tracker = null; // 当前书的追踪器；这本书的存储记录还没读回来之前为 null
   let loadSeq = 0; // 每次换书加一，用来丢弃已经过期的读取结果
   let pendingIds = null; // 记录还在读取时收到的最新一次可见页
+  let lastIds = null; // 最近一次交给追踪器的可见页
+  let lastPct = null; // 最近一次交给追踪器的百分比
   let hidden = document.visibilityState !== 'visible';
   let host = null; // 缓存的宿主元素（含"当前阅读至37%"的那个元素）
   let span = null; // 我们自己的 span.dra-pace
@@ -152,6 +155,14 @@
       return;
     }
     const pct = parsePct(h);
+    // 阅读器可能在翻页之后才更新百分比，晚于 content.js 上报位置。百分比变了就补报给追踪器；
+    // 可见页集合没变时追踪器只处理百分比，不会当成又翻了一页。
+    if (lastIds && pct !== null && pct !== lastPct) {
+      lastPct = pct;
+      tracker.view(lastIds, pct);
+      dirty = true;
+      scheduleSave();
+    }
     const text = core.formatPace(tracker.summary(pct), pct);
     ensureSpan(h);
     if (span.textContent !== text) span.textContent = text;
@@ -198,7 +209,10 @@
   // ---------- 位置和换书 ----------
 
   function feed(ids) {
-    tracker.view(ids, readPct());
+    const pct = readPct();
+    tracker.view(ids, pct);
+    lastIds = ids.slice();
+    lastPct = pct;
     dirty = true;
     scheduleSave();
   }
@@ -209,6 +223,8 @@
     bookKey = key;
     tracker = null;
     pendingIds = null;
+    lastIds = null;
+    lastPct = null;
     dirty = false;
     removeSpan(); // 新书的记录读回来之前，不能留着上一本书的文字
     const seq = ++loadSeq;

@@ -578,7 +578,8 @@ config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
   - 用一个 MutationObserver 观察 `document.body`（childList、characterData、subtree），去抖约 200ms，不要只观察宿主：阅读器更新百分比时可能整个替换宿主元素，挂在旧宿主上的观察器就失效了。回调里忽略只涉及 `.dra-pace` 自身的变动；之后检查宿主是否还连着、文字有没有变、span 还在不在，需要时重新找宿主、重新追加、刷新文字。
   - content.js 现有的 MutationObserver 也要忽略只涉及 `.dra-pace` 的变动（和现在忽略 `dra-layer` 的做法一样），否则每次刷新速度文字都会触发一次完整 scan。
   - 持久化：`chrome.storage.local` 的 `dra:v1:pace:<bookKey>`，存 `{ samples, screens, pct }`。可见页变化后最多每 5 秒写一次，`pagehide` 时再写一次。换书时（bookKey 变化）先保存旧书，再加载新书。
-- manifest.json 的 content_scripts.js 顺序：`content.js`、`pace-core.js`、`pace.js`。
+- manifest.json 的 content_scripts.js 顺序：`pace-core.js`、`pace.js`、`content.js`。content.js 加载时会同步上报一次位置，那时 sink 必须已经注册。
+- 阅读器可能晚于位置上报才更新百分比：pace.js 在 DOM 变动后发现百分比变了，用同一组可见页再报给追踪器一次（追踪器对同一组可见页只处理百分比）。
 - config.js 加 `PACE` 的参考副本和 `paceKey(bookKey)`；以 pace-core.js 里的为准。
 
 ### 11.4 测试
