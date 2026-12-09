@@ -196,11 +196,14 @@
     if (key === lastVisibleKey) return;
     lastVisibleKey = key;
     if (pos.chapterId === null) return; // 没有可见页时没有可报告的章节
-    // 先把位置派发给 pace.js（同一个内容脚本环境里的另一个文件），它用来算阅读速度。
-    // 放在 send 之前，和侧边栏有没有打开、消息发不发得出去都无关。
-    document.dispatchEvent(
-      new CustomEvent('dra:position', { detail: { bookKey: book.key, visiblePageIds: pos.visiblePageIds } }),
-    );
+    // 先把位置交给 pace.js（同一个隔离世界里的另一个内容脚本，靠共享的 globalThis 对接），它用来算阅读速度。
+    // 不用 document 上的 DOM 事件：document 和页面主世界共享，页面自己的脚本也能派发同名事件来伪造位置。
+    // 放在 send 之前，和侧边栏有没有打开、消息发不发得出去都无关；pace 出错也不能影响下面的上报。
+    try {
+      if (globalThis.DraPaceSink) globalThis.DraPaceSink.onPosition(book.key, pos.visiblePageIds);
+    } catch (err) {
+      // 忽略
+    }
     send({ type: MSG.POSITION, book, chapterId: pos.chapterId, visiblePageIds: pos.visiblePageIds });
   }
 

@@ -1,8 +1,11 @@
 // 内容脚本（classic script，整个文件包在 IIFE 里）。
 // 职责：在阅读器左下角"当前阅读至37%"后面接一段阅读速度和剩余时间的文字，并把统计记录存进 chrome.storage.local。
-// 当前位置由 content.js 派发的 dra:position 事件提供（可见页和书 key 的判定只有 content.js 那一份，
-// 这里不再自己算）；计算在 pace-core.js 的 DraPace 里。本文件只管 DOM 和存储，不调用任何接口，
-// 不依赖侧边栏是否打开。
+// 当前位置由 content.js 调用 globalThis.DraPaceSink.onPosition(bookKey, visiblePageIds) 提供
+// （可见页和书 key 的判定只有 content.js 那一份，这里不再自己算）；计算在 pace-core.js 的 DraPace 里。
+// 本文件只管 DOM 和存储，不调用任何接口，不依赖侧边栏是否打开。
+//
+// 位置不走 document 上的 DOM 事件：document 和页面主世界共享，页面自己的脚本也能派发同名事件，
+// 伪造 bookKey 往存储里写任意 key，污染统计。内容脚本的 globalThis 在隔离世界里，页面脚本访问不到。
 //
 // manifest 里本文件排在 pace-core.js 后面。
 // 下面的 PREFIX 是 config.js 里 paceKey 的前缀副本，改动 config.js 时必须同步修改这里。
@@ -16,7 +19,7 @@
   }
 
   const PREFIX = 'dra:v1:';
-  const POSITION_EVENT = 'dra:position'; // 和 content.js 里派发的事件名一致
+  const MAX_KEY_LEN = 200; // 书 key 的长度上限，超过的位置一律忽略
   const SPAN_CLASS = 'dra-pace'; // content.js 的 MutationObserver 也按这个类名忽略自己的变动
   const MARKER = '当前阅读至';
   const PCT_RE = /当前阅读至\s*(\d+(?:\.\d+)?)\s*%/;
@@ -222,22 +225,26 @@
     });
   }
 
-  function onPosition(e) {
+  // 由 content.js 在每次可见页变化时调用。参数不可信，格式不对就忽略：
+  // 书 key 必须是非空字符串、长度不超过 MAX_KEY_LEN，可见页必须是字符串数组。
+  function onPosition(key, ids) {
     if (stopped) return;
+    if (typeof key !== 'string' || key === '' || key.length > MAX_KEY_LEN) return;
+    if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) return;
     if (!alive()) {
       stop();
       return;
     }
-    const d = e && e.detail;
-    if (!d || typeof d.bookKey !== 'string' || !d.bookKey || !Array.isArray(d.visiblePageIds)) return;
-    if (d.bookKey !== bookKey) switchBook(d.bookKey);
+    if (key !== bookKey) switchBook(key);
     if (!tracker) {
-      pendingIds = d.visiblePageIds.slice();
+      pendingIds = ids.slice();
       return;
     }
-    feed(d.visiblePageIds);
+    feed(ids);
     render();
   }
+
+  const sink = { onPosition };
 
   function onVisibility() {
     hidden = document.visibilityState !== 'visible';
@@ -269,14 +276,14 @@
     if (saveTimer !== null) clearTimeout(saveTimer);
     renderTimer = null;
     saveTimer = null;
-    document.removeEventListener(POSITION_EVENT, onPosition);
+    if (globalThis.DraPaceSink === sink) delete globalThis.DraPaceSink;
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('pagehide', onPageHide);
     removeSpan(); // 扩展被重新加载或卸载后，旧脚本留下的文字不会再更新，撤掉它
   }
 
   function init() {
-    document.addEventListener(POSITION_EVENT, onPosition);
+    globalThis.DraPaceSink = sink;
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);
 
