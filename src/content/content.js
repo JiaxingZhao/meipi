@@ -4,6 +4,7 @@
 //
 // 本文件不能 import src/lib/config.js，下面的常量是 config.js 里同名定义的副本：
 //   PREFIX / SETTINGS_KEY / RESULT_PREFIX、MSG、PAGE_ID_RE、HIGHLIGHT
+// 另外，划线类型的 id（claim、method、fact，即 config.js 的 MARK_TYPE_IDS）也写在下面的 addMark 里。
 // 改动 config.js 里的这些值时，必须同步修改这里。
 (function () {
   'use strict';
@@ -21,11 +22,19 @@
   const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
   // 正文上只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落变淡。
   // 段落整体不画线，论据、案例、核心论点的类别看侧边栏。
+  // 关键句按类型用三种线型：claim 实线，method 波浪线，fact 虚线；颜色三种都一样，只靠线型区分。
   // 不用底色填充，因为阅读器有白、米黄、护眼绿等多种背景，填充色叠上去容易发脏。
+  // 下面标注"倍"的尺寸都以这一行的字号 fs 的倍数计，不写死像素。
   const HIGHLIGHT = {
-    keyLine: { rgb: '214,120,0', opacity: 0.85 }, // 下划线颜色
-    keyLineWidth: 2, // 下划线粗细
-    keyLineDrop: 0.2, // 下划线在基线下方多远，以字号的倍数计
+    keyLine: { rgb: '214,120,0', opacity: 0.85 }, // 划线颜色，三种线型共用
+    keyLineDrop: 0.2, // 线（波浪线除外）的中心在基线下方多远，倍
+    lineWidth: 0.08, // claim 实线和 fact 虚线的线宽，倍
+    dash: 0.3, // fact 虚线里每一段实线的长度，倍
+    dashGap: 0.2, // fact 虚线里每两段实线之间的空白，倍
+    wavyWidth: 0.07, // method 波浪线的线宽，倍
+    wavyAmp: 0.1, // 波浪线的振幅，波峰和波谷偏离中心线的距离，倍
+    wavyWave: 0.45, // 波浪线的波长，倍
+    wavyDrop: 0.1, // 波浪线的中心线比另外两种再往下多远，避免波峰碰到字，倍
     veilOpacity: 0.6, // 可跳过段落的遮罩不透明度，遮罩颜色取页面背景色
     skipBar: { rgb: '128,128,128', opacity: 0.45 },
     barWidth: 2,
@@ -236,6 +245,60 @@
     parent.appendChild(r);
   }
 
+  // 数值写进 svg 属性前保留两位小数，不留一长串浮点数。
+  function fmt(n) {
+    return String(Math.round(n * 100) / 100);
+  }
+
+  // 只有描边的 svg 元素（line 或 path）。颜色用属性设置，理由同 addRect。
+  function strokeEl(tag, width) {
+    const el = document.createElementNS(SVG_NS, tag);
+    el.setAttribute('fill', 'none');
+    el.setAttribute('stroke', `rgb(${HIGHLIGHT.keyLine.rgb})`);
+    el.setAttribute('stroke-opacity', String(HIGHLIGHT.keyLine.opacity));
+    el.setAttribute('stroke-width', fmt(width));
+    return el;
+  }
+
+  // 波浪线的 path：从 x0 画到 x1，中心线在 yc，振幅 amp，波长 wave，都是 svg 用户单位。
+  // 一个半波长用一段二次贝塞尔：第一段用 Q，后面每段用 T，T 的控制点自动取上一段控制点关于
+  // 当前点的镜像，所以波峰和波谷交替出现。
+  // 二次贝塞尔曲线中点离两端点连线的距离，是控制点离连线距离的一半，
+  // 所以控制点要偏离中心线 2 倍振幅，波峰波谷才是 amp。
+  // 段数取 round(总宽 / 半波长)，至少一段，波长保持不变，终点落在 x1 前后四分之一波长以内。
+  // 不把最后一段截短到刚好落在 x1：T 的控制点只取决于上一段，截短会让最后一段变形。
+  function wavyPath(x0, x1, yc, amp, wave) {
+    const half = wave / 2;
+    const n = Math.max(1, Math.round((x1 - x0) / half));
+    let d = `M${fmt(x0)} ${fmt(yc)}Q${fmt(x0 + half / 2)} ${fmt(yc + 2 * amp)} ${fmt(x0 + half)} ${fmt(yc)}`;
+    for (let i = 2; i <= n; i++) d += `T${fmt(x0 + half * i)} ${fmt(yc)}`;
+    return d;
+  }
+
+  // 在一行上画一条划线。l 是 lineRects 算出的行：划线范围在这一行的左右端 minX、maxX，基线 base，字号 fs。
+  // type：claim 实线，method 波浪线，fact 虚线；没有或未知时按 claim 画。
+  // 尺寸全部按这一行的字号算。stroke-dasharray 和 path 的坐标都写无单位的数，
+  // 即 svg 用户单位，和 text 的 x、y、font-size 在同一个坐标系里。
+  // 读不到字号（0 或 NaN）时没法算尺寸，这一行不画；否则 0 半波长会让波浪线的段数变成无穷大。
+  function addMark(parent, l, type) {
+    const fs = l.fs;
+    if (!Number.isFinite(fs) || !(fs > 0) || !(l.maxX > l.minX)) return;
+    const y = l.base + fs * HIGHLIGHT.keyLineDrop;
+    if (type === 'method') {
+      const path = strokeEl('path', fs * HIGHLIGHT.wavyWidth);
+      path.setAttribute('d', wavyPath(l.minX, l.maxX, y + fs * HIGHLIGHT.wavyDrop, fs * HIGHLIGHT.wavyAmp, fs * HIGHLIGHT.wavyWave));
+      parent.appendChild(path);
+      return;
+    }
+    const line = strokeEl('line', fs * HIGHLIGHT.lineWidth);
+    line.setAttribute('x1', fmt(l.minX));
+    line.setAttribute('y1', fmt(y));
+    line.setAttribute('x2', fmt(l.maxX));
+    line.setAttribute('y2', fmt(y));
+    if (type === 'fact') line.setAttribute('stroke-dasharray', `${fmt(fs * HIGHLIGHT.dash)} ${fmt(fs * HIGHLIGHT.dashGap)}`);
+    parent.appendChild(line);
+  }
+
   function removeLayers(svg) {
     for (const g of svg.querySelectorAll(':scope > g.dra-layer')) g.remove();
   }
@@ -335,16 +398,14 @@
         for (const l of lines) addRect(over, l.minX, l.top, l.maxX - l.minX, l.h, veil);
         addRect(under, minX - HIGHLIGHT.barOffset, top, HIGHLIGHT.barWidth, bottom - top, HIGHLIGHT.skipBar);
       } else if (Array.isArray(range.spans)) {
-        // 其他段落：只给 spans 里的关键句画下划线。每个 span 单独取字、单独分行，
-        // 同一行上不相邻的两句不会被连成一条线。没有 spans 字段的旧结果不画线。
+        // 其他段落：只给 spans 里的关键句画下划线，span 是 [start, end, type]，线型由 type 决定。
+        // 每个 span 单独取字、单独分行，同一行上不相邻的两句不会被连成一条线。
+        // 没有 spans 字段的旧结果不画线。
         for (const span of range.spans) {
           if (!isSpan(span)) continue;
           const group = glyphsIn(glyphs, span[0], span[1]);
           if (group.length === 0) continue;
-          for (const l of lineRects(group)) {
-            const y = l.base + l.fs * HIGHLIGHT.keyLineDrop;
-            addRect(over, l.minX, y, l.maxX - l.minX, HIGHLIGHT.keyLineWidth, HIGHLIGHT.keyLine);
-          }
+          for (const l of lineRects(group)) addMark(over, l, span[2]);
         }
       }
     }

@@ -1,6 +1,6 @@
 // 全局常量。侧边栏、analyzer、测试共用这一份。
 // content.js 是 classic script，不能 import 本文件，
-// 所以存储 key 前缀、消息类型名、页块 id 正则和高亮颜色在 content.js 里各有一份副本。
+// 所以存储 key 前缀、消息类型名、页块 id 正则、高亮样式和划线类型 id 在 content.js 里各有一份副本。
 // 改动这里的这些值时，必须同步修改 content.js 里对应的常量。
 
 // 存储 key。所有 key 都以 STORAGE_PREFIX 开头。
@@ -83,11 +83,18 @@ export const MARK_TYPE_IDS = ['claim', 'method', 'fact'];
 
 // 正文高亮样式的参考定义（content.js 里有一份副本，以那份为准）。
 // 只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落用页面背景色遮罩变淡并加灰色竖条。
-// 段落整体不画线。
+// 段落整体不画线。关键句的线型由类型决定（见 MARK_TYPES）：claim 实线，method 波浪线，fact 虚线，颜色相同。
+// 标注"倍"的尺寸以这一行的字号的倍数计，不写死像素。
 export const HIGHLIGHT = {
-  keyLine: { rgb: '214,120,0', opacity: 0.85 },
-  keyLineWidth: 2,
-  keyLineDrop: 0.2,
+  keyLine: { rgb: '214,120,0', opacity: 0.85 }, // 划线颜色，三种线型共用
+  keyLineDrop: 0.2, // 线（波浪线除外）的中心在基线下方多远，倍
+  lineWidth: 0.08, // claim 实线和 fact 虚线的线宽，倍
+  dash: 0.3, // fact 虚线里每一段实线的长度，倍
+  dashGap: 0.2, // fact 虚线里每两段实线之间的空白，倍
+  wavyWidth: 0.07, // method 波浪线的线宽，倍
+  wavyAmp: 0.1, // 波浪线的振幅，波峰和波谷偏离中心线的距离，倍
+  wavyWave: 0.45, // 波浪线的波长，倍
+  wavyDrop: 0.1, // 波浪线的中心线比另外两种再往下多远，避免波峰碰到字，倍
   veilOpacity: 0.6,
   skipBar: { rgb: '128,128,128', opacity: 0.45 },
   barWidth: 2,
