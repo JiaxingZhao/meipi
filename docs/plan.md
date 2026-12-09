@@ -385,3 +385,81 @@ export async function testConnection(settings, fetchImpl) -> { ok, ms, error }
 - 书 ID 的取法没确认。
 - 阅读器预加载的页数够不够，要用批次耗时和翻页速度来对照判断。
 - 正文有没有字体混淆，需要通过导出样本检查。
+
+## 9. v0.2：句子级划线
+
+背景：v0.1 给 core 段落整段画下划线，实测一页几乎全被划满，读者分不出重点。改成以句子为单位划线：一段里可以划多处、可以不连续；全章划线字数目标约占正文五分之一。core 段落不再整段画线。
+
+### 9.1 切句：新文件 src/lib/units.js（纯函数）
+
+`splitUnits(chars, opts = SENTENCE)`
+
+- 输入 `chars`：段落里每个字 `{ c, o, l }`，顺序与 `paragraph.text` 一致。
+- 输出 `units`：`[{ start, end, text }]`，按顺序。`start` 是单元里第一个非空白字的 `o`，`end` 是最后一个非空白字的 `o + l`，`text` 是去掉首尾空白后的文字。
+- 规则，按顺序执行：
+  1. 按句末标点切：`。！？；!?;` 和省略号 `…`（连续的 `…` 当一个整体）。句末标点后面紧跟的收尾符号 `"」』）)】》’”'` 归入前一句。
+  2. 字数超过 `opts.maxChars` 的句子，在 `，,：:` 处再切成分句（标点留在前一分句末尾），然后从左往右贪心合并：当前块加上下一个分句不超过 `maxChars` 就合并，否则另起一块。单个分句本身超长时就让它超长。
+  3. 字数少于 `opts.minChars` 的单元并进前一个单元；没有前一个时并进后一个。
+  4. 只有空白的单元不单独存在，并入相邻单元。
+- 字数按字符计（`Array.from`）。空输入返回 `[]`。没有任何句末标点的段落整段是一个句子，照样走第 2 步。
+
+config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
+
+### 9.2 segment.js
+
+- 正文段落（kind 为 text）多一个字段 `units`，由 `splitUnits` 对该段的字计算；标题段落 `units` 为 `[]`。
+- 段落草稿里要临时记下每个字的 `{ c, o, l }` 供切句用，最终输出不带这个数组，只带 `units`。
+
+### 9.3 prompt.js
+
+- 段落行格式改为每个单元前加花括号编号（从 1 开始）：`[p8426] {1}第一句。{2}第二句……`。单元之间的空白丢掉。`units` 为空的正文段落按旧格式 `[id] 文字` 输出。标题行不变。
+- 新增导出 `PROMPT_VERSION = 2`。
+- SYSTEM_PROMPT 修改（仍是不含任何变量的固定常量）：
+  - 说明格式：每个段落里的句子前面有花括号编号，如 {1}、{2}。
+  - 收紧 core：core 是提出新观点或结论的段落，一章里通常只占少数；对观点的展开、解释、补充标 evidence。
+  - 新字段 key：这一段里值得划线的句子编号数组，如 [1,3]，可以多个、可以不连续，没有就给空数组。划线标准是只读划线部分就能抓住这一段的要点；结论、判断、定义、关键数据、可操作的做法优先；铺垫、过渡、例子的经过、重复的话不划；skippable 为 true 的段落不划。全章划线的字数大约占正文的五分之一，宁少勿多。
+  - 示例 json 的段落项里加上 `"key":[1,3]`。
+
+### 9.4 validate.js
+
+`validateBatch(value, expectedIds, unitCounts)`，`unitCounts` 是 `{ id: 该段单元数 }`。
+
+- 每个结果多一个 `key`：整数数组。接受数字和数字字符串；只保留 1 到单元数之间的整数；去重；升序。
+- `key` 缺失或不合法时给 `[]`，不算这一段缺失。
+- `skippable` 为 true 时 `key` 强制为 `[]`。
+- `unitCounts` 里没有这个 id 时 `key` 为 `[]`。
+
+### 9.5 analyzer.js
+
+- session 新增字段 `promptVersion`，新建时等于 `PROMPT_VERSION`。从存储读出的 session 如果 `promptVersion` 不等于当前版本，丢弃它，按空 session 处理（旧对话历史的格式和新提示词不一致，混用会让模型照着旧格式不输出 key）。下次 persist 会覆盖存储里的旧数据。
+- processBatch 把各段 `units.length` 作为 `unitCounts` 传给 validateBatch。
+- 每段结果存：`{ start, end, label, skippable, summary, reason, key, spans, chars, keyChars }`。
+  - `spans`：`key` 里每个编号对应单元的 `[start, end]`（字节 offset）。
+  - `chars`：段落正文字数。
+  - `keyChars`：划线单元的字数合计。
+- compactResults 输出 `{ start, end, label, skippable, spans }`。
+
+### 9.6 content.js
+
+- 可跳过段落：照旧遮罩变淡并画灰色竖条，不画下划线。
+- 其他段落：对 `spans` 里每个 `[s, e]`，取 offset 在 `s <= o < e` 的字，按行分组，每行画一条下划线（沿用现在 core 下划线的画法和样式）。
+- 不再给 core 段落整段画线。没有 `spans` 字段的旧结果不画线。
+- `HIGHLIGHT.coreLine*` 改名为 `keyLine*`，config.js 里的参考副本同步修改。
+
+### 9.7 侧边栏
+
+- 段落卡片：已分析且 `key` 非空时，在概括下面显示划线句原文，多句之间用"……"连接，样式区别于概括（颜色偏深橙，字号与 snippet 相同）。
+- 调试 tab：在"本章累计 usage"下面加一行统计：已分析段落数、各类段落数、可跳过段落数、划线占比（`keyChars` 合计 / `chars` 合计，只统计带 `chars` 字段的结果）。
+
+### 9.8 测试
+
+- 新增 test/units.test.js：句末标点切分；收尾引号归前一句；省略号；长句按逗号切开后贪心合并且每块不超过 maxChars（单个分句超长除外）；短单元并进前一个；第一个单元太短时并进后一个；首尾全角空格被去掉且 start 指向第一个非空白字；行内 offset 不连续时 start、end 仍取真实字的 offset；空输入。
+- segment：正文段落带 units，标题段落 units 为空数组；跨页段落的 units offset 正确。
+- prompt：段落行带 {1}{2} 编号；units 为空时用旧格式；SYSTEM_PROMPT 仍不含变量。
+- validate：key 的越界、非整数、数字字符串、重复、乱序；skippable 段落 key 强制为空；缺 key 不算缺失。
+- analyzer：结果带 key、spans、chars、keyChars；compact 结果带 spans；promptVersion 不同的旧 session 被丢弃。
+- 现有测试按新格式更新，全部通过。
+
+### 9.9 README
+
+"工作方式"里补一句高亮规则：正文只划每段的关键句，可跳过段落变淡，段落类别在侧边栏看；划线占比在调试 tab 看。
