@@ -2,10 +2,20 @@
 // content.js 是 classic script，不能 import 本文件，
 // 所以存储 key 前缀、消息类型名、页块 id 正则、高亮样式和划线类型 id 在 content.js 里各有一份副本。
 // 改动这里的这些值时，必须同步修改 content.js 里对应的常量。
+// 阅读速度相关的两个 classic script 也是同样的情况：
+// 下面的 PACE 是 pace-core.js 里 PACE 的参考副本，以 pace-core.js 为准；
+// pace.js 里的存储 key 前缀是 paceKey 的副本。改动时必须同步。
 
 // 存储 key。所有 key 都以 STORAGE_PREFIX 开头。
 export const STORAGE_PREFIX = 'dra:v1:';
 export const SETTINGS_KEY = STORAGE_PREFIX + 'settings';
+
+// 一本书的阅读速度记录，值是 { samples, screens, pct }：
+// samples 是最近若干屏的每屏秒数，screens 和 pct 是累计的屏数和百分比增量（用来算每 1% 多少屏）。
+// 只给 pace.js 读写，侧边栏不用。
+export function paceKey(bookKey) {
+  return `${STORAGE_PREFIX}pace:${bookKey}`;
+}
 
 export function sessionKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}session:${bookKey}:${chapterId}`;
@@ -99,6 +109,17 @@ export const HIGHLIGHT = {
   skipBar: { rgb: '128,128,128', opacity: 0.45 },
   barWidth: 2,
   barOffset: 6,
+};
+
+// 阅读速度和剩余时间的阈值，参考副本（pace-core.js 里有一份，以那份为准）。
+// 页 = 一屏，也就是翻一次页看到的内容；双页并排时两个页块合起来算 1 页。
+export const PACE = {
+  minSecPerScreen: 3, // 每屏秒数小于它，视为快速翻过，不计入速度样本
+  maxSecPerScreen: 600, // 每屏秒数大于它，视为中途离开，不计入速度样本
+  maxSamples: 30, // 速度样本只保留最近这么多个
+  minSamples: 3, // 样本少于它时不显示速度
+  maxPctStep: 3, // 百分比一次增加超过它，或者变小，算跳读
+  minPct: 2, // 累计的百分比增量少于它时不显示剩余时间
 };
 
 export const DEFAULT_BASE_URL = 'https://api.deepseek.com';
