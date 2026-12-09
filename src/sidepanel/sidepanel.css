@@ -1,0 +1,316 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  min-width: 320px;
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  color: #202124;
+  background: #fff;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+button {
+  font: inherit;
+  padding: 3px 10px;
+  border: 1px solid #c4c7c5;
+  border-radius: 4px;
+  background: #f8f9fa;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #eef1f4;
+}
+
+button:disabled {
+  color: #9aa0a6;
+  cursor: not-allowed;
+}
+
+input[type='text'],
+input[type='password'],
+input[type='number'] {
+  width: 100%;
+  font: inherit;
+  padding: 3px 6px;
+  border: 1px solid #c4c7c5;
+  border-radius: 4px;
+}
+
+/* 顶部固定区域 */
+#top {
+  flex: none;
+  padding: 8px 10px 0;
+  border-bottom: 1px solid #e0e0e0;
+  background: #fafafa;
+}
+
+.book-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chapter {
+  color: #5f6368;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status {
+  margin: 2px 0;
+  color: #3c4043;
+}
+
+.notice {
+  margin: 4px 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: #fff4e5;
+  color: #8a4b00;
+  font-size: 12px;
+}
+
+.actions {
+  display: flex;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.toggles {
+  display: flex;
+  gap: 12px;
+  margin: 2px 0;
+}
+
+.hint {
+  color: #80868b;
+  font-size: 11px;
+}
+
+.tabs {
+  display: flex;
+  margin-top: 6px;
+}
+
+.tabs button {
+  flex: 1;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  padding: 5px 0;
+}
+
+.tabs button.active {
+  border-bottom-color: #1a73e8;
+  color: #1a73e8;
+  font-weight: 600;
+}
+
+/* 内容区 */
+.panel {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px 24px;
+}
+
+.empty {
+  color: #80868b;
+  padding: 16px 0;
+  text-align: center;
+}
+
+.toolbar {
+  margin-bottom: 6px;
+}
+
+h3 {
+  margin: 12px 0 4px;
+  font-size: 13px;
+}
+
+/* 段落卡片 */
+.card {
+  margin-bottom: 6px;
+  padding: 6px 8px;
+  border: 1px solid #e0e0e0;
+  border-left-width: 4px;
+  border-radius: 4px;
+  background: #fff;
+}
+
+.card.visible {
+  border-color: #1a73e8;
+  box-shadow: 0 0 0 1px #1a73e8;
+}
+
+.card.skippable {
+  background: #f6f6f6;
+}
+
+.card.skippable .summary {
+  color: #80868b;
+}
+
+.card.heading {
+  border-left-color: #bdc1c6;
+  background: #f1f3f4;
+  font-weight: 600;
+}
+
+.card .row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.chip {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 3px;
+  color: #fff;
+  font-size: 11px;
+}
+
+.chip.pending {
+  margin: 0;
+  background: #9aa0a6;
+}
+
+.chip.failed {
+  background: #d93025;
+}
+
+.chip.skip {
+  background: #5f6368;
+}
+
+.chip.partial {
+  background: #bdc1c6;
+}
+
+.summary {
+  margin-top: 2px;
+}
+
+.reason {
+  margin-top: 2px;
+  color: #80868b;
+  font-size: 12px;
+}
+
+.snippet {
+  margin-top: 2px;
+  color: #9aa0a6;
+  font-size: 11px;
+}
+
+/* 要点 */
+ul.list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.pid {
+  color: #80868b;
+  font-size: 11px;
+  margin-left: 4px;
+}
+
+.term b {
+  font-weight: 600;
+}
+
+/* 调试 */
+.kv {
+  display: grid;
+  grid-template-columns: 56px 1fr;
+  gap: 2px 6px;
+  font-size: 12px;
+}
+
+.kv span:nth-child(odd) {
+  color: #80868b;
+}
+
+.kv span:nth-child(even) {
+  word-break: break-all;
+}
+
+table.dbg {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+table.dbg th,
+table.dbg td {
+  padding: 1px 4px;
+  border-bottom: 1px solid #eee;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-all;
+}
+
+table.dbg tr.bad td {
+  color: #d93025;
+}
+
+details {
+  margin: 6px 0;
+}
+
+details > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.btn-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+
+.msg {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #3c4043;
+}
+
+.msg.err {
+  color: #d93025;
+}
+
+/* 设置 */
+.field {
+  margin-bottom: 8px;
+}
+
+.field label {
+  display: block;
+  margin-bottom: 2px;
+  color: #3c4043;
+}
+
+.note {
+  color: #80868b;
+  font-size: 11px;
+}

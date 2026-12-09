@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>得到读书助手</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header id="top">
+      <div id="book-title" class="book-title">未检测到阅读页</div>
+      <div id="chapter" class="chapter"></div>
+      <div id="status" class="status"></div>
+      <div id="notice" class="notice" hidden></div>
+      <div class="actions">
+        <button id="btn-analyze" type="button">立即分析</button>
+        <button id="btn-checklist" type="button">生成本章清单</button>
+      </div>
+      <div class="toggles">
+        <label><input id="chk-auto" type="checkbox" /> 自动分析</label>
+        <label><input id="chk-highlight" type="checkbox" /> 高亮</label>
+      </div>
+      <div class="hint">侧边栏打开时才会分析</div>
+      <nav id="tabs" class="tabs">
+        <button type="button" data-tab="paragraphs">段落</button>
+        <button type="button" data-tab="points">要点</button>
+        <button type="button" data-tab="debug">调试</button>
+        <button type="button" data-tab="settings">设置</button>
+      </nav>
+    </header>
+    <main id="panel" class="panel"></main>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
