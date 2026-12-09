@@ -42,6 +42,8 @@ manifest.json
 src/background.js          点击图标时打开侧边栏
 src/content/content.js     classic script：读 DOM、上报、画高亮、导出样本
 src/content/content.css    高亮层样式
+src/content/pace-core.js   classic script：阅读速度和剩余时间的计算，纯逻辑
+src/content/pace.js        classic script：在"当前阅读至x%"后面显示速度和剩余时间
 src/lib/config.js          常量：阈值、标签、默认设置、存储 key
 src/lib/segment.js         页数据 -> 段落
 src/lib/units.js           段落 -> 句子级单元（提示词编号和划线的单位）
@@ -60,6 +62,7 @@ test/                      node --test
 - `dra:v1:settings`：设置，API key 只存在这里。
 - `dra:v1:session:<书key>:<章节id>`：一章的对话历史、分析结果、失败次数、要点、批次日志、累计 usage，以及提示词版本号。提示词版本变了（比如从 v0.2 升到 v0.3），旧会话读取时会被丢弃，这一章重新分析。
 - `dra:v1:result:<书key>:<章节id>`：只含高亮需要的字段（范围、类别、是否可跳过、划线句的范围和类型），供内容脚本读取。
+- `dra:v1:pace:<书key>`：阅读速度统计，最近 30 屏的停留秒数，以及百分比跳变之间累计的屏数和百分比增量。
 
 ## 已知待验证项
 
