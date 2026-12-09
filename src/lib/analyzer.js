@@ -214,6 +214,13 @@ export function createAnalyzer({
     if (again) return again;
     const session = normalizeSession(stored, { bookKey, chapterId, bookTitle });
     sessions.set(chapterId, session);
+    // 存储里有旧版本的会话：连同它的高亮结果一起删掉。否则页面上还按旧结果画遮罩，
+    // 侧边栏却显示未分析，两边对不上；没填 key 或关了自动分析时这种状态会一直持续。
+    if (stored && typeof stored === 'object' && session.promptVersion !== stored.promptVersion) {
+      await storage.remove(sessionKey(bookKey, chapterId));
+      await storage.remove(resultKey(bookKey, chapterId));
+      onChange(chapterId);
+    }
     return session;
   }
 

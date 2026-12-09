@@ -773,8 +773,9 @@ test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段
     assert.equal(loaded.checklist, null, String(version));
     assert.equal(loaded.usage.requests, 0, String(version));
     assert.deepEqual(loaded.batches, [], String(version));
-    // 读取不会改动存储，旧数据留到下次 persist 才被覆盖
-    assert.deepEqual(storage.map.get(SKEY), old, String(version));
+    // 旧会话和它的高亮结果在读取时一起删掉，页面上不再按旧结果画遮罩
+    assert.equal(storage.map.has(SKEY), false, String(version));
+    assert.equal(storage.map.has(RKEY), false, String(version));
 
     // 旧会话里已有结果的段落要重新分析，而且按首轮处理（没有旧的对话历史）
     await analyzer.analyzePending(CH, paras(2));
