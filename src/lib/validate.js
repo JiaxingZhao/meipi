@@ -186,11 +186,13 @@ export function validateChecklist(value, knownIds) {
 // 校验中途整理的返回 { points: [{ point, ids }] }，返回 [{ point, ids }]。
 // point 为空的丢弃，超过 LIMITS.keyPoint 的截断；ids 只保留 knownIds（输入里出现过的段落 id）里的，去重。
 // 没有任何 id 可保留时 ids 为空数组，这条仍然保留：整理结果在"本章"页里整条显示，不需要靠 ids 匹配。
+// 模型多给了的话只留前 LIMITS.mergePoints 条，保证"本章"页一眼看到的条数有上限。
 export function validateMerge(value, knownIds) {
   const known = new Set(Array.from(knownIds || []));
   const points = [];
   if (value && Array.isArray(value.points)) {
     for (const item of value.points) {
+      if (points.length >= LIMITS.mergePoints) break;
       if (!item || typeof item !== 'object') continue;
       const point = pointText(item.point, LIMITS.keyPoint);
       if (!point) continue;

@@ -440,3 +440,13 @@ test('validateMerge：结构不对时返回空数组，不抛异常', () => {
   }
   assert.deepEqual(validateMerge({ points: [{ point: 'a', ids: ['p1'] }] }, undefined), [{ point: 'a', ids: [] }]);
 });
+
+test('validateMerge：模型给多了只留前 LIMITS.mergePoints 条，丢弃的无效项不占名额', () => {
+  const items = [{ point: '' }, ...Array.from({ length: 8 }, (_, i) => ({ point: `第${i + 1}条`, ids: ['p1'] }))];
+  const got = validateMerge({ points: items }, ['p1']);
+  assert.equal(got.length, 5);
+  assert.deepEqual(
+    got.map((x) => x.point),
+    ['第1条', '第2条', '第3条', '第4条', '第5条'],
+  );
+});

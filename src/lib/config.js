@@ -84,11 +84,12 @@ export const ANALYZE = {
   checklistMinPoints: 3, // 读到章末时，这一章看过的要点超过这么多条才自动整理全章
 };
 
-// 校验时的截断长度（字符数）。
+// 校验时的截断长度（字符数），以及中途整理结果的条数上限。
 export const LIMITS = {
   summary: 80,
   reason: 60,
   keyPoint: 60, // 要点的文字，提示词要求不超过 40 字，这里是宽松的上限
+  mergePoints: 5, // 中途整理最多保留几条，和 prompt.js 里 MERGE_PROMPT 写的"最多 5 条"一致
 };
 
 // 五类标签。name 是界面上的中文名，color 是侧边栏卡片上的色块颜色。
