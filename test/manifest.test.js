@@ -47,6 +47,16 @@ test('侧边栏页面在 module 脚本之前加载 line-style.js 和 mark-select
   }
 });
 
+test('侧边栏脚本用到的全局对象（DraLineStyle、DraMarkSelect），页面都已加载提供者', () => {
+  const html = read('src/sidepanel/sidepanel.html');
+  const source = read('src/sidepanel/sidepanel.js');
+  const provider = { DraLineStyle: '../content/line-style.js', DraMarkSelect: '../content/mark-select.js' };
+  for (const [name, from] of Object.entries(provider)) {
+    assert.ok(source.includes(`globalThis.${name}`), `${name} 在侧边栏里被用到`);
+    assert.ok(html.indexOf(from) > 0, from);
+  }
+});
+
 test('permissions 含 idle（后台脚本要查锁屏状态），原有的三项不变', () => {
   for (const p of ['sidePanel', 'storage', 'unlimitedStorage', 'idle']) assert.ok(manifest.permissions.includes(p), p);
 });

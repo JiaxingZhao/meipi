@@ -35,6 +35,11 @@ import {
 
 // 划线配色方案：src/content/line-style.js 是 classic script，由 sidepanel.html 在本脚本之前加载，挂在 globalThis 上。
 const LS = globalThis.DraLineStyle;
+// 选句：src/content/mark-select.js 同样是 classic script。正文（content.js）和侧边栏都用它按划线比例从候选里选出要画的句子，
+// 所以段落卡片里的划线句和正文上画出来的是同一批。
+const MS = globalThis.DraMarkSelect;
+
+const TOP_NAME = '重点'; // 3 级的重点句在图例里的名字（和 src/content/legend.js 的 LEGEND_ITEMS 里的一致）
 
 const ANALYZE_DEBOUNCE_MS = 500;
 const RENDER_DEBOUNCE_MS = 60;
@@ -706,10 +711,16 @@ function currentScheme() {
   return LS.resolveScheme(state.settings.lineScheme);
 }
 
+// 当前的划线比例。设置里没有或不合法的值按默认比例处理。
+function currentRatio() {
+  return MS.resolveRatio(state.settings.markRatio);
+}
+
 // 一个划线类型的文字，用 CSS 下划线画出和正文一样的颜色和线型。
 // 颜色和线型取自当前配色方案（solid、wavy、dashed 正好是 text-decoration-style 的取值），粗细在 .mark 里。
-function markSpan(type, text) {
-  const st = LS.typeStyle(currentScheme(), type);
+// level 为 3 的重点句用方案里 top 的颜色。
+function markSpan(type, text, level) {
+  const st = LS.typeStyle(currentScheme(), type, level);
   const span = h('span', { class: 'mark', text });
   span.style.textDecorationStyle = st.line;
   span.style.textDecorationColor = `rgba(${st.rgb}, ${st.opacity})`;
@@ -721,7 +732,7 @@ function keyLineNodes(keys) {
   const nodes = [];
   keys.forEach((k, i) => {
     if (i > 0) nodes.push('……');
-    nodes.push(markSpan(k.type, k.text));
+    nodes.push(markSpan(k.type, k.text, k.level));
   });
   return nodes;
 }
@@ -753,10 +764,12 @@ function paragraphsView(ch) {
       }),
       ' 只看当前页',
     ),
-    // 图例：三种线型各配名称，画法和段落卡片里的划线句一样
-    h('div', { class: 'legend' }, MARK_TYPE_IDS.map((id) => markSpan(id, MARK_TYPES[id].name))),
+    // 图例：三种类型各配名称，再加"重点"（3 级的重点句，用单独的颜色），画法和段落卡片里的划线句一样
+    h('div', { class: 'legend' }, [...MARK_TYPE_IDS.map((id) => markSpan(id, MARK_TYPES[id].name)), markSpan('claim', TOP_NAME, 3)]),
   );
 
+  // 卡片里的划线句只显示按划线比例选中的，和正文上画出来的一致；候选全部显示的话，会比正文多出一大半
+  const selected = MS.selectSpans(session.results, currentRatio());
   const cards = [];
   for (const p of seg.paragraphs) {
     const onVisiblePage = p.pageIds.some((id) => visible.has(id));
@@ -780,7 +793,7 @@ function paragraphsView(ch) {
     if (p.partialStart) row.append(h('span', { class: 'chip partial', text: '段首未加载全' }));
 
     // 划线句原文：已分析且 marks 非空时显示，每句按类型画线，多句之间用省略号连接
-    const keys = keySentences(p, result);
+    const keys = keySentences(p, result ? { ...result, spans: selected[p.id] || [] } : result);
     const card = h(
       'div',
       {
@@ -985,11 +998,22 @@ function debugView(ch) {
     .map((id) => `${LABELS[id].name} ${stat.byLabel[id]}`)
     .join(' · ');
   const byMark = MARK_TYPE_IDS.map((id) => `${MARK_TYPES[id].name} ${stat.byMark[id]}`).join(' · ');
-  const ratio = stat.ratio == null ? '-' : `${(stat.ratio * 100).toFixed(1)}%（划线 ${stat.keyChars} 字 / 正文 ${stat.chars} 字）`;
+  const byLevel = `3 级（${TOP_NAME}）${stat.byLevel[3]} · 2 级 ${stat.byLevel[2]} · 1 级 ${stat.byLevel[1]}`;
+  // 候选划线占比：模型给出的全部划线句，按字数算。
+  const ratio = stat.ratio == null ? '-' : `${(stat.ratio * 100).toFixed(1)}%（候选 ${stat.keyChars} 字 / 正文 ${stat.chars} 字）`;
+  // 实际划线占比：按当前划线比例选句之后画出来的，按字节算（选句的预算也是字节），所以和上面的字数占比不是同一个量。
+  const setRatio = currentRatio();
+  const measured = MS.measureSpans(session.results, MS.selectSpans(session.results, setRatio));
+  const actual =
+    measured.ratio == null
+      ? '-'
+      : `${(measured.ratio * 100).toFixed(1)}%（设定 ${Math.round(setRatio * 100)}%，划线 ${measured.spanBytes} 字节 / 正文 ${measured.totalBytes} 字节）`;
   out.push(
     h('div', {
       class: 'msg',
-      text: `已分析 ${stat.analyzed} 段 · ${byLabel} · 可跳过 ${stat.skippable} 段 · 划线句 ${byMark} · 划线占比 ${ratio}`,
+      text:
+        `已分析 ${stat.analyzed} 段 · ${byLabel} · 可跳过 ${stat.skippable} 段 · 候选划线句 ${byMark} · 各级候选 ${byLevel}` +
+        ` · 候选划线占比 ${ratio} · 实际划线占比 ${actual}`,
     }),
   );
 
@@ -1107,6 +1131,21 @@ function settingsView() {
     };
   };
 
+  // 划线比例：改动后立即保存，不走下面的"保存"按钮。正文划线由内容脚本监听设置变化，立刻重画，不需要重新分析。
+  // 设置里的值不在选项里（手动改过存储）时，下拉框显示默认的 20%。
+  const ratioSel = h(
+    'select',
+    { class: 'ratio-select' },
+    MS.RATIO_OPTIONS.map((r) => h('option', { value: String(r), text: `${Math.round(r * 100)}%` })),
+  );
+  const shownRatio = currentRatio();
+  ratioSel.value = String(MS.RATIO_OPTIONS.includes(shownRatio) ? shownRatio : MS.DEFAULT_RATIO);
+  ratioSel.addEventListener('change', (e) => {
+    saveSettings({ markRatio: Number(e.target.value) })
+      .then(() => scheduleRender())
+      .catch((err) => console.error('[dra] 保存设置出错', err));
+  });
+
   const saveBtn = h('button', {
     type: 'button',
     text: '保存',
@@ -1137,6 +1176,7 @@ function settingsView() {
     h('datalist', { id: 'model-options' }, MODEL_OPTIONS.map((m) => h('option', { value: m }))),
     field('temperature', inputs.temperature),
     field('每批字数上限', inputs.maxBatchChars),
+    field('划线比例', ratioSel, '正文划线字数不超过正文的这个比例，按批选出，重要度高的优先；改动立即生效，不需要重新分析。'),
     h('div', { class: 'btn-row' }, saveBtn, testBtn),
     msg,
   ];
