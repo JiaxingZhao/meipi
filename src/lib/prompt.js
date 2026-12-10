@@ -5,7 +5,7 @@
 // 提示词格式的版本号。改动 SYSTEM_PROMPT 或段落行格式时要加一。
 // session 里会记下它，版本不一致的旧会话在读取时丢弃：
 // 旧对话历史是旧格式，和新提示词混用会让模型照着旧格式输出 key（比如编号数组，或者没有 key）。
-export const PROMPT_VERSION = 5;
+export const PROMPT_VERSION = 6;
 
 export const SYSTEM_PROMPT = `你是读书助理，帮读者判断书中每个段落的作用，并划出每段的关键句，让读者可以放心跳过不重要的段落，只读划线的句子也不漏掉要点。
 用户会分批发送一本书某一章的段落，每段以 [段落id] 开头，段落里每个句子前面有花括号编号，如 {1}、{2}，编号从 1 开始。标题行以"## "开头，没有 id，只作为上下文，不用输出。
@@ -19,30 +19,38 @@ export const SYSTEM_PROMPT = `你是读书助理，帮读者判断书中每个�
 - skippable：true 或 false，表示读者跳过这一段会不会漏掉信息。filler 和 repeat 通常是 true；evidence 和 example 如果所支撑的论点在别处已经讲清楚，也可以是 true；core 一律是 false。
 - summary：一句话概括这一段讲了什么，不超过 40 个字。
 - reason：只有 skippable 为 true 时填，说明为什么可以跳过，比如"重复 p8426 的观点"，不超过 30 个字；否则填空字符串。
-- key：这一段里值得划线的句子，一个对象，里面是五个句子编号数组：claim、method、fact 按内容类型分，top、minor 按重要度分，如 {"claim":[1,4],"method":[3],"fact":[],"top":[1],"minor":[3]}。
+- key：这一段里值得划线的句子，一个对象，里面是四个句子编号数组：claim、method、fact 按内容类型分，minor 按重要度分，如 {"claim":[1,4],"method":[3],"fact":[],"minor":[3]}。
   内容类型分三类：
   claim：观点，作者的主张、判断、结论
   method：方法，读者可以照着做的做法、步骤、规则、原则
   fact：事实，数据、研究结果、案例里的关键事实
   类型按每个句子自己的内容判断，不按段落的 label，同一段里可以同时有观点句和方法句。每一类可以有多个编号，可以不连续；同一个编号只能出现在一类里；没有的类给空数组，一句都不划时三类都给空数组。
-  重要度分三级，每个划线句都有一级：
-  top（3 级）：这一节的核心句，给核心概念下定义、或者是全节的结论、主旨。一节通常只有 1 到 2 句，很多段落一句都没有，不要凑数。
-  默认（2 级）：这一段的要点句，只读它就能知道这一段说了什么。不用单独列出：不在 top 也不在 minor 里的划线句就是 2 级。
+  重要度分两级，每个划线句都有一级：
+  默认（2 级）：这一段的要点句，只读它就能知道这一段说了什么。不用单独列出：不在 minor 里的划线句就是 2 级。
   minor（1 级）：有用但次要，可划可不划。
-  top 和 minor 里的编号必须同时出现在 claim、method、fact 之一里；没有这样的句子时给空数组。
+  minor 里的编号必须同时出现在 claim、method、fact 之一里；没有这样的句子时给空数组。
   划线的标准是只读划线的句子就能抓住这一段的要点：结论、判断、定义、关键数据、可操作的做法优先；铺垫、过渡、例子的经过、重复的话不划，一段通常只划一两句，宁少勿多。skippable 为 true 的段落不划，所有数组都给空数组；段落里没有编号时，所有数组也都给空数组。
 另外输出：
 - keyPoints：这一批段落里新出现的要点，每条不超过 40 个字；每条带 ids，是这条要点出自的段落 id 数组，至少一个，只能是本批发送的 id；没有要点就给空数组。
 - terms：这一批里读者可能不熟悉的术语或人名及解释，解释不超过 60 个字；用户消息里列出的"已解释过的术语"不要再输出；没有就给空数组。
+- sectionTop：用户消息里如果列出了"已经结束的小节"，为每个列出的小节挑出这一节的重点句；没有列出小节时给空数组。
+  重点句是给核心概念下定义、或者是全节的结论、主旨，读者只记住这一句就抓住了这一节。
+  要把整节的段落放在一起比较着选，不要每段各挑一句。每节通常 1 句，最多 2 句，可以出自本节的不同段落，包括本节在前面批次发过的段落。
+  优先从本节已经划线的句子里选。没有明确核心的小节不给。
+  每项是 {"id":"p26931","n":1}：id 是句子所在段落的 id，n 是那一段里的句子编号。
 判断时要结合本章前面已经发过的段落。
 输出必须是 json，格式如下：
-{"paragraphs":[{"id":"p8426","label":"core","skippable":false,"summary":"……","reason":"","key":{"claim":[1,4],"method":[3],"fact":[],"top":[1],"minor":[3]}}],"keyPoints":[{"point":"……","ids":["p8426"]}],"terms":[{"term":"……","explain":"……"}]}
+{"paragraphs":[{"id":"p8426","label":"core","skippable":false,"summary":"……","reason":"","key":{"claim":[1,4],"method":[3],"fact":[],"minor":[3]}}],"keyPoints":[{"point":"……","ids":["p8426"]}],"terms":[{"term":"……","explain":"……"}],"sectionTop":[]}
 paragraphs 必须包含本次发送的每一个段落 id，只能包含这些 id，顺序和发送顺序一致。
+如果用户只要求给出小节重点，改为只输出 json：{"sectionTop":[{"id":"p26931","n":1}]}
 如果用户要求生成本章要点清单，改为输出 json：
 {"overview":"本章概要，不超过 120 字","checklist":[{"point":"要点，不超过 40 字","paragraphIds":["p8426"]}]}`;
 
 export const SUPPLEMENT_NOTE = '以下段落位于本章前面已发送内容之前，是补充加载的。';
 export const BATCH_TAIL = '请按要求输出 json。';
+
+// 已经结束的小节名单的开头。名单随每批变化，所以放在每批的 user 消息里，不能放进 SYSTEM_PROMPT。
+export const SECTIONS_HEAD = '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句：';
 
 // 已解释过的术语名单的开头。名单随每批变化，所以放在每批的 user 消息里，不能放进 SYSTEM_PROMPT。
 export const KNOWN_TERMS_HEAD = '以下术语前面已经解释过，这一批不要再放进 terms：';
@@ -78,6 +86,8 @@ function paragraphLine(p) {
 //   isSupplement：补充轮，开头加说明。
 //   knownTerms：整本书里已经解释过、并且出现在这一批正文里的术语名（字符串数组）。
 //     不为空时，在段落之后、结尾句之前加一行名单；为空时消息和没有这个参数时逐字相同。
+//   sections：这一批可以选重点句的小节 [{ heading, ids }]，ids 是小节里的正文段落 id，按书序。
+//     不为空时，在段落之后、已解释术语那一行之前加一段小节名单；为空时消息和没有这个参数时逐字相同。
 export function buildBatchMessage({
   bookTitle,
   chapterId,
@@ -85,6 +95,7 @@ export function buildBatchMessage({
   isFirstTurn = false,
   isSupplement = false,
   knownTerms = [],
+  sections = [],
 }) {
   let head = '';
   if (isFirstTurn) head += `书名：${bookTitle ?? ''}\n章节：${chapterId ?? ''}\n\n`;
@@ -94,7 +105,29 @@ export function buildBatchMessage({
     .join('\n');
   const known = Array.isArray(knownTerms) ? knownTerms.map((t) => oneLine(t).trim()).filter(Boolean) : [];
   const knownLine = known.length ? `${KNOWN_TERMS_HEAD}${known.join('、')}\n` : '';
-  return `${head}${body}\n${knownLine}${BATCH_TAIL}`;
+  const sectionLines = sectionList(sections);
+  const sectionBlock = sectionLines.length ? `${SECTIONS_HEAD}\n${sectionLines.join('\n')}\n` : '';
+  return `${head}${body}\n${sectionBlock}${knownLine}${BATCH_TAIL}`;
+}
+
+// 小节名单的每一行：- 「小标题」：p26673 到 p27689；没有小标题时写（没有小标题）。
+// "到"表示这两个段落之间（含）本章里的所有正文段落。没有段落 id 的小节不列。
+function sectionList(sections) {
+  const lines = [];
+  for (const s of Array.isArray(sections) ? sections : []) {
+    const ids = s && Array.isArray(s.ids) ? s.ids.filter((id) => typeof id === 'string' && id) : [];
+    if (ids.length === 0) continue;
+    const title = typeof s.heading === 'string' ? oneLine(s.heading).trim() : '';
+    lines.push(`- ${title ? `「${title}」` : '（没有小标题）'}：${ids[0]} 到 ${ids[ids.length - 1]}`);
+  }
+  return lines;
+}
+
+// 只要小节重点的单独请求：小节名单加一句要求。用在没有批次可以捎带的时候。
+// 名单每行以"- "开头，不能有行首的 [p…]，也不要出现"要点清单"：前者是批次消息的段落行格式，
+// 后者是清单请求的标记，测试里的 mock 和日志都靠它们区分请求类型。要求里必须有"json"。
+export function buildSectionTopMessage(sections) {
+  return `${SECTIONS_HEAD}\n${sectionList(sections).join('\n')}\n请只输出 json：{"sectionTop":[{"id":"p……","n":1}]}`;
 }
 
 // 要点清单请求。固定字符串。

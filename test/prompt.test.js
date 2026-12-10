@@ -9,8 +9,10 @@ import {
   buildBatchMessage,
   buildChecklistMessage,
   buildMergeMessage,
+  buildSectionTopMessage,
   MERGE_PROMPT,
   KNOWN_TERMS_HEAD,
+  SECTIONS_HEAD,
 } from '../src/lib/prompt.js';
 import { validateBatch } from '../src/lib/validate.js';
 import { MARK_TYPES, MARK_TYPE_IDS } from '../src/lib/config.js';
@@ -115,16 +117,17 @@ test('要点清单消息是固定字符串', () => {
   assert.ok(a.includes('要点清单'));
 });
 
-test('PROMPT_VERSION 是 5', () => {
-  assert.equal(PROMPT_VERSION, 5);
+test('PROMPT_VERSION 是 6', () => {
+  assert.equal(PROMPT_VERSION, 6);
 });
 
 test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格式的 key，且仍然不含任何变量', () => {
   assert.ok(SYSTEM_PROMPT.includes('{1}'));
   assert.ok(SYSTEM_PROMPT.includes('{2}'));
-  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[1,4],"method":[3],"fact":[],"top":[1],"minor":[3]}'));
+  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[1,4],"method":[3],"fact":[],"minor":[3]}'));
   assert.ok(!SYSTEM_PROMPT.includes('"key":[1,3]'), '旧格式的示例已经删掉');
-  assert.ok(!SYSTEM_PROMPT.includes('"key":{"claim":[1],"method":[3],"fact":[]}'), 'v4 格式（没有 top 和 minor）的示例已经删掉');
+  assert.ok(!SYSTEM_PROMPT.includes('"key":{"claim":[1],"method":[3],"fact":[]}'), 'v4 格式（没有 minor）的示例已经删掉');
+  assert.ok(!SYSTEM_PROMPT.includes('"top"'), 'v5 的 key 里有 top，v6 没有');
   // 比例改由插件控制，提示词里不再写全章划线占多少；选择性的要求保留
   assert.ok(!SYSTEM_PROMPT.includes('五分之一'));
   assert.ok(!/全章划线/.test(SYSTEM_PROMPT));
@@ -147,35 +150,58 @@ test('SYSTEM_PROMPT 逐一说明三类划线句的含义，并要求同一个编
   assert.ok(SYSTEM_PROMPT.includes('三类都给空数组'));
 });
 
-test('SYSTEM_PROMPT 里的示例 json 是合法 json，key 是带 top 和 minor 的对象，且能通过 validateBatch', () => {
+test('SYSTEM_PROMPT 里的示例 json 是合法 json，key 是带 minor 的对象，末尾有 sectionTop，且能通过 validateBatch', () => {
   const line = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"paragraphs"'));
   assert.ok(line, '找得到示例行');
   const example = JSON.parse(line);
-  assert.deepEqual(example.paragraphs[0].key, { claim: [1, 4], method: [3], fact: [], top: [1], minor: [3] });
+  assert.deepEqual(example.paragraphs[0].key, { claim: [1, 4], method: [3], fact: [], minor: [3] });
+  assert.deepEqual(example.sectionTop, []);
+  assert.deepEqual(Object.keys(example), ['paragraphs', 'keyPoints', 'terms', 'sectionTop']);
   const r = validateBatch(example, ['p8426'], { p8426: 4 });
   assert.deepEqual(r.missing, []);
   assert.deepEqual(r.results.p8426.marks, [
-    { n: 1, type: 'claim', level: 3 },
+    { n: 1, type: 'claim', level: 2 },
     { n: 3, type: 'method', level: 1 },
     { n: 4, type: 'claim', level: 2 },
   ]);
 });
 
-test('SYSTEM_PROMPT 说明三级重要度：top 是核心句，不在 top 和 minor 里的是 2 级，minor 是次要句，且 top、minor 的编号必须同时在类型里', () => {
+test('SYSTEM_PROMPT 说明两级重要度：默认是 2 级，minor 是 1 级，minor 的编号必须同时在类型里；key 里没有 top', () => {
   for (const word of [
-    'top（3 级）',
-    '核心句',
-    '定义',
-    '结论、主旨',
-    '一节通常只有 1 到 2 句',
+    '重要度分两级',
     '默认（2 级）',
-    '不在 top 也不在 minor 里的划线句就是 2 级',
+    '不在 minor 里的划线句就是 2 级',
     'minor（1 级）',
     '可划可不划',
-    'top 和 minor 里的编号必须同时出现在 claim、method、fact 之一里',
+    'minor 里的编号必须同时出现在 claim、method、fact 之一里',
   ]) {
     assert.ok(SYSTEM_PROMPT.includes(word), word);
   }
+  for (const word of ['top（3 级）', 'top 和 minor', '不在 top 也不在 minor', '重要度分三级', '五个句子编号数组']) {
+    assert.ok(!SYSTEM_PROMPT.includes(word), `v5 的说明已经删掉：${word}`);
+  }
+});
+
+test('SYSTEM_PROMPT 说明 sectionTop：给列出的小节挑重点句，整节比较着选，每节通常 1 句最多 2 句，没有明确核心的不给，格式带 id 和 n', () => {
+  for (const word of [
+    '- sectionTop：',
+    '已经结束的小节',
+    '没有列出小节时给空数组',
+    '给核心概念下定义',
+    '全节的结论、主旨',
+    '读者只记住这一句就抓住了这一节',
+    '把整节的段落放在一起比较着选，不要每段各挑一句',
+    '每节通常 1 句，最多 2 句',
+    '可以出自本节的不同段落，包括本节在前面批次发过的段落',
+    '优先从本节已经划线的句子里选',
+    '没有明确核心的小节不给',
+    '{"id":"p26931","n":1}',
+    'n 是那一段里的句子编号',
+    '如果用户只要求给出小节重点，改为只输出 json：{"sectionTop":[',
+  ]) {
+    assert.ok(SYSTEM_PROMPT.includes(word), word);
+  }
+  assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT), '仍然是固定常量，不含变量');
 });
 
 const unitsA = [
@@ -334,4 +360,69 @@ test('buildMergeMessage：没有上次整理时写"没有"；消息里没有行�
   assert.ok(msg.includes('json'));
   // 缺省参数不报错
   assert.ok(buildMergeMessage().includes('（没有）'));
+});
+
+// ---------- 小节名单（sections）和单独的小节重点请求 ----------
+
+const sectionsArg = [
+  { heading: '第一节 起点', ids: ['p26673', 'p26931', 'p27689'] },
+  { heading: null, ids: ['p27700', 'p28100'] },
+];
+
+test('buildBatchMessage：不传 sections、传空数组或没有有效小节时，消息逐字不变', () => {
+  const args = { bookTitle: '示例之书', chapterId: 'Section13.xhtml', paragraphs, isFirstTurn: true, knownTerms: ['甲'] };
+  const plain = buildBatchMessage(args);
+  assert.equal(buildBatchMessage({ ...args, sections: [] }), plain);
+  assert.equal(buildBatchMessage({ ...args, sections: undefined }), plain);
+  assert.equal(buildBatchMessage({ ...args, sections: null }), plain);
+  assert.equal(buildBatchMessage({ ...args, sections: [{ heading: 'x', ids: [] }, null, { heading: 'y' }] }), plain);
+  assert.ok(!plain.includes(SECTIONS_HEAD));
+});
+
+test('buildBatchMessage：小节名单在段落之后、结尾句之前，每节一行，没有小标题时写（没有小标题）', () => {
+  const msg = buildBatchMessage({ bookTitle: 'x', chapterId: 'c', paragraphs: paragraphs.slice(1), sections: sectionsArg });
+  assert.equal(
+    msg,
+    [
+      '[p110] 第一段的文字。',
+      '[p200] 第二段的文字。',
+      '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句：',
+      '- 「第一节 起点」：p26673 到 p27689',
+      '- （没有小标题）：p27700 到 p28100',
+      BATCH_TAIL,
+    ].join('\n'),
+  );
+  assert.equal(SECTIONS_HEAD, '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句：');
+  // 名单行不会被当成段落行
+  assert.equal(msg.split('\n').filter((l) => l.startsWith('[')).length, 2);
+});
+
+test('buildBatchMessage：小节名单在已解释术语那一行之前；补充轮的说明仍在最前面；标题里的换行被压成空格', () => {
+  const msg = buildBatchMessage({
+    bookTitle: 'x',
+    chapterId: 'c',
+    paragraphs: paragraphs.slice(1),
+    isSupplement: true,
+    knownTerms: ['甲'],
+    sections: [{ heading: '上\n下', ids: ['p1'] }],
+  });
+  assert.ok(msg.startsWith(SUPPLEMENT_NOTE));
+  assert.ok(msg.endsWith(`${SECTIONS_HEAD}\n- 「上 下」：p1 到 p1\n${KNOWN_TERMS_HEAD}甲\n${BATCH_TAIL}`));
+});
+
+test('buildSectionTopMessage：同样的小节名单加一句要求；含 json，行首没有 [p…]，没有"要点清单"', () => {
+  const msg = buildSectionTopMessage(sectionsArg);
+  assert.equal(
+    msg,
+    [
+      '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句：',
+      '- 「第一节 起点」：p26673 到 p27689',
+      '- （没有小标题）：p27700 到 p28100',
+      '请只输出 json：{"sectionTop":[{"id":"p……","n":1}]}',
+    ].join('\n'),
+  );
+  assert.ok(msg.includes('json'));
+  assert.ok(!/^\[p/m.test(msg));
+  assert.ok(!msg.includes('要点清单'));
+  assert.ok(!msg.includes('书名'));
 });
