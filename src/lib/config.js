@@ -101,6 +101,8 @@ export const ANALYZE = {
   checklistMinPoints: 3, // 读到章末时，这一章看过的要点超过这么多条才自动整理全章
   sectionMaxChars: 3000, // 一个小节的正文超过这么多字，就在这之后切开，后面算新的一节（重点句按小节选，见 sections.js）
   maxSectionsPerBatch: 4, // 每次请求（批次或单独的小节重点请求）最多列这么多个已结束的小节，多出的留到下一次
+  refillRatio: 0.5, // 当前屏后面已分析的页数降到已加载页数的这个比例及以下时，补齐分析（判断见 src/lib/refill.js）
+  contextChars: 800, // 每批后面附的后文最多这么多字，只供模型参考，不分析
 };
 
 // 校验时的截断长度（字符数），以及中途整理结果的条数上限。

@@ -8,11 +8,12 @@
 // 切句规则变了，同一段的句子编号也跟着变，旧会话里的编号和新编号对不上
 // （sectionTop 往前面批次的段落里补重点句时会对错句子），所以切句规则变动同样要丢弃旧会话。
 // 版本 8 包含 v0.12 的切句和 v0.13 的提示词重写，两者一起发布。
-export const PROMPT_VERSION = 8;
+// 版本 9 加了批次消息里的后文参考（v0.15）。
+export const PROMPT_VERSION = 9;
 
 export const SYSTEM_PROMPT = `你是读书助理，帮读者判断书中每个段落的作用，并挑出值得划线的句子。读者会直接跳过你标成可跳过的段落，所以只有跳过之后不会少知道什么的段落才能标成可跳过。读者只读划线的句子也应该不漏掉要点。
 用户会分批发送一本书某一章的段落，每段以 [段落id] 开头，段落里每个句子前面有花括号编号，如 {1}、{2}，编号从 1 开始。标题行以"## "开头，没有 id，只作为上下文，不用输出。
-判断时要结合本章前面已经发过的段落。
+判断时要结合本章前面已经发过的段落。批次消息里如果有"后文（只供参考……）"一段，那是紧接在这一批后面、下一次才分析的内容，没有段落 id：只用它判断这一批段落的作用（比如一段话是不是在引出后面的例子），不要给它输出结果，keyPoints 也只写这一批段落里的内容。
 对每个有 id 的段落输出：
 - summary：一句话概括这一段讲了什么，不超过 40 个字。
 - label：段落作用，只能是下面之一：
@@ -72,6 +73,10 @@ export const BATCH_TAIL = '请按要求输出 json，包含 paragraphs、keyPoin
 // 已经结束的小节名单的开头。名单随每批变化，所以放在每批的 user 消息里，不能放进 SYSTEM_PROMPT。
 export const SECTIONS_HEAD = '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句。每行是一个小节的小标题和它的全部段落 id：';
 
+// 后文参考的开头。后文是紧接在这一批后面、下一次才分析的原文，随每批变化，所以放在每批的 user 消息里，
+// 不能放进 SYSTEM_PROMPT。SYSTEM_PROMPT 里引用了"后文（只供参考……）"这个开头，改动时要一起改。
+export const CONTEXT_HEAD = '后文（只供参考，下一次再分析，这一次不要输出）：';
+
 // 已解释过的术语名单的开头。名单随每批变化，所以放在每批的 user 消息里，不能放进 SYSTEM_PROMPT。
 export const KNOWN_TERMS_HEAD = '以下术语前面已经解释过，这一批不要再放进 terms：';
 
@@ -108,6 +113,10 @@ function paragraphLine(p) {
 //     不为空时，在段落之后、结尾句之前加一行名单；为空时消息和没有这个参数时逐字相同。
 //   sections：这一批可以选重点句的小节 [{ heading, ids }]，ids 是小节里的正文段落 id，按书序。
 //     不为空时，在段落之后、已解释术语那一行之前加一段小节名单；为空时消息和没有这个参数时逐字相同。
+//   context：这一批后面紧接着的原文 [{ kind, text }]，按书序，kind 是 'text' 或 'heading'。
+//     不为空时，在段落之后、小节名单之前加一段后文参考：标题写成"## 标题"，正文直接写文字，没有段落 id 和句子编号，
+//     所以模型不会给它们输出结果；为空（包括 null、没有有效的项）时消息和没有这个参数时逐字相同。
+//     后文的行不会以 [p 开头，也不含"要点清单"：测试里的 mock 和日志靠它们区分请求类型。
 export function buildBatchMessage({
   bookTitle,
   chapterId,
@@ -116,6 +125,7 @@ export function buildBatchMessage({
   isSupplement = false,
   knownTerms = [],
   sections = [],
+  context = [],
 }) {
   let head = '';
   if (isFirstTurn) head += `书名：${bookTitle ?? ''}\n章节：${chapterId ?? ''}\n\n`;
@@ -125,9 +135,24 @@ export function buildBatchMessage({
     .join('\n');
   const known = Array.isArray(knownTerms) ? knownTerms.map((t) => oneLine(t).trim()).filter(Boolean) : [];
   const knownLine = known.length ? `${KNOWN_TERMS_HEAD}${known.join('、')}\n` : '';
+  const contextLines = contextList(context);
+  const contextBlock = contextLines.length ? `${CONTEXT_HEAD}\n${contextLines.join('\n')}\n` : '';
   const sectionLines = sectionList(sections);
   const sectionBlock = sectionLines.length ? `${SECTIONS_HEAD}\n${sectionLines.join('\n')}\n` : '';
-  return `${head}${body}\n${sectionBlock}${knownLine}${BATCH_TAIL}`;
+  return `${head}${body}\n${contextBlock}${sectionBlock}${knownLine}${BATCH_TAIL}`;
+}
+
+// 后文参考的每一行：标题写成"## 标题"，正文直接写文字，文字里的换行压成空格。
+// 文字为空（或不是字符串）的项不写。
+function contextList(context) {
+  const lines = [];
+  for (const c of Array.isArray(context) ? context : []) {
+    if (!c || typeof c.text !== 'string') continue;
+    const text = oneLine(c.text);
+    if (!text.trim()) continue;
+    lines.push(c.kind === 'heading' ? `## ${text}` : text);
+  }
+  return lines;
 }
 
 // 小节名单的每一行：- 「小标题」：p26673、p26810、p27689；没有小标题时写（没有小标题）。

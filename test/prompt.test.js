@@ -13,6 +13,7 @@ import {
   MERGE_PROMPT,
   KNOWN_TERMS_HEAD,
   SECTIONS_HEAD,
+  CONTEXT_HEAD,
 } from '../src/lib/prompt.js';
 import { validateBatch } from '../src/lib/validate.js';
 import { MARK_TYPES, MARK_TYPE_IDS } from '../src/lib/config.js';
@@ -128,8 +129,8 @@ test('要点清单消息是固定字符串，写明最多 8 条、不收练习�
   assert.ok(a.includes('{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}'));
 });
 
-test('PROMPT_VERSION 是 8', () => {
-  assert.equal(PROMPT_VERSION, 8);
+test('PROMPT_VERSION 是 9', () => {
+  assert.equal(PROMPT_VERSION, 9);
 });
 
 test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须单独读得懂，半句要么同一句一起划要么都不划；sectionTop 的重点句也一样', () => {
@@ -463,7 +464,8 @@ test('SYSTEM_PROMPT 的开头说明读者会跳过可跳过的段落；字段说
   assert.ok(lines[0].includes('读者只读划线的句子也应该不漏掉要点'));
   assert.equal(SYSTEM_PROMPT.split('判断时要结合本章前面已经发过的段落。').length, 2);
   const iBatch = lines.findIndex((l) => l.startsWith('用户会分批发送'));
-  assert.equal(lines[iBatch + 1], '判断时要结合本章前面已经发过的段落。');
+  // 同一行接着写后文参考的说明（v0.15）
+  assert.ok(lines[iBatch + 1].startsWith('判断时要结合本章前面已经发过的段落。'));
   const order = ['- summary：', '- label：', '- skippable：', '- reason：', '- key：'].map((h) => lines.findIndex((l) => l.startsWith(h)));
   assert.ok(order.every((n) => n >= 0));
   assert.deepEqual([...order].sort((a, b) => a - b), order, '字段说明的顺序是 summary、label、skippable、reason、key');
@@ -601,4 +603,80 @@ test('buildSectionTopMessage：同样的小节名单加一句要求；含 json�
   assert.ok(!/^\[p/m.test(msg));
   assert.ok(!msg.includes('要点清单'));
   assert.ok(!msg.includes('书名'));
+});
+
+// ---------- 后文参考（v0.15） ----------
+
+const contextArg = [
+  { kind: 'heading', text: '第二节 后面' },
+  { kind: 'text', text: '后面的第一段。' },
+  { kind: 'text', text: '后面的\n第二段。' },
+];
+
+test('SYSTEM_PROMPT 说明批次消息里的后文参考：在"判断时要结合本章前面已经发过的段落。"同一行接着写，没有段落 id、不输出结果、keyPoints 只写本批；仍是固定常量', () => {
+  const lines = SYSTEM_PROMPT.split('\n');
+  const line = lines.find((l) => l.startsWith('判断时要结合本章前面已经发过的段落。'));
+  assert.ok(line, '找得到这一行');
+  for (const word of [
+    '批次消息里如果有"后文（只供参考……）"一段',
+    '紧接在这一批后面、下一次才分析的内容，没有段落 id',
+    '只用它判断这一批段落的作用（比如一段话是不是在引出后面的例子）',
+    '不要给它输出结果',
+    'keyPoints 也只写这一批段落里的内容',
+  ]) {
+    assert.ok(line.includes(word), word);
+  }
+  // 提示词里引用的开头和 user 消息里实际的开头对得上；完整的开头只在 user 消息里
+  assert.ok(CONTEXT_HEAD.startsWith('后文（只供参考'));
+  assert.ok(!SYSTEM_PROMPT.includes(CONTEXT_HEAD));
+  assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT), '仍然是固定常量，不含变量');
+});
+
+test('CONTEXT_HEAD 的文字', () => {
+  assert.equal(CONTEXT_HEAD, '后文（只供参考，下一次再分析，这一次不要输出）：');
+});
+
+test('buildBatchMessage：不传 context、传空数组、null，或没有有效的项时，消息逐字不变', () => {
+  const args = { bookTitle: '示例之书', chapterId: 'Section13.xhtml', paragraphs, isFirstTurn: true, knownTerms: ['甲'], sections: sectionsArg };
+  const plain = buildBatchMessage(args);
+  assert.equal(buildBatchMessage({ ...args, context: [] }), plain);
+  assert.equal(buildBatchMessage({ ...args, context: undefined }), plain);
+  assert.equal(buildBatchMessage({ ...args, context: null }), plain);
+  assert.equal(buildBatchMessage({ ...args, context: [null, { kind: 'text' }, { kind: 'text', text: 5 }, { kind: 'text', text: '  ' }, { kind: 'heading', text: '' }] }), plain);
+  assert.ok(!plain.includes(CONTEXT_HEAD));
+});
+
+test('buildBatchMessage：后文在段落之后、小节名单之前，标题写成 "## 标题"，正文直接写文字，没有 id 和花括号编号', () => {
+  const msg = buildBatchMessage({ bookTitle: 'x', chapterId: 'c', paragraphs: paragraphs.slice(1), context: contextArg });
+  assert.equal(
+    msg,
+    [
+      '[p110] 第一段的文字。',
+      '[p200] 第二段的文字。',
+      CONTEXT_HEAD,
+      '## 第二节 后面',
+      '后面的第一段。',
+      '后面的 第二段。', // 文字里的换行压成空格
+      BATCH_TAIL,
+    ].join('\n'),
+  );
+  // 后文的行不会被当成段落行，也不含清单请求的标记
+  assert.equal(msg.split('\n').filter((l) => l.startsWith('[')).length, 2);
+  assert.ok(!msg.includes('要点清单'));
+  assert.ok(!/\{\d+\}/.test(msg.split(CONTEXT_HEAD)[1]));
+});
+
+test('buildBatchMessage：后文排在小节名单和已解释术语的前面；补充轮的说明和首轮的书名仍在最前面', () => {
+  const msg = buildBatchMessage({
+    bookTitle: '示例之书',
+    chapterId: 'c',
+    paragraphs: paragraphs.slice(1),
+    isFirstTurn: true,
+    isSupplement: true,
+    knownTerms: ['甲'],
+    sections: [{ heading: '起点', ids: ['p110'] }],
+    context: [{ kind: 'text', text: '后文一段' }],
+  });
+  assert.ok(msg.startsWith('书名：示例之书\n章节：c\n\n' + SUPPLEMENT_NOTE + '\n\n[p110]'));
+  assert.ok(msg.endsWith(`\n${CONTEXT_HEAD}\n后文一段\n${SECTIONS_HEAD}\n- 「起点」：p110\n${KNOWN_TERMS_HEAD}甲\n${BATCH_TAIL}`));
 });

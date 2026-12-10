@@ -12,6 +12,13 @@
 // 术语整本书共用一份缓存（termsKey），一个术语整本书只解释一次：每批发送前，把缓存里出现在本批正文里的术语名
 // 列在这一批的 user 消息里，让模型不再重复解释；模型新给出的术语追加进缓存。session.terms 不再写入。
 //
+// 补齐式分析：什么时候调用 analyzePending 由侧边栏决定（判断规则见 refill.js），这里只管调用时怎么分析：
+//   holdLastPage 为 true 时，本章已加载的最后一页上、又不在可见页（visiblePageIds）上的候选段落这一次先不分析，
+//   留给下一次（留后）。读者马上要看的可见页不会被留下。includeTrailing 为 true（章节切换、生成清单）时不留后。
+//   后文参考：每一批的 user 消息后面附上紧接着的一段原文（最多 ANALYZE.contextChars 字，没有段落 id，只供参考，
+//   不输出结果），让模型判断这一批最后几段时能看到后文。留后的段落正好成为这一批的后文。补充轮不带后文。
+//   对话历史本来就是整章累积的，前文不用改。
+//
 // 重点句（3 级）按小节选，不由每段的 key 给出：小节结束、而且小节里的段落都有着落之后（见 sections.js 的 readySections），
 // 在批次的 user 消息里列出这些小节，模型在 sectionTop 里给出 [{ id, n }]；这一轮没有批次可以捎带时（比如章节切换时
 // 最后一节才结束），单独发一次请求。sectionTop 写完批次结果之后应用：把对应句子的重要度改成 3，找不到时插入一句。
@@ -34,6 +41,7 @@ import {
   buildMergeMessage,
   buildSectionTopMessage,
 } from './prompt.js';
+import { heldIds } from './refill.js';
 import { readySections } from './sections.js';
 import { parseModelJson, validateBatch, validateChecklist, validateMerge, validateSectionTop } from './validate.js';
 
@@ -303,6 +311,42 @@ export function splitBatch(items) {
   return [items.slice(0, cut), items.slice(cut)];
 }
 
+// 这一批后面紧接着的原文，给模型判断这一批最后几段时参考，不分析、不输出结果。
+// 从 items 最后一项在 paragraphs 里的位置往后，依次取 kind 为 text 或 heading 的段落（别的类型跳过），
+// 累计字数（text.length，标题也算）不超过 maxChars；放不下的那一段截成剩余字数、后面加"……"；剩余字数为 0 就停。
+// 找不到 items 最后一项、它后面没有内容、maxChars 不是正数时返回空。
+// 返回 { context: [{ kind, text }], chars }，chars 是后文占用的字数，不含截断时加的省略号。
+export function contextAfter(paragraphs, items, maxChars = ANALYZE.contextChars) {
+  const out = { context: [], chars: 0 };
+  const list = Array.isArray(paragraphs) ? paragraphs : [];
+  const last = Array.isArray(items) && items.length > 0 ? items[items.length - 1] : null;
+  if (!last || !(maxChars > 0)) return out;
+  let at = list.indexOf(last);
+  if (at < 0) at = list.findIndex((p) => p && p.id === last.id);
+  if (at < 0) return out;
+  let left = maxChars;
+  for (let i = at + 1; i < list.length && left > 0; i++) {
+    const p = list[i];
+    if (!p || (p.kind !== 'text' && p.kind !== 'heading') || typeof p.text !== 'string' || p.text.length === 0) continue;
+    if (p.text.length <= left) {
+      out.context.push({ kind: p.kind, text: p.text });
+      out.chars += p.text.length;
+      left -= p.text.length;
+      continue;
+    }
+    // 放不下：截成剩余字数。不要把一个代理对（emoji 之类）从中间切开
+    let cut = left;
+    const code = p.text.charCodeAt(cut - 1);
+    if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+    if (cut > 0) {
+      out.context.push({ kind: p.kind, text: `${p.text.slice(0, cut)}……` });
+      out.chars += cut;
+    }
+    break;
+  }
+  return out;
+}
+
 export function createAnalyzer({
   bookKey,
   bookTitle,
@@ -559,6 +603,9 @@ export function createAnalyzer({
     // 已经结束、段落都有着落的小节（本批的段落算有着落）一起列在这一批的消息里，模型在 sectionTop 里给出重点句。
     // 拆半重试时每一半重新计算：只有这一半的段落算有着落，另一半的段落还没有结果。
     const listed = readyFor(session, ctx, ids);
+    // 后文参考：这一批后面紧接着的原文。补充轮没有（它们是读者先读到的内容，后面接的是已经分析过的段落）。
+    // knownTerms 仍然只按本批正文算，不含后文。拆半重试时每一半各自算：前一半的后文就是后一半的开头。
+    const { context, chars: contextChars } = isSupplement ? { context: [], chars: 0 } : contextAfter(ctx.paragraphs, items);
     const userContent = buildBatchMessage({
       bookTitle: session.bookTitle,
       chapterId: session.chapterId,
@@ -567,6 +614,7 @@ export function createAnalyzer({
       isSupplement,
       knownTerms,
       sections: listed.map((s) => ({ heading: s.heading, ids: s.ids })),
+      context,
     });
     const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...session.messages, { role: 'user', content: userContent }];
 
@@ -579,7 +627,7 @@ export function createAnalyzer({
       call = await callModel(messages);
     } catch (err) {
       // 接口或网络错误：不算这些段落的失败，否则 key 填错时每个段落会白白用掉两次机会。
-      pushLog(session, { ms: 0, paragraphs: ids.length, chars, usage: usageOf(null), ok: false, error: errorText(err), sections: listed.length, tops: 0 });
+      pushLog(session, { ms: 0, paragraphs: ids.length, chars, contextChars, usage: usageOf(null), ok: false, error: errorText(err), sections: listed.length, tops: 0 });
       await persist(session);
       throw err;
     }
@@ -587,8 +635,8 @@ export function createAnalyzer({
 
     const { resp, parsed } = call;
     countUsage(session, call);
-    // sections 是这一次请求里列出了几个小节，tops 是应用了几句重点句（成功时在下面改）
-    const logBase = { ms: call.ms, paragraphs: ids.length, chars, usage: call.usage, sections: listed.length, tops: 0 };
+    // sections 是这一次请求里列出了几个小节，tops 是应用了几句重点句（成功时在下面改），contextChars 是后文的字数
+    const logBase = { ms: call.ms, paragraphs: ids.length, chars, contextChars, usage: call.usage, sections: listed.length, tops: 0 };
 
     if (resp.finishReason === 'length') {
       const halves = splitBatch(items);
@@ -751,13 +799,19 @@ export function createAnalyzer({
   }
 
   // 跑一轮：选段落、分批、依次请求。返回 { error }，error 不为空表示因为接口错误中止。
-  async function runOnce(chapterId, paragraphs, includeTrailing, flow) {
+  // holdLastPage 为 true 且 includeTrailing 不为 true 时，本章已加载的最后一页上、又不在 visiblePageIds 上的候选段落
+  // 这一轮先不分析（留后），它们成为最后一批的后文。
+  async function runOnce(chapterId, paragraphs, includeTrailing, flow, { holdLastPage = false, visiblePageIds = [] } = {}) {
     const session = await loadSession(chapterId);
     const settings = getSettings() || {};
     const maxChars = Number(settings.maxBatchChars) > 0 ? Number(settings.maxBatchChars) : DEFAULT_SETTINGS.maxBatchChars;
 
     await syncRanges(session, paragraphs);
-    const candidates = selectCandidates(session, paragraphs, { includeTrailing });
+    let candidates = selectCandidates(session, paragraphs, { includeTrailing });
+    if (holdLastPage === true && includeTrailing !== true) {
+      const held = heldIds(paragraphs, candidates, visiblePageIds);
+      if (held.size > 0) candidates = candidates.filter((p) => !held.has(p.id));
+    }
     // includeTrailing 为 true 表示这一章读完了（章节切换、生成清单）：最后一节也算结束，可以选重点
     const ctx = { paragraphs, chapterEnd: includeTrailing === true };
 
@@ -793,23 +847,34 @@ export function createAnalyzer({
   // 分析这一章还没分析的段落。返回的 Promise 在整个流程（包括排队的 rerun）结束后才完成，
   // 完成值是 { runs, error }。同一章同一时间只跑一个流程，运行中再次调用只设一个 rerun 标记，
   // 用最新传入的段落在当前流程结束后再跑一次；中途有接口错误则不再 rerun。
-  function analyzePending(chapterId, paragraphs, { includeTrailing = false } = {}) {
+  //   includeTrailing：最后一段（可能还没加载完）也分析，章节切换和生成清单时用。
+  //   holdLastPage：本章已加载的最后一页上、又不在可见页上的候选段落先不分析（留后）。
+  //   visiblePageIds：当前可见页，留后时不碰这些页上的段落。
+  // 运行中多次调用合并成一个 rerun：paragraphs 和 visiblePageIds 用最新的，includeTrailing 任何一次为 true 就是 true，
+  // holdLastPage 任何一次为 false 就是 false（只要有一次要求不留后，这一轮就不留）。
+  function analyzePending(chapterId, paragraphs, { includeTrailing = false, holdLastPage = false, visiblePageIds = [] } = {}) {
     const flow = getFlow(chapterId);
     if (flow.promise) {
+      const queued = flow.rerun;
       flow.rerun = {
         paragraphs,
-        includeTrailing: includeTrailing || Boolean(flow.rerun && flow.rerun.includeTrailing),
+        visiblePageIds,
+        includeTrailing: includeTrailing || Boolean(queued && queued.includeTrailing),
+        holdLastPage: Boolean(holdLastPage) && (queued ? queued.holdLastPage : true),
       };
       return flow.promise;
     }
     flow.promise = (async () => {
       const summary = { runs: 0, error: null };
-      let job = { paragraphs, includeTrailing };
+      let job = { paragraphs, includeTrailing, holdLastPage: Boolean(holdLastPage), visiblePageIds };
       try {
         while (job) {
           flow.rerun = null;
           summary.runs += 1;
-          const r = await runOnce(chapterId, job.paragraphs, job.includeTrailing, flow);
+          const r = await runOnce(chapterId, job.paragraphs, job.includeTrailing, flow, {
+            holdLastPage: job.holdLastPage,
+            visiblePageIds: job.visiblePageIds,
+          });
           if (r.error) {
             summary.error = r.error;
             break;

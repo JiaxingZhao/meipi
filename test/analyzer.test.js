@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createAnalyzer, planBatches, splitBatch, selectCandidates, emptySession, keySentences, summarizeResults } from '../src/lib/analyzer.js';
-import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE, MERGE_PROMPT, KNOWN_TERMS_HEAD, BATCH_TAIL, SECTIONS_HEAD } from '../src/lib/prompt.js';
+import { createAnalyzer, planBatches, splitBatch, selectCandidates, emptySession, keySentences, summarizeResults, contextAfter } from '../src/lib/analyzer.js';
+import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE, MERGE_PROMPT, KNOWN_TERMS_HEAD, BATCH_TAIL, SECTIONS_HEAD, CONTEXT_HEAD } from '../src/lib/prompt.js';
 import { ApiError } from '../src/lib/deepseek.js';
-import { sessionKey, resultKey, termsKey } from '../src/lib/config.js';
+import { ANALYZE, sessionKey, resultKey, termsKey } from '../src/lib/config.js';
 import { segmentChapter } from '../src/lib/segment.js';
 import { makePage, chars } from './helpers.js';
 
@@ -234,11 +234,12 @@ test('finish_reason 为 length：拆成两半分别处理，被截断的那一�
   assert.deepEqual(client.calls[0].ids, ['p0', 'p100', 'p200', 'p300']);
   assert.deepEqual(client.calls[1].ids, ['p0', 'p100']);
   assert.deepEqual(client.calls[2].ids, ['p200', 'p300']);
-  // 标题跟着自己后面的段落走
-  assert.ok(client.calls[1].last.includes('## 第一节'));
-  assert.ok(!client.calls[1].last.includes('## 第二节'));
-  assert.ok(client.calls[2].last.includes('## 第二节'));
-  assert.ok(!client.calls[2].last.includes('## 第一节'));
+  // 标题跟着自己后面的段落走。前一半的后文就是后一半的开头（含第二节的标题），所以只看后文参考之前的部分
+  const beforeContext = (last) => last.split(CONTEXT_HEAD)[0];
+  assert.ok(beforeContext(client.calls[1].last).includes('## 第一节'));
+  assert.ok(!beforeContext(client.calls[1].last).includes('## 第二节'));
+  assert.ok(beforeContext(client.calls[2].last).includes('## 第二节'));
+  assert.ok(!beforeContext(client.calls[2].last).includes('## 第一节'));
   // 第二半的请求前缀包含第一半的这一轮，而不包含被截断的那一轮
   assert.equal(client.calls[2].messages.length, 4);
   assert.equal(client.calls[2].messages[2].content, client.raws[1]);
@@ -484,8 +485,9 @@ test('每批日志只保留最近 50 条', async () => {
   assert.equal(session.usage.promptMiss, 60 * 40);
   assert.equal(session.usage.completion, 60 * 20);
   const entry = session.batches.at(-1);
-  assert.deepEqual(Object.keys(entry).sort(), ['at', 'chars', 'error', 'ms', 'ok', 'paragraphs', 'sections', 'tops', 'usage'].sort());
+  assert.deepEqual(Object.keys(entry).sort(), ['at', 'chars', 'contextChars', 'error', 'ms', 'ok', 'paragraphs', 'sections', 'tops', 'usage'].sort());
   assert.deepEqual([entry.sections, entry.tops], [0, 0]); // 一章只有一节、还没结束，没有列出小节
+  assert.equal(entry.contextChars, 0); // 最后一批后面没有内容
   assert.equal(entry.at, 1700000000000);
 });
 
@@ -929,11 +931,11 @@ test('新建的 session 带当前的 promptVersion，并随 persist 写入存储
   assert.equal(emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }).promptVersion, PROMPT_VERSION);
   await analyzer.analyzePending(CH, paras(1));
   assert.equal(storage.map.get(SKEY).promptVersion, PROMPT_VERSION);
-  assert.equal(PROMPT_VERSION, 8);
+  assert.equal(PROMPT_VERSION, 9);
 });
 
-test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2、v0.6 的版本号 4、v0.8 的版本号 5、v0.9 的版本号 6、v0.11 的版本号 7 和其他版本号都一样', async () => {
-  for (const version of [undefined, 1, 2, 0, 3, 4, 5, 6, 7, '6', '7', '8', null]) {
+test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2、v0.6 的版本号 4、v0.8 的版本号 5、v0.9 的版本号 6、v0.11 的版本号 7、v0.14 的版本号 8 和其他版本号都一样', async () => {
+  for (const version of [undefined, 1, 2, 0, 3, 4, 5, 6, 7, 8, '6', '7', '8', '9', null]) {
     const storage = mockStorage();
     const old = {
       bookKey: BOOK,
@@ -2399,4 +2401,337 @@ test('生成清单：练习题的 id 传给校验，只出自练习题的条目�
   assert.deepEqual(list[0], { point: '混合', paragraphIds: ['p200'] });
   assert.ok(!list.some((x) => x.point === '评分说明'));
   assert.deepEqual(list.at(-1), { point: '要点7', paragraphIds: ['p0'] });
+});
+
+// ---------- 补齐式分析：留后段落和后文参考（v0.15） ----------
+
+// 6 段分在 3 页：A 页两段，B 页两段，C 页（最后一页）两段。页 id 只用来比较，不要求是真实格式。
+function pagedParas() {
+  return ['pgA', 'pgA', 'pgB', 'pgB', 'pgC', 'pgC'].map((pg, i) => para(i, { pageIds: [pg] }));
+}
+
+function idsOf(call) {
+  return call.ids;
+}
+
+test('contextAfter：从这一批最后一项后面取正文和标题，不超过字数上限，标题也算字数', () => {
+  const list = [para(0), para(1), heading(2, '第二节标题'), para(3), para(4)];
+  const r = contextAfter(list, [list[0], list[1]], 800);
+  assert.deepEqual(r.context, [
+    { kind: 'heading', text: '第二节标题' },
+    { kind: 'text', text: list[3].text },
+    { kind: 'text', text: list[4].text },
+  ]);
+  assert.equal(r.chars, 5 + 10 + 10);
+  // 只取第一项之后紧接着的，上限刚好用完时停下，不加省略号
+  const exact = contextAfter(list, [list[0], list[1]], 15);
+  assert.deepEqual(exact.context.map((c) => c.text), ['第二节标题', list[3].text]);
+  assert.equal(exact.chars, 15);
+  // 默认的上限是 ANALYZE.contextChars
+  assert.equal(ANALYZE.contextChars, 800);
+  assert.deepEqual(contextAfter(list, [list[0]]).context.length, 4);
+});
+
+test('contextAfter：放不下的那一段截成剩余字数再加省略号，之后就停；字数不含省略号', () => {
+  const long = para(2, { text: chars(50) });
+  const list = [para(0), para(1), long, para(3)];
+  const r = contextAfter(list, [list[1]], 30);
+  assert.deepEqual(r.context, [{ kind: 'text', text: chars(30) + '……' }]);
+  assert.equal(r.chars, 30);
+  // 前面的段落先用掉一部分，剩下的才截
+  const two = contextAfter([para(0), para(1), long], [para(0)], 25);
+  assert.equal(two.chars, 25);
+  assert.deepEqual(two.context.map((c) => c.text), [para(1).text, chars(15) + '……']);
+  // 标题放不下时也一样截
+  const h = [para(0), heading(1, chars(40))];
+  assert.deepEqual(contextAfter(h, [h[0]], 10).context, [{ kind: 'heading', text: chars(10) + '……' }]);
+});
+
+test('contextAfter：不把代理对（emoji）从中间切开', () => {
+  const list = [para(0), para(1, { text: '😀😀😀' })];
+  const r = contextAfter(list, [list[0]], 3); // 3 个 UTF-16 单元，切在第二个 emoji 中间，退回到一个 emoji
+  assert.deepEqual(r.context, [{ kind: 'text', text: '😀……' }]);
+  assert.equal(r.chars, 2);
+  const none = contextAfter(list, [list[0]], 1); // 连一个 emoji 都放不下
+  assert.deepEqual(none, { context: [], chars: 0 });
+});
+
+test('contextAfter：别的类型的段落跳过；找不到最后一项、后面没有内容、没有上限时返回空', () => {
+  const list = [para(0), para(1, { kind: 'image', text: '图片说明' }), para(2, { text: '' }), para(3)];
+  const r = contextAfter(list, [list[0]], 800);
+  assert.deepEqual(r.context.map((c) => c.text), [list[3].text]); // image 和空文字的段落不取
+  const empty = { context: [], chars: 0 };
+  assert.deepEqual(contextAfter(list, [list[3]], 800), empty); // 最后一项后面没有内容
+  assert.deepEqual(contextAfter(list, [para(99)], 800), empty); // 找不到
+  assert.deepEqual(contextAfter(list, [], 800), empty);
+  assert.deepEqual(contextAfter(list, null, 800), empty);
+  assert.deepEqual(contextAfter(null, [list[0]], 800), empty);
+  assert.deepEqual(contextAfter(list, [list[0]], 0), empty);
+  // items 不是同一个对象时按 id 找（段落重新分段后是新对象）
+  assert.deepEqual(contextAfter(list, [{ ...list[0] }], 800).context.map((c) => c.text), [list[3].text]);
+});
+
+test('holdLastPage 为 true：最后一页上的段落这一次不发送，成为这一批的后文；之后页加载进来再分析它们', async () => {
+  const { analyzer, client, storage } = setup();
+  const list = pagedParas();
+  await analyzer.analyzePending(CH, list, { holdLastPage: true, visiblePageIds: ['pgA'] });
+  assert.equal(client.calls.length, 1);
+  assert.deepEqual(idsOf(client.calls[0]), ['p0', 'p100', 'p200', 'p300']);
+  // 后文：留后的两段，没有段落 id，在结尾句之前
+  assert.ok(client.calls[0].last.endsWith(`\n${CONTEXT_HEAD}\n${list[4].text}\n${list[5].text}\n${BATCH_TAIL}`), client.calls[0].last);
+  assert.ok(!client.calls[0].last.includes('[p400]'));
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(Object.keys(session.results), ['p0', 'p100', 'p200', 'p300']);
+  assert.equal(session.batches[0].contextChars, 20);
+  // 后文随 user 消息进入对话历史，和发出去的逐字相同
+  assert.equal(session.messages[0].content, client.calls[0].last);
+
+  // 又加载了一页 D：C 页的段落不再是最后一页，这次发送，D 页的留后
+  const more = [...list, para(6, { pageIds: ['pgD'] }), para(7, { pageIds: ['pgD'] })];
+  await analyzer.analyzePending(CH, more, { holdLastPage: true, visiblePageIds: ['pgB'] });
+  assert.equal(client.calls.length, 2);
+  assert.deepEqual(idsOf(client.calls[1]), ['p400', 'p500']);
+  assert.ok(client.calls[1].last.includes(`${CONTEXT_HEAD}\n${more[6].text}\n${more[7].text}\n`));
+
+  // 不留后（比如后面章节的页已经加载）：最后一页上的段落发送，后面没有内容，没有后文
+  await analyzer.analyzePending(CH, more, { holdLastPage: false, visiblePageIds: ['pgB'] });
+  assert.equal(client.calls.length, 3);
+  assert.deepEqual(idsOf(client.calls[2]), ['p600', 'p700']);
+  assert.ok(!client.calls[2].last.includes(CONTEXT_HEAD));
+  assert.equal(storage.map.get(SKEY).batches.at(-1).contextChars, 0);
+});
+
+test('holdLastPage 为 false、不传，或者 includeTrailing 为 true：最后一页上的段落照常发送', async () => {
+  const cases = [
+    {},
+    { holdLastPage: false, visiblePageIds: ['pgA'] },
+    { holdLastPage: true, includeTrailing: true, visiblePageIds: ['pgA'] },
+  ];
+  for (const opts of cases) {
+    const { analyzer, client } = setup();
+    await analyzer.analyzePending(CH, pagedParas(), opts);
+    assert.equal(client.calls.length, 1, JSON.stringify(opts));
+    assert.deepEqual(idsOf(client.calls[0]), ['p0', 'p100', 'p200', 'p300', 'p400', 'p500'], JSON.stringify(opts));
+    assert.ok(!client.calls[0].last.includes(CONTEXT_HEAD), JSON.stringify(opts));
+  }
+});
+
+test('最后一页同时是可见页时不留后；跨页的段落只要有一页是可见页就不留', async () => {
+  const a = setup();
+  await a.analyzer.analyzePending(CH, pagedParas(), { holdLastPage: true, visiblePageIds: ['pgC'] });
+  assert.deepEqual(idsOf(a.client.calls[0]), ['p0', 'p100', 'p200', 'p300', 'p400', 'p500']);
+  assert.ok(!a.client.calls[0].last.includes(CONTEXT_HEAD));
+
+  // p300 跨 B、C 两页：B 页可见时它不留；只在 C 页上的 p400、p500 留后
+  const list = pagedParas();
+  list[3] = para(3, { pageIds: ['pgB', 'pgC'] });
+  const b = setup();
+  await b.analyzer.analyzePending(CH, list, { holdLastPage: true, visiblePageIds: ['pgB'] });
+  assert.deepEqual(idsOf(b.client.calls[0]), ['p0', 'p100', 'p200', 'p300']);
+  assert.ok(b.client.calls[0].last.includes(`${CONTEXT_HEAD}\n${list[4].text}\n${list[5].text}\n`));
+
+  // 没有可见页信息（不传）时，最后一页上的都留
+  const c = setup();
+  await c.analyzer.analyzePending(CH, pagedParas(), { holdLastPage: true });
+  assert.deepEqual(idsOf(c.client.calls[0]), ['p0', 'p100', 'p200', 'p300']);
+});
+
+test('留后的段落全部不是候选（已有结果）时什么都不留；留后后没有别的候选时不发请求', async () => {
+  const { analyzer, client } = setup();
+  const list = pagedParas();
+  // 只有最后一页上有待分析的段落，又不是可见页：全部留后，没有请求
+  await analyzer.analyzePending(CH, list.slice(4), { holdLastPage: true, visiblePageIds: ['pgA'] });
+  assert.equal(client.calls.length, 0);
+  // 可见页换成 C，这时它们不再留后
+  await analyzer.analyzePending(CH, list.slice(4), { holdLastPage: true, visiblePageIds: ['pgC'] });
+  assert.equal(client.calls.length, 1);
+  assert.deepEqual(idsOf(client.calls[0]), ['p400', 'p500']);
+});
+
+test('运行中再次调用合并 rerun：paragraphs 和 visiblePageIds 用最新的，includeTrailing 取或，holdLastPage 取与', async () => {
+  const all = pagedParas();
+  // 第一个流程只分析 A 页两段（运行中被挡住），之后排队的 rerun 用 all，按各变体的参数决定 p400、p500 留不留
+  async function rerunIds(secondCalls) {
+    const gate = deferred();
+    const { analyzer, client } = setup({
+      handler: async ({ idx }) => {
+        if (idx === 0) await gate.promise;
+      },
+    });
+    const first = analyzer.analyzePending(CH, all.slice(0, 2));
+    await until(() => client.calls.length === 1);
+    const queued = secondCalls.map((opts) => analyzer.analyzePending(CH, all, opts));
+    gate.resolve();
+    await Promise.all([first, ...queued]);
+    assert.equal(client.calls.length, 2);
+    return idsOf(client.calls[1]);
+  }
+  const held = ['p200', 'p300'];
+  const everything = ['p200', 'p300', 'p400', 'p500'];
+  // 都要求留后：用最新的 visiblePageIds（最后一次 A 页可见，C 页不可见，所以 C 页留后）
+  assert.deepEqual(
+    await rerunIds([
+      { holdLastPage: true, visiblePageIds: ['pgC'] },
+      { holdLastPage: true, visiblePageIds: ['pgA'] },
+    ]),
+    held,
+  );
+  // 反过来：最后一次 C 页可见，不留
+  assert.deepEqual(
+    await rerunIds([
+      { holdLastPage: true, visiblePageIds: ['pgA'] },
+      { holdLastPage: true, visiblePageIds: ['pgC'] },
+    ]),
+    everything,
+  );
+  // 任何一次传了 false 就是 false，不管先后
+  assert.deepEqual(await rerunIds([{ holdLastPage: true, visiblePageIds: ['pgA'] }, { holdLastPage: false, visiblePageIds: ['pgA'] }]), everything);
+  assert.deepEqual(await rerunIds([{ holdLastPage: false, visiblePageIds: ['pgA'] }, { holdLastPage: true, visiblePageIds: ['pgA'] }]), everything);
+  assert.deepEqual(await rerunIds([{ holdLastPage: true, visiblePageIds: ['pgA'] }]), held);
+  // includeTrailing 取或：其中一次要求最后一段也分析，这一轮就不留后
+  assert.deepEqual(
+    await rerunIds([
+      { includeTrailing: true, holdLastPage: true, visiblePageIds: ['pgA'] },
+      { holdLastPage: true, visiblePageIds: ['pgA'] },
+    ]),
+    everything,
+  );
+});
+
+test('后文：user 消息里在段落之后、结尾句之前，标题写成 "## 标题"，没有段落 id 和句子编号', async () => {
+  const list = [
+    para(0, { pageIds: ['pgA'] }),
+    para(1, { pageIds: ['pgA'] }),
+    { ...heading(2, '第二节 起点'), pageIds: ['pgC'] },
+    para(3, { pageIds: ['pgC'], text: '后面的一段话。' }),
+    para(4, { pageIds: ['pgC'], text: '再后面一段。', units: [{ start: 400, end: 410, text: '再后面一段。' }] }),
+  ];
+  const { analyzer, client } = setup();
+  await analyzer.analyzePending(CH, list, { holdLastPage: true, visiblePageIds: ['pgA'] });
+  assert.deepEqual(idsOf(client.calls[0]), ['p0', 'p100']);
+  assert.equal(
+    client.calls[0].last,
+    [
+      `书名：示例之书`,
+      `章节：${CH}`,
+      '',
+      `[p0] ${list[0].text}`,
+      `[p100] ${list[1].text}`,
+      CONTEXT_HEAD,
+      '## 第二节 起点',
+      '后面的一段话。',
+      '再后面一段。', // 后文不带句子编号，即使段落有 units
+      // 后文里的小标题让前面的小节结束了：小节名单排在后文之后、结尾句之前
+      SECTIONS_HEAD,
+      '- （没有小标题）：p0、p100',
+      BATCH_TAIL,
+    ].join('\n'),
+  );
+  // 后文的行不以 [p 开头，也不含"要点清单"：mock 和日志靠它们区分请求类型
+  const contextLines = client.calls[0].last.split(`${CONTEXT_HEAD}\n`)[1].split('\n');
+  assert.ok(contextLines.every((l) => !l.startsWith('[p')));
+  assert.ok(!client.calls[0].last.includes('要点清单'));
+});
+
+test('后文按 ANALYZE.contextChars 截断：放不下的那一段截断加省略号，日志记后文的字数', async () => {
+  const long = [para(0), para(1, { text: chars(500) }), para(2, { text: chars(500, 3) }), para(3, { text: chars(500, 7) })];
+  // 每段单独一批：第一批后面是第 1 段（500 字）和第 2 段的前 300 字
+  const { analyzer, client, storage } = setup({ maxBatchChars: 10 });
+  await analyzer.analyzePending(CH, long);
+  assert.deepEqual(client.calls.map(idsOf), [['p0'], ['p100'], ['p200'], ['p300']]);
+  assert.ok(client.calls[0].last.includes(`${CONTEXT_HEAD}\n${chars(500)}\n${chars(500, 3).slice(0, 300)}……\n${BATCH_TAIL}`));
+  // 第二批：第 2 段全文 500 字，加第 3 段的前 300 字
+  assert.ok(client.calls[1].last.includes(`${CONTEXT_HEAD}\n${chars(500, 3)}\n${chars(500, 7).slice(0, 300)}……\n`));
+  // 第三批：只有第 3 段 500 字，没有超出，不加省略号
+  assert.ok(client.calls[2].last.includes(`${CONTEXT_HEAD}\n${chars(500, 7)}\n${BATCH_TAIL}`));
+  assert.ok(!client.calls[2].last.includes('……'));
+  // 最后一批后面没有内容
+  assert.ok(!client.calls[3].last.includes(CONTEXT_HEAD));
+  assert.deepEqual(
+    storage.map.get(SKEY).batches.map((b) => b.contextChars),
+    [800, 800, 500, 0],
+  );
+});
+
+test('没有后文时 user 消息和以前逐字相同', async () => {
+  const { analyzer, client } = setup();
+  await analyzer.analyzePending(CH, paras(3));
+  assert.equal(
+    client.calls[0].last,
+    ['书名：示例之书', `章节：${CH}`, '', '[p0] 第00段的文字内容。', '[p100] 第01段的文字内容。', '[p200] 第02段的文字内容。', BATCH_TAIL].join('\n'),
+  );
+  assert.ok(!client.calls[0].last.includes(CONTEXT_HEAD));
+});
+
+test('补充轮没有后文：它们后面接的是已经分析过的段落；位置靠后的正常批次后面没有内容时也没有', async () => {
+  const { analyzer, client, storage } = setup();
+  const later = [para(0, { start: 1000 }), para(1, { start: 1100 }), para(2, { start: 1200 })];
+  await analyzer.analyzePending(CH, later);
+  const earlier = [para(0, { start: 100 }), para(1, { start: 200 })];
+  const newer = [para(9, { start: 2000 })];
+  await analyzer.analyzePending(CH, [...earlier, ...later, ...newer]);
+
+  assert.equal(client.calls.length, 3);
+  assert.deepEqual(idsOf(client.calls[1]), ['p100', 'p200']);
+  assert.ok(client.calls[1].last.startsWith(SUPPLEMENT_NOTE));
+  assert.ok(!client.calls[1].last.includes(CONTEXT_HEAD)); // 补充轮后面本来有 later 的段落，但不带
+  assert.deepEqual(idsOf(client.calls[2]), ['p2000']);
+  assert.ok(!client.calls[2].last.includes(CONTEXT_HEAD));
+  assert.deepEqual(
+    storage.map.get(SKEY).batches.map((b) => b.contextChars),
+    [0, 0, 0],
+  );
+});
+
+test('拆半重试：每一半各自按规则算后文，前一半的后文就是后一半的开头；日志都带 contextChars', async () => {
+  const list = [para(0, { pageIds: ['pgA'] }), para(1, { pageIds: ['pgA'] }), para(2, { pageIds: ['pgC'] }), para(3, { pageIds: ['pgC'] })];
+  const { analyzer, client, storage } = setup({
+    handler: ({ idx }) => (idx === 0 ? { content: '{"paragraphs":[{"id":"p0"', finishReason: 'length' } : undefined),
+  });
+  await analyzer.analyzePending(CH, list, { holdLastPage: true, visiblePageIds: ['pgA'] });
+  assert.deepEqual(client.calls.map(idsOf), [['p0', 'p100'], ['p0'], ['p100']]);
+  const ctx = (call) => call.last.split(`${CONTEXT_HEAD}\n`)[1].split(`\n${BATCH_TAIL}`)[0];
+  assert.equal(ctx(client.calls[0]), `${list[2].text}\n${list[3].text}`);
+  assert.equal(ctx(client.calls[1]), `${list[1].text}\n${list[2].text}\n${list[3].text}`); // 前一半：后一半的开头加原来的后文
+  assert.equal(ctx(client.calls[2]), `${list[2].text}\n${list[3].text}`);
+  const logs = storage.map.get(SKEY).batches;
+  assert.deepEqual(logs.map((b) => [b.ok, b.contextChars]), [[false, 20], [true, 30], [true, 20]]);
+});
+
+test('失败的批次日志也带 contextChars：返回不是合法 json、接口错误', async () => {
+  const list = [para(0, { pageIds: ['pgA'] }), para(1, { pageIds: ['pgC'] }), para(2, { pageIds: ['pgC'] })];
+  const opts = { holdLastPage: true, visiblePageIds: ['pgA'] };
+
+  const bad = setup({ handler: () => ({ content: 'not json' }) });
+  await bad.analyzer.analyzePending(CH, list, opts);
+  const failed = bad.storage.map.get(SKEY).batches.at(-1);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.contextChars, 20);
+
+  const down = setup({
+    handler: () => {
+      throw new ApiError(500, 'boom');
+    },
+  });
+  const summary = await down.analyzer.analyzePending(CH, list, opts);
+  assert.equal(summary.error, '500 boom');
+  const apiFailed = down.storage.map.get(SKEY).batches.at(-1);
+  assert.equal(apiFailed.ok, false);
+  assert.equal(apiFailed.contextChars, 20);
+});
+
+test('knownTerms 只按本批正文算，后文里出现的术语不列', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, { items: [cachedTerm('后文术语'), cachedTerm('本批术语')] });
+  const list = [
+    para(0, { pageIds: ['pgA'], text: '这里讲本批术语。' }),
+    para(1, { pageIds: ['pgC'], text: '这里讲后文术语。' }),
+  ];
+  const { analyzer, client } = setup({ storage });
+  await analyzer.analyzePending(CH, list, { holdLastPage: true, visiblePageIds: ['pgA'] });
+  const last = client.calls[0].last;
+  assert.ok(last.includes('后文术语。')); // 后文里有这段原文
+  assert.ok(last.includes(`${KNOWN_TERMS_HEAD}本批术语\n${BATCH_TAIL}`), last);
+  assert.ok(!last.includes(`${KNOWN_TERMS_HEAD}后文术语`));
+  assert.ok(!last.includes('、后文术语'));
 });
