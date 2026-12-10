@@ -677,19 +677,19 @@ function renderHeader(ch) {
 // 分析进度条：这一章已加载的正文段落里，有结果的算已分析，待分析的是 selectCandidates 选出来的。
 // 页面里的节点是静态的，这里只改宽度、文字和 active 类：render 在每次存储写入和请求状态变化时都会跑，
 // 如果每次重建节点，进度条上的动画会反复从头开始。
-//   分析中：  分析中 62%（58/94 段），有请求在途时进度条上有来回移动的动画
-//   空闲，待分析为 0：本章已加载部分分析完成，满格
-//   空闲，还有待分析（比如没开自动分析）：已分析 62%，不加动画
+// 进度条只在需要的时候出现：
+//   分析中：  有请求在途，显示"分析中 62%（58/94 段）"，进度条上有来回移动的动画
+//   空闲，还有待分析（比如没开自动分析）：显示"已分析 62%"，不加动画
+//   空闲，没有待分析：隐藏（分析完成之后不再占位置）
+// 本章还没有可分析的段落（total 为 0）时同样隐藏。
 function renderProgress(analyzed, pending, running) {
   const box = $('progress');
   const total = analyzed + pending;
-  box.hidden = total === 0;
-  if (total === 0) return;
+  const visible = total > 0 && (running || pending > 0);
+  box.hidden = !visible;
+  if (!visible) return;
   const pct = Math.round((analyzed / total) * 100);
-  let text;
-  if (running) text = `分析中 ${pct}%（${analyzed}/${total} 段）`;
-  else if (pending === 0) text = '本章已加载部分分析完成';
-  else text = `已分析 ${pct}%`;
+  const text = running ? `分析中 ${pct}%（${analyzed}/${total} 段）` : `已分析 ${pct}%`;
   $('progress-fill').style.width = `${pct}%`;
   $('progress-text').textContent = text;
   $('progress-bar').classList.toggle('active', running);
