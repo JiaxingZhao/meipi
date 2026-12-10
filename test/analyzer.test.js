@@ -794,6 +794,36 @@ test('结果带 page、para：章内第几页、这一页上第几段，延续�
   }
 });
 
+test('结果的 para：模型在同一批里标成 heading 的段落不占段号，也不写 page、para', async () => {
+  // 版面同上一条：第 1 页 A、B，B 延续到第 2 页，第 2 页还有 C。模型把 A 标成小标题。
+  const page1 = makePage({
+    beginOffset: 0,
+    pageIndex: 0,
+    lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(10, 3) }],
+  });
+  const page2 = makePage({
+    beginOffset: page1.endOffset,
+    pageIndex: 1,
+    lines: [{ text: chars(10, 4) }, { text: chars(4, 5) }, { text: chars(8, 6), x: 80 }, { text: chars(10, 7) }],
+  });
+  const { paragraphs } = segmentChapter([page1, page2]);
+  const [a, b, c] = paragraphs;
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => {
+      const obj = JSON.parse(validContent(ids));
+      for (const item of obj.paragraphs) if (item.id === a.id) item.label = 'heading';
+      return { content: JSON.stringify(obj) };
+    },
+  });
+  await analyzer.analyzePending(CH, paragraphs, { includeTrailing: true });
+  const session = storage.map.get(SKEY);
+  assert.equal(session.results[a.id].label, 'heading');
+  assert.ok(!Object.hasOwn(session.results[a.id], 'page') && !Object.hasOwn(session.results[a.id], 'para'));
+  assert.equal(session.results[b.id].page, 1);
+  assert.equal(session.results[b.id].para, 1); // 小标题 A 不占段号
+  assert.equal(session.results[c.id].para, 2); // 第 2 页顶部延续下来的 B 仍占第 1 位
+});
+
 test('batch：同一次成功请求写入的段落 batch 相同，不同请求依次加一，session.batchSeq 记着最后一个', async () => {
   const { analyzer, client, storage } = setup({ maxBatchChars: 20 });
   assert.equal(emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }).batchSeq, 0);

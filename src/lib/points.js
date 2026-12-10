@@ -111,13 +111,18 @@ export function pointsForParagraphs(keyPoints, idSet, starts) {
 //   para 的数法：看这个段落起始页（pageIds[0]）上出现的所有正文段落，按书序数它排第几。
 //   从上一页延续下来的段落占这一页的第 1 位（不管它的段首有没有加载全），这一页新开始的第一个段落是第 2 段，
 //   和读者看着这一页从上往下数的结果一致；标题不计数。
+//   results 是可选的 { 段落id: 结果 }：结果 label 为 heading 的段落（字号和正文一样、分段时没认出来、
+//   由模型标出的小标题）和 kind 为 'heading' 的一样，不计数也没有位置；不传时只认 kind。
 //   paragraphs 必须是书序（segment.js 的输出就是）。输入不是数组时返回空 Map。
-export function paragraphLocations(paragraphs) {
+export function paragraphLocations(paragraphs, results) {
   const out = new Map();
   if (!Array.isArray(paragraphs)) return out;
+  const res = results && typeof results === 'object' ? results : {};
+  const isHeading = (id) => Object.hasOwn(res, id) && Boolean(res[id]) && res[id].label === 'heading';
   const perPage = new Map(); // 页 id -> 到目前为止出现在这一页上的正文段落数
   for (const p of paragraphs) {
     if (!p || p.kind !== 'text' || !Array.isArray(p.pageIds) || p.pageIds.length === 0) continue;
+    if (isHeading(p.id)) continue;
     for (const id of new Set(p.pageIds)) perPage.set(id, (perPage.get(id) || 0) + 1);
     if (p.partialStart === true || !Number.isFinite(p.firstPageIndex)) continue;
     out.set(p.id, { page: p.firstPageIndex + 1, para: perPage.get(p.pageIds[0]) });

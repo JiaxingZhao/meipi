@@ -204,6 +204,20 @@ test('paragraphLocations：标题不计数也没有位置，段首没加载全�
   assert.deepEqual(locs.get('p400'), { page: 6, para: 2 });
 });
 
+test('paragraphLocations：结果 label 为 heading 的正文段落（模型认出的小标题）和标题一样不计数、没有位置', () => {
+  const P0 = pg(CH3, 0);
+  const paragraphs = [para('p0', [P0], 0), para('p40', [P0], 0), para('p60', [P0], 0)];
+  const results = { p40: { label: 'heading' }, p60: { label: 'evidence' } };
+  const locs = paragraphLocations(paragraphs, results);
+  assert.deepEqual(locs.get('p0'), { page: 1, para: 1 });
+  assert.equal(locs.has('p40'), false);
+  assert.deepEqual(locs.get('p60'), { page: 1, para: 2 });
+  // 不传 results 或传了不合法的值时只认 kind
+  assert.deepEqual(paragraphLocations(paragraphs).get('p60'), { page: 1, para: 3 });
+  assert.deepEqual(paragraphLocations(paragraphs, null).get('p60'), { page: 1, para: 3 });
+  assert.deepEqual(paragraphLocations(paragraphs, { p40: null }).get('p60'), { page: 1, para: 3 });
+});
+
 test('paragraphLocations：firstPageIndex 不是有限数字的段落没有位置；输入不合法时返回空 Map', () => {
   const P0 = pg(CH3, 0);
   const locs = paragraphLocations([para('pa', [P0], null), para('pb', [P0], undefined), para('pc', [P0], NaN), para('pd', [P0], 0)]);

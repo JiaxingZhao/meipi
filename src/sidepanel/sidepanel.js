@@ -271,14 +271,16 @@ function startsOf(session, seg) {
 }
 
 // 段落 id -> 位置 { page, para }（章内第几页、这一页上第几段），没有位置返回 null。给显示出处用。
-// 先用分析结果里记下的 page、para：结果是持久化的，侧边栏重开之后前面的页已经不在内存里，靠它们仍能显示页码。
-// 没有（旧结果，或者还没分析）时用当前分段算。每章每次渲染只建一次，不要每个要点建一次。
+// 先用当前分段算（带上分析结果，模型认出的小标题不占段号），它反映的是现在能看到的版面，
+// 包括分析之后才认出来的小标题；段落所在的页已经不在内存里（侧边栏重开之后）时，
+// 退回分析结果里记下的 page、para，结果是持久化的。每章每次渲染只建一次，不要每个要点建一次。
 function locatorFor(session, seg) {
-  const fallback = seg ? paragraphLocations(seg.paragraphs) : new Map();
+  const live = seg ? paragraphLocations(seg.paragraphs, session.results) : new Map();
   return (id) => {
+    if (live.has(id)) return live.get(id);
     const r = Object.hasOwn(session.results, id) ? session.results[id] : null;
     if (r && Number.isFinite(r.page) && Number.isFinite(r.para)) return { page: r.page, para: r.para };
-    return fallback.get(id) ?? null;
+    return null;
   };
 }
 

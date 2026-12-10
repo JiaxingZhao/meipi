@@ -600,15 +600,17 @@ export function createAnalyzer({
     // 同一次成功请求写入的段落同属一批。请求被截断后拆成两半重试时，两半各是一次成功请求，各算一批。
     session.batchSeq += 1;
     const batch = session.batchSeq;
-    const locations = paragraphLocations(ctx.paragraphs); // 每次 processBatch 只算一次
+    // 每次 processBatch 只算一次。传入已有结果加上本批的结果，模型在本批里认出的小标题（label 为 heading）
+    // 就不占页内的段号；小标题在书序上排在它后面的段落之前，通常和它们同批或更早分析，所以这样算出来的段号是对的。
+    const locations = paragraphLocations(ctx.paragraphs, { ...session.results, ...v.results });
     for (const id of okIds) {
       const p = byId.get(id);
       const r = v.results[id];
       // marks 是 [{ n, type, level }]，按 n 升序。spans：每个 mark 对应单元的 [start, end, type, level]（start、end 是字节 offset）。
       // chars 和 keyChars 按同一种方式计字（码点数），后者是划线单元的字数合计，前者是整段正文的字数。
       // page、para 是这个段落在章内的位置：第几页（从 1 开始）、这一页上第几段（从 1 开始），来自 points.js 的 paragraphLocations，
-      // 分析当时的分段结果里能算出位置时才写。结果会持久化，侧边栏重开之后前面的页已经不在内存里，靠它们仍能显示页码。
-      // 旧结果没有这两个字段，侧边栏会退回用当前分段算。
+      // 分析当时的分段结果里能算出位置时才写。侧边栏优先用当前分段现算；结果会持久化，
+      // 侧边栏重开之后前面的页已经不在内存里，这时靠这里记下的值显示页码。旧结果没有这两个字段。
       const units = unitsOf(p);
       const spans = r.marks.map(({ n, type, level }) => [units[n - 1].start, units[n - 1].end, type, level]);
       const keyChars = r.marks.reduce((sum, { n }) => sum + Array.from(units[n - 1].text).length, 0);
