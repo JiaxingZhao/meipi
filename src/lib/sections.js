@@ -106,3 +106,49 @@ export function readySections(
     return analyzable;
   });
 }
+
+// 当前阅读位置所在小节的"本节重点"状态，给侧边栏显示用。
+//   paragraphId：阅读位置上的正文段落 id（可见页上的第一个正文段落）。
+//   选项：results、failures、maxFailures、maxChars 同 readySections；
+//     sectionTops：session.sectionTops，有记录的小节就是处理过了，记录里的 picks 是真正标成 3 级的句子；
+//     inflight：正在请求选重点的小节 id（Set 或数组），由 analyzer 的 getInflightSections 给出；
+//     chapterEnd：这一章是否已经读完，默认 false（侧边栏不知道，章节切换之后才会按读完处理）。
+// 返回 null（段落不在任何小节里），或者 { section, kind, count, pct }：
+//   section：这个小节；pct：这一节已分析的段落占比，0 到 100 的整数；count：已标出的句数（只有 marked 时有意义）。
+//   kind 按下面的顺序判断：
+//     marked      已有记录，至少标出 1 句
+//     none        已有记录，没有标出句子
+//     requesting  没有记录，正在请求
+//     waiting     已经结束，但还有段落没分析
+//     ready       已经结束，段落都有着落，还没有请求（比如没开自动分析，或者马上就要发出）
+//     open        还没有结束，等后面的内容加载
+export function sectionTopStatus(
+  paragraphs,
+  paragraphId,
+  { results = {}, failures = {}, maxFailures = ANALYZE.maxFailures, sectionTops, inflight, chapterEnd = false, maxChars } = {},
+) {
+  const section = sectionsOf(paragraphs, { maxChars }).find((s) => s.ids.includes(paragraphId));
+  if (!section) return null;
+  const res = results && typeof results === 'object' ? results : {};
+  const fail = failures && typeof failures === 'object' ? failures : {};
+  const byId = new Map();
+  for (const p of paragraphs || []) if (p && p.kind === 'text') byId.set(p.id, p);
+
+  const analyzed = section.ids.filter((id) => Object.hasOwn(res, id)).length;
+  const pct = Math.round((analyzed / section.ids.length) * 100);
+  const out = (kind, count = 0) => ({ section, kind, count, pct });
+
+  const record = sectionTops && typeof sectionTops === 'object' && Object.hasOwn(sectionTops, section.id) ? sectionTops[section.id] : null;
+  if (record) {
+    const picks = Array.isArray(record.picks) ? record.picks.length : 0;
+    return picks > 0 ? out('marked', picks) : out('none');
+  }
+  if (toSet(inflight).has(section.id)) return out('requesting');
+  if (!section.closedByHeading && chapterEnd !== true) return out('open');
+  const landed = section.ids.every((id) => {
+    if (Object.hasOwn(res, id)) return true;
+    const p = byId.get(id);
+    return Boolean(p && p.partialStart) || (fail[id] || 0) >= maxFailures;
+  });
+  return landed ? out('ready') : out('waiting');
+}

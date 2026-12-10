@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { sectionsOf, readySections } from '../src/lib/sections.js';
+import { sectionsOf, readySections, sectionTopStatus } from '../src/lib/sections.js';
 import { ANALYZE } from '../src/lib/config.js';
 
 // 构造段落。id 是 'p' + 序号，len 是正文字数。
@@ -157,4 +157,59 @@ test('readySections：maxChars 传给 sectionsOf，切开后的每一节分别�
   assert.deepEqual(readySections(list, opts).map((s) => s.id), ['p1']);
   assert.deepEqual(readySections(list, { ...opts, chapterEnd: true }), readySections(list, opts)); // p3 没有着落
   assert.deepEqual(readySections(list, { ...opts, batchIds: ['p3'], chapterEnd: true }).map((s) => s.id), ['p1', 'p3']);
+});
+
+// ---------- sectionTopStatus ----------
+
+const TWO_A = { id: 'p1', heading: 'A', ids: ['p1', 'p2'], closedByHeading: true };
+
+test('sectionTopStatus：有记录且标出了句子 -> marked，带句数；有记录但没有句子 -> none；记录优先于其他状态', () => {
+  const sectionTops = { p1: { picks: [['p1', 1], ['p2', 2]], at: 1 }, p4: { picks: [], at: 1 } };
+  assert.deepEqual(sectionTopStatus(TWO, 'p2', { sectionTops }), { section: TWO_A, kind: 'marked', count: 2, pct: 0 });
+  assert.deepEqual(sectionTopStatus(TWO, 'p5', { sectionTops }).kind, 'none');
+  // 记录里 picks 缺失或不是数组时按没有句子
+  assert.equal(sectionTopStatus(TWO, 'p1', { sectionTops: { p1: {} } }).kind, 'none');
+  // 有记录时，即使还在请求或者段落没分析完，也以记录为准
+  assert.equal(sectionTopStatus(TWO, 'p1', { sectionTops, inflight: ['p1'] }).kind, 'marked');
+});
+
+test('sectionTopStatus：没有记录、正在请求 -> requesting（inflight 可以是 Set 或数组）', () => {
+  assert.equal(sectionTopStatus(TWO, 'p1', { results: resultsOf('p1', 'p2'), inflight: new Set(['p1']) }).kind, 'requesting');
+  assert.equal(sectionTopStatus(TWO, 'p1', { results: resultsOf('p1', 'p2'), inflight: ['p1'] }).kind, 'requesting');
+  assert.equal(sectionTopStatus(TWO, 'p1', { results: resultsOf('p1', 'p2'), inflight: ['p4'] }).kind, 'ready');
+});
+
+test('sectionTopStatus：已结束但还有段落没分析 -> waiting，pct 是本节已分析段落的比例；段落都有着落 -> ready', () => {
+  const w = sectionTopStatus(TWO, 'p1', { results: resultsOf('p1') });
+  assert.deepEqual([w.kind, w.pct], ['waiting', 50]);
+  assert.equal(sectionTopStatus(TWO, 'p1', {}).pct, 0);
+  const r = sectionTopStatus(TWO, 'p1', { results: resultsOf('p1', 'p2') });
+  assert.deepEqual([r.kind, r.pct], ['ready', 100]);
+  // 永远不会分析的段落（失败次数用完）也算有着落，pct 仍按已分析的算
+  const f = sectionTopStatus(TWO, 'p1', { results: resultsOf('p1'), failures: { p2: 2 } });
+  assert.deepEqual([f.kind, f.pct], ['ready', 50]);
+  // 三分之一取整
+  const three = [head(0, 'A'), text(1), text(2), text(3), head(4, 'B'), text(5)];
+  assert.equal(sectionTopStatus(three, 'p1', { results: resultsOf('p1') }).pct, 33);
+});
+
+test('sectionTopStatus：还没有结束 -> open；chapterEnd 为 true 时最后一节也算结束', () => {
+  const o = sectionTopStatus(TWO, 'p5', { results: resultsOf('p4') });
+  assert.deepEqual([o.kind, o.pct, o.section.id], ['open', 50, 'p4']);
+  assert.equal(sectionTopStatus(TWO, 'p5', { results: resultsOf('p4'), chapterEnd: true }).kind, 'waiting');
+  assert.equal(sectionTopStatus(TWO, 'p5', { results: resultsOf('p4', 'p5'), chapterEnd: true }).kind, 'ready');
+});
+
+test('sectionTopStatus：段落不在任何小节里（标题、不存在的 id、空输入）返回 null', () => {
+  assert.equal(sectionTopStatus(TWO, 'h0'), null);
+  assert.equal(sectionTopStatus(TWO, 'p999'), null);
+  assert.equal(sectionTopStatus([], 'p1'), null);
+  assert.equal(sectionTopStatus(null, 'p1'), null);
+  assert.equal(sectionTopStatus(TWO, undefined), null);
+});
+
+test('sectionTopStatus：按字数切开的小节分别判断', () => {
+  const list = [text(1, 2000), text(2, 2000), text(3, 100)];
+  assert.equal(sectionTopStatus(list, 'p3', { results: resultsOf('p3') }).kind, 'open');
+  assert.equal(sectionTopStatus(list, 'p2', { results: resultsOf('p1', 'p2') }).kind, 'ready');
 });
