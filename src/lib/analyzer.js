@@ -7,7 +7,8 @@
 //   getSettings()：每次分析开始时读取，所以设置改动立即生效。
 //
 // 对话历史（session.messages）只追加、不修改，assistant 一侧存 API 返回的原始字符串，
-// 这样后一次请求的前缀与前一次逐字相同，才能命中 DeepSeek 的上下文缓存。
+// 这样后一次请求的前缀与前一次逐字相同，才能命中 DeepSeek、智谱 GLM 的上下文缓存。
+// 思考模型的思考内容（reasoning_content）不进对话历史，历史里只存 message.content。
 //
 // 术语整本书共用一份缓存（termsKey），一个术语整本书只解释一次：每批发送前，把缓存里出现在本批正文里的术语名
 // 列在这一批的 user 消息里，让模型不再重复解释；模型新给出的术语追加进缓存。session.terms 不再写入。
@@ -120,14 +121,20 @@ function cleanCounts(value) {
   return out;
 }
 
-// 把 API 返回的 usage 换算成 { promptHit, promptMiss, completion }。
+// 把 API 返回的 usage 换算成 { promptHit, promptMiss, completion }；思考用掉的 token 大于 0 时再多一个 reasoning
+// （已经包含在 completion 里，只是单列出来给批次日志显示）。
+// client（chatJson）已经把智谱的字段统一成 DeepSeek 的了，这里再兼容一次，防止 mock 或旧数据直接给原始字段。
 function usageOf(raw) {
   const u = raw || {};
-  const hit = u.prompt_cache_hit_tokens || 0;
+  const hit = u.prompt_cache_hit_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0;
   const miss = u.prompt_cache_miss_tokens ?? Math.max(0, (u.prompt_tokens || 0) - hit);
-  return { promptHit: hit, promptMiss: miss, completion: u.completion_tokens || 0 };
+  const out = { promptHit: hit, promptMiss: miss, completion: u.completion_tokens || 0 };
+  const reasoning = u.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? 0;
+  if (Number.isFinite(reasoning) && reasoning > 0) out.reasoning = reasoning;
+  return out;
 }
 
+// 本章累计 usage 不含 reasoning：输出的费用已经算在 completion 里。
 function addUsage(total, u, requests) {
   total.requests += requests;
   total.promptHit += u.promptHit;
@@ -136,11 +143,14 @@ function addUsage(total, u, requests) {
 }
 
 function sumUsage(a, b) {
-  return {
+  const sum = {
     promptHit: a.promptHit + b.promptHit,
     promptMiss: a.promptMiss + b.promptMiss,
     completion: a.completion + b.completion,
   };
+  const reasoning = (a.reasoning || 0) + (b.reasoning || 0);
+  if (reasoning > 0) sum.reasoning = reasoning;
+  return sum;
 }
 
 // 把要点 [{ point, ids }] 合并进 list：文字相同的是同一条，ids 取并集，不同的追加在后面。直接修改 list。

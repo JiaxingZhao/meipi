@@ -208,3 +208,214 @@ test('testConnection：没有 key 时不发请求', async () => {
   assert.equal(r.ok, false);
   assert.equal(fetchImpl.calls.length, 0);
 });
+
+// ---------- v0.17：服务商（DeepSeek、智谱 GLM） ----------
+
+// v0.16 之前 chatJson 拼请求体的写法，原样抄在这里：选 DeepSeek 时请求体必须和它逐字相同。
+function legacyBody({ model, messages, maxTokens, temperature }) {
+  return JSON.stringify({
+    model,
+    messages,
+    thinking: { type: 'disabled' },
+    response_format: { type: 'json_object' },
+    max_tokens: maxTokens,
+    temperature,
+    stream: false,
+  });
+}
+
+const glmBase = { ...base, baseUrl: 'https://open.bigmodel.cn/api/paas/v4', apiKey: 'glm-test-key', model: 'glm-5.3-flash', provider: 'glm' };
+
+test('deepseek：请求体字符串和之前逐字相同（不传 provider、传 deepseek、传不认识的都一样）', async () => {
+  for (const extra of [{}, { provider: 'deepseek' }, { provider: 'nope' }, { provider: undefined }]) {
+    for (const temperature of [0, 0.3, 1.5, 2]) {
+      const fetchImpl = mockFetch(res(200, okBody()));
+      await chatJson({ ...base, temperature, ...extra, fetchImpl });
+      assert.equal(fetchImpl.calls[0].init.body, legacyBody({ ...base, temperature }));
+    }
+  }
+});
+
+test('deepseek：没传 temperature 或 maxTokens 时和之前一样，请求体里没有这个字段', async () => {
+  const noTemp = mockFetch(res(200, okBody()));
+  await chatJson({ ...base, temperature: undefined, fetchImpl: noTemp });
+  assert.equal(noTemp.calls[0].init.body, legacyBody({ ...base, temperature: undefined }));
+  assert.ok(!Object.hasOwn(noTemp.calls[0].body, 'temperature'));
+  const noMax = mockFetch(res(200, okBody()));
+  await chatJson({ ...base, maxTokens: undefined, fetchImpl: noMax });
+  assert.equal(noMax.calls[0].init.body, legacyBody({ ...base, maxTokens: undefined }));
+  assert.ok(!Object.hasOwn(noMax.calls[0].body, 'max_tokens'));
+});
+
+test('deepseek：temperature 超过 2 时截到 2', async () => {
+  const fetchImpl = mockFetch(res(200, okBody()));
+  await chatJson({ ...base, temperature: 3, fetchImpl });
+  assert.equal(fetchImpl.calls[0].body.temperature, 2);
+});
+
+test('glm-5.3 系列：不传 thinking，reasoning_effort 是 low，json_object，max_tokens 多 8000', async () => {
+  for (const model of ['glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3', 'glm-5.4']) {
+    const fetchImpl = mockFetch(res(200, okBody()));
+    await chatJson({ ...glmBase, model, fetchImpl });
+    const { url, init, body } = fetchImpl.calls[0];
+    assert.equal(url, 'https://open.bigmodel.cn/api/paas/v4/chat/completions');
+    assert.equal(init.headers.Authorization, 'Bearer glm-test-key');
+    assert.equal(body.model, model);
+    assert.ok(!Object.hasOwn(body, 'thinking'), model);
+    assert.equal(body.reasoning_effort, 'low');
+    assert.deepEqual(body.response_format, { type: 'json_object' });
+    assert.equal(body.max_tokens, 6000 + 8000);
+    assert.equal(body.temperature, 0.3);
+    assert.equal(body.stream, false);
+    assert.deepEqual(body.messages, base.messages);
+    // key 只在请求头里，不在请求体里
+    assert.ok(!init.body.includes('glm-test-key'));
+  }
+});
+
+test('glm-5.2：thinking 设为 disabled，不传 response_format 和 reasoning_effort，max_tokens 不加', async () => {
+  const fetchImpl = mockFetch(res(200, okBody()));
+  await chatJson({ ...glmBase, model: 'glm-5.2', fetchImpl });
+  const { body } = fetchImpl.calls[0];
+  assert.deepEqual(body.thinking, { type: 'disabled' });
+  assert.ok(!Object.hasOwn(body, 'response_format'));
+  assert.ok(!Object.hasOwn(body, 'reasoning_effort'));
+  assert.equal(body.max_tokens, 6000);
+});
+
+test('glm-4.7-flash：不传 thinking、response_format、reasoning_effort，max_tokens 多 8000', async () => {
+  const fetchImpl = mockFetch(res(200, okBody()));
+  await chatJson({ ...glmBase, model: 'glm-4.7-flash', fetchImpl });
+  const { body } = fetchImpl.calls[0];
+  assert.deepEqual(Object.keys(body), ['model', 'messages', 'max_tokens', 'temperature', 'stream']);
+  assert.equal(body.max_tokens, 14000);
+});
+
+test('glm：temperature 截到 1，0 和 1 以内的值不变', async () => {
+  for (const [given, sent] of [[0, 0], [0.7, 0.7], [1, 1], [1.5, 1], [2, 1]]) {
+    const fetchImpl = mockFetch(res(200, okBody()));
+    await chatJson({ ...glmBase, temperature: given, fetchImpl });
+    assert.strictEqual(fetchImpl.calls[0].body.temperature, sent, String(given));
+  }
+});
+
+test('glm：usage 统一成 DeepSeek 的字段，思考的 token 单独给出', async () => {
+  const body = okBody('{"ok":true}', {
+    usage: {
+      prompt_tokens: 1000,
+      completion_tokens: 900,
+      total_tokens: 1900,
+      prompt_tokens_details: { cached_tokens: 700 },
+      completion_tokens_details: { reasoning_tokens: 800 },
+    },
+  });
+  body.choices[0].message.reasoning_content = '先想一想……';
+  const r = await chatJson({ ...glmBase, fetchImpl: mockFetch(res(200, body)) });
+  assert.equal(r.usage.prompt_cache_hit_tokens, 700);
+  assert.equal(r.usage.prompt_cache_miss_tokens, 300);
+  assert.equal(r.usage.completion_tokens, 900);
+  assert.equal(r.usage.reasoning_tokens, 800);
+  assert.equal(r.reasoningTokens, 800);
+  // 正文是 content，思考内容不会混进来
+  assert.equal(r.content, '{"ok":true}');
+});
+
+test('没有思考时 reasoningTokens 是 0；响应里没有 usage 时 usage 是空对象', async () => {
+  const r = await chatJson({ ...base, fetchImpl: mockFetch(res(200, okBody())) });
+  assert.equal(r.reasoningTokens, 0);
+  assert.equal(r.usage.prompt_cache_hit_tokens, 60);
+  const noUsage = okBody();
+  delete noUsage.usage;
+  const r2 = await chatJson({ ...base, fetchImpl: mockFetch(res(200, noUsage)) });
+  assert.deepEqual(r2.usage, {});
+  assert.equal(r2.reasoningTokens, 0);
+});
+
+test('glm：content 为空（思考用光了 max_tokens）时 content 是空串，finishReason 是 length', async () => {
+  const body = okBody('');
+  body.choices[0].finish_reason = 'length';
+  body.choices[0].message.reasoning_content = '想了很多……';
+  const r = await chatJson({ ...glmBase, fetchImpl: mockFetch(res(200, body)) });
+  assert.equal(r.content, '');
+  assert.equal(r.finishReason, 'length');
+});
+
+test('超时：不传 timeoutMs 时用该模型的默认值，传了就用传的', async () => {
+  const hang = (url, init) =>
+    new Promise((resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    });
+  // 传了 timeoutMs：错误信息里是传的值
+  await assert.rejects(chatJson({ ...glmBase, fetchImpl: hang, timeoutMs: 15 }), (err) => err.code === 'timeout' && err.message.includes('15 ms'));
+  // 没传：思考模型 180000 ms，用假的 setTimeout 记下设的时长，不真的等
+  const real = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    delays.push(ms);
+    return real(fn, 0, ...rest);
+  };
+  try {
+    await assert.rejects(chatJson({ ...glmBase, fetchImpl: hang }), (err) => err.code === 'timeout' && err.message.includes('180000 ms'));
+    await assert.rejects(chatJson({ ...glmBase, model: 'glm-5.2', fetchImpl: hang }), (err) => err.message.includes('120000 ms'));
+    await assert.rejects(chatJson({ ...base, fetchImpl: hang }), (err) => err.message.includes('120000 ms'));
+  } finally {
+    globalThis.setTimeout = real;
+  }
+  assert.deepEqual(delays, [180000, 120000, 120000]);
+});
+
+test('glm：401 的错误信息取 error.message，不重试', async () => {
+  const fetchImpl = mockFetch(res(401, { error: { code: '1002', message: 'Authorization Token非法' } }));
+  await assert.rejects(chatJson({ ...glmBase, fetchImpl }), (err) => err.status === 401 && err.message === 'Authorization Token非法');
+  assert.equal(fetchImpl.calls.length, 1);
+});
+
+test('testConnection：provider 传给 chatJson，glm-5.3 的请求体带思考余量', async () => {
+  const fetchImpl = mockFetch(res(200, okBody()));
+  const r = await testConnection({ provider: 'glm', apiKey: 'k', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.3-flash' }, fetchImpl);
+  assert.equal(r.ok, true);
+  assert.equal(fetchImpl.calls[0].url, 'https://open.bigmodel.cn/api/paas/v4/chat/completions');
+  const { body } = fetchImpl.calls[0];
+  assert.equal(body.max_tokens, 20 + 8000);
+  assert.ok(!Object.hasOwn(body, 'thinking'));
+  assert.equal(body.reasoning_effort, 'low');
+  assert.deepEqual(body.response_format, { type: 'json_object' });
+  assert.equal(body.temperature, 0);
+  assert.ok(body.messages[0].content.includes('json'));
+});
+
+test('testConnection：超时 deepseek 和不思考的模型 30 秒，会思考的模型放宽到 60 秒', async () => {
+  const real = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    delays.push(ms);
+    return real(fn, ms, ...rest);
+  };
+  try {
+    const cases = [
+      [{ apiKey: 'k', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' }, 30000],
+      [{ provider: 'glm', apiKey: 'k', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2' }, 30000],
+      [{ provider: 'glm', apiKey: 'k', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.3-flash' }, 60000],
+      [{ provider: 'glm', apiKey: 'k', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.7-flash' }, 60000],
+    ];
+    for (const [settings, expected] of cases) {
+      delays.length = 0;
+      const r = await testConnection(settings, mockFetch(res(200, okBody())));
+      assert.equal(r.ok, true);
+      assert.deepEqual(delays, [expected], `${settings.provider} ${settings.model}`);
+    }
+  } finally {
+    globalThis.setTimeout = real;
+  }
+});
+
+test('testConnection：glm-5.2 关思考、不加余量；没有 provider 时按 deepseek', async () => {
+  const glm52 = mockFetch(res(200, okBody()));
+  await testConnection({ provider: 'glm', apiKey: 'k', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2' }, glm52);
+  assert.equal(glm52.calls[0].body.max_tokens, 20);
+  assert.deepEqual(glm52.calls[0].body.thinking, { type: 'disabled' });
+  assert.ok(!Object.hasOwn(glm52.calls[0].body, 'response_format'));
+  const legacy = mockFetch(res(200, okBody()));
+  await testConnection({ apiKey: 'k', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' }, legacy);
+  assert.equal(legacy.calls[0].init.body, legacyBody({ model: 'deepseek-flash', messages: [{ role: 'user', content: '只回复 json：{"ok":true}' }], maxTokens: 20, temperature: 0 }));
+});

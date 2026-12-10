@@ -19,6 +19,41 @@ test('parseModelJson：合法 json 先 trim 再解析', () => {
   assert.deepEqual(parseModelJson('  \n{"a": 1}\n '), { ok: true, value: { a: 1 } });
 });
 
+// 不支持 JSON 输出模式的模型（glm-5.2、glm-4.7-flash）可能把 json 包在代码块里，或者前后带一句说明
+test('parseModelJson：整段是代码块时取块里的内容，有没有语言名都行', () => {
+  const want = { ok: true, value: { a: 1, b: [2, 3] } };
+  assert.deepEqual(parseModelJson('```json\n{"a": 1, "b": [2, 3]}\n```'), want);
+  assert.deepEqual(parseModelJson('```\n{"a": 1, "b": [2, 3]}\n```'), want);
+  assert.deepEqual(parseModelJson('```JSON\r\n{"a": 1, "b": [2, 3]}\r\n```'), want);
+  assert.deepEqual(parseModelJson('  \n```json\n{"a": 1, "b": [2, 3]}\n```\n  '), want);
+  assert.deepEqual(parseModelJson('```json\n{\n  "a": 1,\n  "b": [2, 3]\n}\n\n```'), want);
+  assert.deepEqual(parseModelJson('```{"a": 1, "b": [2, 3]}```'), want);
+});
+
+test('parseModelJson：前后有说明文字时取第一个 { 到最后一个 } 之间的内容', () => {
+  assert.deepEqual(parseModelJson('好的，结果如下：\n{"a": 1}'), { ok: true, value: { a: 1 } });
+  assert.deepEqual(parseModelJson('{"a": 1}\n以上是分析结果。'), { ok: true, value: { a: 1 } });
+  assert.deepEqual(parseModelJson('结果：\n```json\n{"a": {"b": 2}}\n```\n希望对你有帮助。'), { ok: true, value: { a: { b: 2 } } });
+  // 字符串里带花括号和代码块标记也不影响：整段本来就是合法 json，第一步就解析成功
+  assert.deepEqual(parseModelJson('{"a": "x } ``` { y"}'), { ok: true, value: { a: 'x } ``` { y' } });
+});
+
+test('parseModelJson：真正不合法的仍然是 invalid_json（代码块里不是 json、花括号不成对、被截断）', () => {
+  assert.deepEqual(parseModelJson('```json\nnot json\n```'), { ok: false, error: 'invalid_json' });
+  assert.deepEqual(parseModelJson('```json\n{"a": 1\n```'), { ok: false, error: 'invalid_json' });
+  assert.deepEqual(parseModelJson('```json\n{"a": 1,'), { ok: false, error: 'invalid_json' });
+  assert.deepEqual(parseModelJson('说明 {a} 说明'), { ok: false, error: 'invalid_json' });
+  assert.deepEqual(parseModelJson('} 倒过来 {'), { ok: false, error: 'invalid_json' });
+  assert.deepEqual(parseModelJson('{'), { ok: false, error: 'invalid_json' });
+  assert.deepEqual(parseModelJson('``````'), { ok: false, error: 'invalid_json' });
+  assert.deepEqual(parseModelJson('```'), { ok: false, error: 'invalid_json' });
+});
+
+test('parseModelJson：代码块里是空的当 invalid_json，全空白的整段仍是 empty', () => {
+  assert.deepEqual(parseModelJson('```json\n\n```'), { ok: false, error: 'invalid_json' });
+  assert.deepEqual(parseModelJson('  \n  '), { ok: false, error: 'empty' });
+});
+
 function item(id, extra = {}) {
   return { id, label: 'evidence', skippable: false, summary: '概括', reason: '', ...extra };
 }

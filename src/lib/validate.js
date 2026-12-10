@@ -2,16 +2,31 @@
 
 import { LABEL_IDS, LIMITS, MARK_TYPE_IDS } from './config.js';
 
+// 整段是一个代码块：以三个反引号开头（后面可以跟语言名），以三个反引号结尾。捕获中间的内容。
+const FENCED_BLOCK = /^```[A-Za-z0-9_-]*[ \t]*\r?\n?([\s\S]*?)\s*```$/;
+
 // 先 trim 再解析。内容为空（包括全是空格，这是 DeepSeek JSON 模式失败时的常见表现）
 // 返回 empty，解析失败返回 invalid_json。
+// 不支持 JSON 输出模式的模型（比如 glm-5.2、glm-4.7-flash）可能把 json 包在代码块里，或者前后带一句说明，
+// 直接解析失败时依次再试：整段是代码块时取块里的内容；取第一个 { 到最后一个 } 之间的内容。
+// DeepSeek 的 JSON 模式返回的是纯 json，第一步就解析成功，行为不变。
 export function parseModelJson(content) {
   const text = typeof content === 'string' ? content.trim() : '';
   if (!text) return { ok: false, error: 'empty' };
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch {
-    return { ok: false, error: 'invalid_json' };
+  const candidates = [text];
+  const fenced = FENCED_BLOCK.exec(text);
+  if (fenced) candidates.push(fenced[1]);
+  const first = text.indexOf('{');
+  const last = text.lastIndexOf('}');
+  if (first !== -1 && last > first) candidates.push(text.slice(first, last + 1));
+  for (const candidate of candidates) {
+    try {
+      return { ok: true, value: JSON.parse(candidate) };
+    } catch {
+      // 换下一种取法
+    }
   }
+  return { ok: false, error: 'invalid_json' };
 }
 
 // 按字符（而不是 UTF-16 单元）截断，避免把代理对截成两半。

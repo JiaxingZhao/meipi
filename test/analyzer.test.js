@@ -2735,3 +2735,43 @@ test('knownTerms 只按本批正文算，后文里出现的术语不列', async 
   assert.ok(!last.includes(`${KNOWN_TERMS_HEAD}后文术语`));
   assert.ok(!last.includes('、后文术语'));
 });
+
+test('智谱格式的 usage：cached_tokens 算命中，思考的 token 记进批次日志，不进本章累计', async () => {
+  const glmUsage = {
+    prompt_tokens: 1000,
+    completion_tokens: 900,
+    prompt_tokens_details: { cached_tokens: 700 },
+    completion_tokens_details: { reasoning_tokens: 800 },
+  };
+  const { analyzer, storage } = setup({ handler: () => ({ usage: glmUsage }) });
+  await analyzer.analyzePending(CH, paras(2));
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(session.batches.at(-1).usage, { promptHit: 700, promptMiss: 300, completion: 900, reasoning: 800 });
+  assert.deepEqual(session.usage, { requests: 1, promptHit: 700, promptMiss: 300, completion: 900 });
+});
+
+test('内容为空重试时，批次日志里的思考 token 是两次请求的合计；没有思考时日志里没有 reasoning 字段', async () => {
+  const thinking = { prompt_cache_hit_tokens: 10, prompt_cache_miss_tokens: 20, completion_tokens: 100, reasoning_tokens: 100 };
+  const { analyzer, storage } = setup({
+    handler: ({ idx }) => (idx === 0 ? { content: '   ', usage: thinking } : { usage: { ...thinking, reasoning_tokens: 30 } }),
+  });
+  await analyzer.analyzePending(CH, paras(2));
+  const log = storage.map.get(SKEY).batches.at(-1);
+  assert.deepEqual(log.usage, { promptHit: 20, promptMiss: 40, completion: 200, reasoning: 130 });
+
+  const plain = setup();
+  await plain.analyzer.analyzePending(CH, paras(2));
+  assert.ok(!Object.hasOwn(plain.storage.map.get(SKEY).batches.at(-1).usage, 'reasoning'));
+});
+
+test('client 失败时批次日志的 usage 是零，没有 reasoning 字段', async () => {
+  const { analyzer, storage } = setup({
+    handler: () => {
+      throw new ApiError(401, 'Authentication Fails', 'http');
+    },
+  });
+  await analyzer.analyzePending(CH, paras(2));
+  const log = storage.map.get(SKEY).batches.at(-1);
+  assert.equal(log.ok, false);
+  assert.deepEqual(log.usage, { promptHit: 0, promptMiss: 0, completion: 0 });
+});
