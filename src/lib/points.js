@@ -162,6 +162,27 @@ export function pointRef(ids, locOf, startOf) {
   return n > 1 ? `${n} 处` : null;
 }
 
+// 跳过理由里的段落 id（如"重复 p8426 的观点"）读者看不懂，显示前换成章内页码。纯函数，不改存储里的原始理由。
+//   reason：模型给的跳过理由；不是字符串时返回空字符串。
+//   locOf(id)：段落 id -> { page, para }，没有位置返回 null（同 pointRef）。
+//   isKnown：判断一个 id 是不是这一章已知的段落，可以是函数、Set 或数组，不传时都算未知。
+//     它的作用是区分"这一章的段落但没有位置"和"根本不是这一章的 id"：前者换成"前文"，后者原样保留。
+//     有位置的 id 不用再查 isKnown，直接换成位置。
+// 只认 p 加数字、前后都不是字母或数字的 id（p84261 是另一个 id，不会被当成 p8426 的一部分，英文单词里的 p 也不算）。
+export function reasonWithPages(reason, locOf, isKnown) {
+  if (typeof reason !== 'string') return '';
+  const locFn = typeof locOf === 'function' ? locOf : () => null;
+  let known = () => false;
+  if (typeof isKnown === 'function') known = isKnown;
+  else if (isKnown instanceof Set) known = (id) => isKnown.has(id);
+  else if (Array.isArray(isKnown)) known = (id) => isKnown.includes(id);
+  return reason.replace(/(?<![A-Za-z0-9])p\d+(?![A-Za-z0-9])/g, (id) => {
+    const text = formatLocation(locFn(id));
+    if (text) return text;
+    return known(id) ? '前文' : id;
+  });
+}
+
 // 要点按提及次数（去重后的 ids 个数）从多到少排，次数相同的保持原来的先后。返回新数组，不修改输入。
 // ids 不是数组的要点按 0 次算。
 export function sortByMentions(points) {

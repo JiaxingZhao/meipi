@@ -35,6 +35,7 @@ import {
   paragraphLocations,
   formatLocation,
   pointRef,
+  reasonWithPages,
   sortByMentions,
 } from '../lib/points.js';
 
@@ -865,13 +866,18 @@ function paragraphsView(ch) {
   // 卡片里的划线句只显示按划线比例选中的，和正文上画出来的一致；候选全部显示的话，会比正文上画出来的多
   const selected = MS.selectSpans(session.results, currentRatio());
   const locOf = locatorFor(session, seg); // 每次渲染只建一次
+  // 跳过理由里的段落 id 显示成页码：是这一章的段落（有结果，或在当前分段里）但没有位置的，显示"前文"；不是这一章的 id 保持原样
+  const segIds = new Set(seg.paragraphs.map((q) => q.id));
+  const isKnownId = (id) => Object.hasOwn(session.results, id) || segIds.has(id);
   const cards = [];
   for (const p of seg.paragraphs) {
     const onVisiblePage = p.pageIds.some((id) => visible.has(id));
     if (state.ui.onlyCurrent && !onVisiblePage) continue;
 
     // 分段时认出的小标题，和模型分析后标成 heading 的正文段落（字号和正文一样的小标题），都画成标题卡片：
-    // 只显示文字，不显示色块、概括、可跳过这些
+    // 只显示文字，不显示色块、概括、可跳过这些。
+    // 练习题（label 为 exercise）不在这里：它是正文段落，按下面的普通卡片显示，色块是"练习题"，
+    // 校验时 skippable 已经强制为 false，所以不会出现"可跳过"。
     if (p.kind === 'heading' || isHeadingResult(session, p)) {
       cards.push(h('div', { class: 'card heading' + (onVisiblePage ? ' visible' : ''), text: p.text }));
       continue;
@@ -900,7 +906,9 @@ function paragraphsView(ch) {
       row,
       result && result.summary ? h('div', { class: 'summary', text: result.summary }) : null,
       keys.length ? h('div', { class: 'keyline' }, keyLineNodes(keys)) : null,
-      result && result.skippable && result.reason ? h('div', { class: 'reason', text: `跳过理由：${result.reason}` }) : null,
+      result && result.skippable && result.reason
+        ? h('div', { class: 'reason', text: `跳过理由：${reasonWithPages(result.reason, locOf, isKnownId)}` })
+        : null,
       // 开头是章内页码和页内第几段，如 p5-2；没有位置（段首没加载全等）时只显示片段。原始段落 id 放在 title 里，悬停可见，调试用。
       h('div', { class: 'snippet', title: p.id, text: loc ? `${formatLocation(loc)} · ${snippet}` : snippet }),
     );
