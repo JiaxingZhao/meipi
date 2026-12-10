@@ -8,6 +8,9 @@ import { segmentChapter } from '../lib/segment.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
 
+// 划线配色方案：src/content/line-style.js 是 classic script，由 sidepanel.html 在本脚本之前加载，挂在 globalThis 上。
+const LS = globalThis.DraLineStyle;
+
 const ANALYZE_DEBOUNCE_MS = 500;
 const RENDER_DEBOUNCE_MS = 60;
 
@@ -362,6 +365,7 @@ function renderHeader(ch) {
   $('btn-checklist').textContent = state.ui.checklistBusy ? '生成中…' : '生成本章清单';
   $('chk-auto').checked = Boolean(state.settings.autoAnalyze);
   $('chk-highlight').checked = Boolean(state.settings.highlight);
+  $('sel-scheme').value = currentScheme();
 }
 
 function renderTabs() {
@@ -399,11 +403,18 @@ function statusOf(session, p, inflight) {
   return 'pending';
 }
 
-// 一个划线类型的文字，用 CSS 下划线画出和正文一样的线型。
-// 线型取自 MARK_TYPES（solid、wavy、dashed 正好是 text-decoration-style 的取值），颜色和粗细在 .mark 里。
+// 当前配色方案的 id。设置里没有或未知的值按默认方案算。
+function currentScheme() {
+  return LS.resolveScheme(state.settings.lineScheme);
+}
+
+// 一个划线类型的文字，用 CSS 下划线画出和正文一样的颜色和线型。
+// 颜色和线型取自当前配色方案（solid、wavy、dashed 正好是 text-decoration-style 的取值），粗细在 .mark 里。
 function markSpan(type, text) {
+  const st = LS.typeStyle(currentScheme(), type);
   const span = h('span', { class: 'mark', text });
-  span.style.textDecorationStyle = MARK_TYPES[type].line;
+  span.style.textDecorationStyle = st.line;
+  span.style.textDecorationColor = `rgba(${st.rgb}, ${st.opacity})`;
   return span;
 }
 
@@ -817,6 +828,12 @@ function init() {
   });
   $('chk-highlight').addEventListener('change', async (e) => {
     await saveSettings({ highlight: e.target.checked });
+    scheduleRender();
+  });
+  const scheme = $('sel-scheme');
+  scheme.replaceChildren(...LS.SCHEME_IDS.map((id) => h('option', { value: id, text: LS.SCHEMES[id].name })));
+  scheme.addEventListener('change', async (e) => {
+    await saveSettings({ lineScheme: LS.resolveScheme(e.target.value) });
     scheduleRender();
   });
   $('tabs').addEventListener('click', (e) => {

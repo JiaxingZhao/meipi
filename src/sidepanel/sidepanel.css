@@ -94,8 +94,18 @@ input[type='number'] {
 
 .toggles {
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
   margin: 2px 0;
+}
+
+.toggles select {
+  font: inherit;
+  padding: 1px 2px;
+  border: 1px solid #c4c7c5;
+  border-radius: 4px;
+  background: #fff;
 }
 
 .hint {
@@ -212,25 +222,24 @@ h3 {
 
 .keyline {
   margin-top: 2px;
-  color: #b85c00;
+  color: #3c4043;
   font-size: 11px;
 }
 
-/* 划线类型：下划线画出和正文一样的线型，颜色用正文划线的橙色。
-   线型（solid、wavy、dashed）由脚本按 MARK_TYPES 设置 text-decoration-style。 */
+/* 划线类型：下划线画出和正文一样的颜色和线型。
+   颜色和线型（solid、wavy、dashed）由脚本按当前配色方案设置 text-decoration-color 和 text-decoration-style。 */
 .mark {
   text-decoration-line: underline;
-  text-decoration-color: rgba(214, 120, 0, 0.85);
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
 }
 
-/* 段落 tab 工具栏里的图例 */
+/* 段落 tab 工具栏里的图例。三类划线的颜色各不相同，文字用中性灰。 */
 .legend {
   display: flex;
   gap: 14px;
   margin-top: 4px;
-  color: #b85c00;
+  color: #5f6368;
   font-size: 11px;
 }
 

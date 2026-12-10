@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { DEFAULT_SETTINGS, MARK_TYPE_IDS } from '../src/lib/config.js';
+import { DEFAULT_SETTINGS, MARK_TYPES, MARK_TYPE_IDS, HIGHLIGHT } from '../src/lib/config.js';
 
 // line-style.js 是 classic script，不能 import。用 node:vm 在一个空的新环境里执行它，再取 DraLineStyle。
 // 新环境里没有 document、chrome、module，顺便保证它不碰 DOM 和 chrome。
@@ -116,4 +116,9 @@ test('wavyPath：Q 起头、后面接 T，段数取 round(总宽 / 半波长)，
   // 终点落在 x1 前后四分之一波长以内
   const d = LS.wavyPath(0, 23, 0, 1, 10);
   assert.ok(d.endsWith('T25 0'), d);
+});
+
+test('config.js 里不再有划线的颜色和线型：MARK_TYPES 只留名字，HIGHLIGHT 只留遮罩和竖条', () => {
+  for (const id of MARK_TYPE_IDS) assert.deepEqual(Object.keys(MARK_TYPES[id]), ['name'], id);
+  assert.deepEqual(Object.keys(HIGHLIGHT).sort(), ['barOffset', 'barWidth', 'skipBar', 'veilOpacity']);
 });

@@ -19,6 +19,7 @@
       <div class="toggles">
         <label><input id="chk-auto" type="checkbox" /> 自动分析</label>
         <label><input id="chk-highlight" type="checkbox" /> 高亮</label>
+        <label>配色 <select id="sel-scheme"></select></label>
       </div>
       <div class="hint">侧边栏打开时才会分析</div>
       <nav id="tabs" class="tabs">
@@ -29,6 +30,8 @@
       </nav>
     </header>
     <main id="panel" class="panel"></main>
+    <!-- 划线配色的唯一来源，classic script，要排在 module 脚本前面 -->
+    <script src="../content/line-style.js"></script>
     <script type="module" src="sidepanel.js"></script>
   </body>
 </html>
