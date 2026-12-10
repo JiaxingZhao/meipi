@@ -6,6 +6,8 @@
 // content.js、侧边栏、阅读页图例都从那里读。其中划线类型的 id（claim、method、fact）是下面 MARK_TYPE_IDS 的副本，
 // 配色方案的 id 存在设置的 lineScheme 里，默认值要在 line-style.js 的 SCHEME_IDS 里。
 // 阅读页图例（src/content/legend.js）的 LEGEND_ITEMS 还带着下面 MARK_TYPES 里类型名的副本，改名时一并修改，测试里有对照。
+// 选句（src/content/mark-select.js）带着下面 LABELS 的 id 和顺序（core、evidence、example 先选）的副本，
+// 以及默认划线比例（DEFAULT_SETTINGS.markRatio）的副本，改动时一并修改，测试里有对照。
 // 阅读速度相关的两个 classic script 也是同样的情况：
 // 下面的 PACE 是 pace-core.js 里 PACE 的参考副本，以 pace-core.js 为准；
 // pace.js 里的存储 key 前缀是 paceKey 的副本。改动时必须同步。
@@ -159,4 +161,5 @@ export const DEFAULT_SETTINGS = {
   lineScheme: 'red', // 划线配色方案，取值见 src/content/line-style.js 的 SCHEME_IDS
   legend: true, // 是否在阅读页上显示划线图例（只有 highlight 也开着时才显示）
   pointsScope: 'screen2', // 要点页的范围，取值见上面的 POINTS_SCOPES
+  markRatio: 0.2, // 划线比例：实际画出的划线字数不超过正文的这个比例，选句见 src/content/mark-select.js
 };
