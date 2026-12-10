@@ -1,5 +1,6 @@
 // 阅读页上的划线图例（classic script，整个文件包在 IIFE 里）。
-// 图例是三项"线样 + 文字"（观点、方法、事实），线样取当前配色方案的颜色、不透明度和线型（line-style.js）。
+// 图例是四项"线样 + 文字"（观点、方法、事实、重点），线样取当前配色方案的颜色、不透明度和线型（line-style.js）；
+// "重点"用方案里 top 的颜色加实线，对应 3 级的重点句。
 // 位置：和阅读器左下角的"当前阅读至37%，目前阅读速度为…"同一行，右对齐。
 // 阅读器的 DOM 结构没有在浏览器里验证过，所以不把图例插进进度文字的宿主或它的父元素靠 CSS 排版，
 // 而是追加到 body 上，用 position:fixed 浮在进度文字所在行的右边。
@@ -13,7 +14,8 @@
 // 图例元素带 dra-pace 类名：content.js 和 pace.js 的 MutationObserver 按这个类名忽略自己造成的变动。
 // 不要去掉这个类名，否则图例每次重新定位都会触发一次完整扫描。
 //
-// LEGEND_ITEMS 里的类型 id 和名字是 src/lib/config.js 里 MARK_TYPES 的副本，改动时必须同步（测试里有对照）。
+// LEGEND_ITEMS 前三项的类型 id 和名字是 src/lib/config.js 里 MARK_TYPES 的副本，改动时必须同步（测试里有对照）；
+// 第四项"重点"带 level 3，类型取 claim（claim 在三套方案里都是实线），名字只在这里。
 (function () {
   'use strict';
 
@@ -29,6 +31,7 @@
     { type: 'claim', name: '观点' },
     { type: 'method', name: '方法' },
     { type: 'fact', name: '事实' },
+    { type: 'claim', name: '重点', level: 3 },
   ];
 
   function isNum(v) {
@@ -191,10 +194,10 @@
     return svg;
   }
 
-  // 按方案和字号重建三项。线样先于文字，两者之间 0.3em。
+  // 按方案和字号重建各项。线样先于文字，两者之间 0.3em。
   function build(el, ls, scheme, emPx) {
-    const items = LEGEND_ITEMS.map(({ type, name }) => {
-      const st = ls.typeStyle(scheme, type);
+    const items = LEGEND_ITEMS.map(({ type, name, level }) => {
+      const st = ls.typeStyle(scheme, type, level);
       const g = sampleGeometry(emPx, ls.GEOMETRY, st);
       const item = document.createElement('span');
       item.style.cssText = 'all:initial;display:flex;align-items:center;gap:0.3em;white-space:nowrap;font:inherit;color:inherit;';

@@ -118,6 +118,55 @@ test('wavyPath：Q 起头、后面接 T，段数取 round(总宽 / 半波长)，
   assert.ok(d.endsWith('T25 0'), d);
 });
 
+test('三套方案都有 top（重点句）的 rgb 和 opacity，先统一用紫色 128,64,192、不透明度 0.9；top 与 types 并列，不在 types 里', () => {
+  for (const id of LS.SCHEME_IDS) {
+    const scheme = LS.SCHEMES[id];
+    assert.deepEqual(plain(scheme.top), { rgb: '128,64,192', opacity: 0.9 }, id);
+    assert.ok(!Object.hasOwn(scheme.types, 'top'), id);
+    assert.ok(!Object.hasOwn(scheme.types, 'core'), id);
+  }
+});
+
+test('typeStyle：level 为 3 时 rgb 和 opacity 取 top 的，线型和线宽仍按类型，不加粗', () => {
+  for (const id of LS.SCHEME_IDS) {
+    for (const type of MARK_TYPE_IDS) {
+      const normal = LS.typeStyle(id, type);
+      const top = LS.typeStyle(id, type, 3);
+      assert.equal(top.rgb, '128,64,192', `${id}/${type}`);
+      assert.equal(top.opacity, 0.9, `${id}/${type}`);
+      assert.equal(top.line, normal.line, `${id}/${type}`);
+      assert.equal(top.width, normal.width, `${id}/${type}`);
+      assert.deepEqual(Object.keys(top).sort(), ['line', 'opacity', 'rgb', 'width']);
+    }
+  }
+  // classic 里三类的线型不同，重点句保持各自的线型
+  assert.deepEqual(plain(LS.typeStyle('classic', 'method', 3)), { rgb: '128,64,192', opacity: 0.9, line: 'wavy', width: 0.07 });
+  assert.deepEqual(plain(LS.typeStyle('classic', 'fact', 3)), { rgb: '128,64,192', opacity: 0.9, line: 'dashed', width: 0.08 });
+  // fact 的 opacityScale 不影响 top
+  assert.equal(LS.typeStyle('red', 'fact', 3).opacity, 0.9);
+  // 类型缺失或未知时仍按 claim，方案未知时按默认方案
+  assert.deepEqual(plain(LS.typeStyle('red', 'other', 3)), plain(LS.typeStyle('red', 'claim', 3)));
+  assert.deepEqual(plain(LS.typeStyle('nope', undefined, 3)), plain(LS.typeStyle('red', 'claim', 3)));
+});
+
+test('typeStyle：level 不是 3（缺失、1、2、未知值、字符串 "3"）时和不传 level 完全一样', () => {
+  for (const id of LS.SCHEME_IDS) {
+    for (const type of MARK_TYPE_IDS) {
+      for (const level of [undefined, null, 0, 1, 2, 4, '3', NaN]) {
+        assert.deepEqual(plain(LS.typeStyle(id, type, level)), plain(LS.typeStyle(id, type)), `${id}/${type}/${level}`);
+      }
+    }
+  }
+});
+
+test('typeStyle 返回新对象：改动 level 3 的返回值不影响 top 的定义', () => {
+  const a = LS.typeStyle('red', 'claim', 3);
+  a.rgb = '0,0,0';
+  a.opacity = 0;
+  assert.equal(LS.typeStyle('red', 'claim', 3).rgb, '128,64,192');
+  assert.equal(LS.SCHEMES.red.top.opacity, 0.9);
+});
+
 test('config.js 里不再有划线的颜色和线型：MARK_TYPES 只留名字，HIGHLIGHT 只留遮罩和竖条', () => {
   for (const id of MARK_TYPE_IDS) assert.deepEqual(Object.keys(MARK_TYPES[id]), ['name'], id);
   assert.deepEqual(Object.keys(HIGHLIGHT).sort(), ['barOffset', 'barWidth', 'skipBar', 'veilOpacity']);

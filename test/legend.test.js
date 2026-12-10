@@ -36,10 +36,26 @@ test('legend.js 是 classic script：不用 import/export，只在全局放一�
   assert.doesNotMatch(legendFile.source, /^\s*(import|export)\s/m);
 });
 
-test('LEGEND_ITEMS 是观点、方法、事实，类型 id 和名字与 config.js 的 MARK_TYPES 一致', () => {
-  assert.deepEqual(plain(LEGEND_ITEMS.map((i) => i.type)), MARK_TYPE_IDS);
-  for (const { type, name } of LEGEND_ITEMS) assert.equal(name, MARK_TYPES[type].name, type);
-  assert.deepEqual(plain(LEGEND_ITEMS.map((i) => i.name)), ['观点', '方法', '事实']);
+test('LEGEND_ITEMS 是观点、方法、事实、重点：前三项的类型 id 和名字与 config.js 的 MARK_TYPES 一致', () => {
+  const [claim, method, fact] = plain(LEGEND_ITEMS.slice(0, 3));
+  assert.deepEqual([claim, method, fact].map((i) => i.type), MARK_TYPE_IDS);
+  for (const { type, name, level } of [claim, method, fact]) {
+    assert.equal(name, MARK_TYPES[type].name, type);
+    assert.equal(level, undefined, type);
+  }
+  assert.deepEqual(plain(LEGEND_ITEMS.map((i) => i.name)), ['观点', '方法', '事实', '重点']);
+  assert.equal(LEGEND_ITEMS.length, 4);
+});
+
+test('LEGEND_ITEMS 的"重点"是 3 级，类型 claim（在三套方案里都是实线），用 top 的颜色和实线', () => {
+  const top = plain(LEGEND_ITEMS[3]);
+  assert.deepEqual(top, { type: 'claim', name: '重点', level: 3 });
+  for (const id of LS.SCHEME_IDS) {
+    const st = LS.typeStyle(id, top.type, top.level);
+    assert.equal(st.line, 'solid', id);
+    assert.equal(st.rgb, LS.SCHEMES[id].top.rgb, id);
+    assert.equal(st.opacity, LS.SCHEMES[id].top.opacity, id);
+  }
 });
 
 // ---------- placeLegend ----------

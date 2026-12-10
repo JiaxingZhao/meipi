@@ -9,6 +9,11 @@
 // 方案 id 存在设置里（lineScheme），未知或缺失时按 DEFAULT_SCHEME 处理。
 // 线宽以字号的倍数计，不写死像素；几何参数 GEOMETRY 三套方案共用。
 //
+// 重点句（重要度 3 级，一节里的核心句，比如定义、结论、主旨）不加粗，改用每套方案里的 top 颜色：
+// 颜色和不透明度取 top 的，线型和线宽仍按这一句自己的类型。top 放在方案这一层，和 types 并列，
+// 不放进 types 里（types 的键就是三类划线类型）。三套方案目前都用同一种紫色。
+// 不叫 core：段落标签里已经有 core（核心论点）。
+//
 // 划线类型的 id（claim、method、fact）是 src/lib/config.js 里 MARK_TYPE_IDS 的副本，改动时必须同步。
 (function () {
   'use strict';
@@ -27,13 +32,16 @@
 
   // 每个方案：name 是侧边栏下拉框里的显示名；opacity 是基础不透明度；
   // types 里每类划线句的 rgb（'r,g,b'）、线型 line（solid 实线、wavy 波浪线、dashed 虚线）、
-  // 线宽 width（倍字号）、可选的 opacityScale（在基础不透明度上再乘，缺省 1）。
+  // 线宽 width（倍字号）、可选的 opacityScale（在基础不透明度上再乘，缺省 1）；
+  // top 是重点句的 rgb 和 opacity（直接使用，不再乘方案的基础不透明度和 opacityScale）。
   const GRAY = '120,120,120';
   const BLUE = '40,108,200';
+  const PURPLE = '128,64,192';
   const SCHEMES = {
     classic: {
       name: '单色线型',
       opacity: 0.85,
+      top: { rgb: PURPLE, opacity: 0.9 },
       types: {
         claim: { rgb: '214,120,0', line: 'solid', width: 0.08 },
         method: { rgb: '214,120,0', line: 'wavy', width: 0.07 },
@@ -43,6 +51,7 @@
     red: {
       name: '红蓝灰',
       opacity: 0.75,
+      top: { rgb: PURPLE, opacity: 0.9 },
       types: {
         claim: { rgb: '200,72,48', line: 'solid', width: 0.07 },
         method: { rgb: BLUE, line: 'solid', width: 0.07 },
@@ -52,6 +61,7 @@
     orange: {
       name: '橙蓝灰',
       opacity: 0.75,
+      top: { rgb: PURPLE, opacity: 0.9 },
       types: {
         claim: { rgb: '214,120,0', line: 'solid', width: 0.07 },
         method: { rgb: BLUE, line: 'solid', width: 0.07 },
@@ -68,9 +78,12 @@
 
   // 一类划线句在某个方案下的样式：{ rgb, opacity, line, width }，opacity 已经乘好。
   // type 缺失或未知时按 claim 处理（和 content.js、侧边栏原来的做法一致）。
-  function typeStyle(schemeId, type) {
+  // level 是重要度：等于 3（重点句）时，rgb 和 opacity 用这个方案的 top，线型和线宽仍按类型；
+  // 其他值（包括缺失、1、2 和未知值）都按普通划线句处理，不改变颜色。
+  function typeStyle(schemeId, type, level) {
     const scheme = SCHEMES[resolveScheme(schemeId)];
     const t = typeof type === 'string' && Object.hasOwn(scheme.types, type) ? scheme.types[type] : scheme.types.claim;
+    if (level === 3) return { rgb: scheme.top.rgb, opacity: scheme.top.opacity, line: t.line, width: t.width };
     return { rgb: t.rgb, opacity: scheme.opacity * (t.opacityScale || 1), line: t.line, width: t.width };
   }
 
