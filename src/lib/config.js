@@ -7,7 +7,7 @@
 // 配色方案的 id 存在设置的 lineScheme 里，默认值要在 line-style.js 的 SCHEME_IDS 里。
 // 阅读页图例（src/content/legend.js）的 LEGEND_ITEMS 还带着下面 MARK_TYPES 里类型名的副本，改名时一并修改，测试里有对照。
 // 选句（src/content/mark-select.js）带着下面 LABELS 的 id 和顺序（core、evidence、example 先选）的副本，
-// 以及默认划线比例（DEFAULT_SETTINGS.markRatio）的副本，改动时一并修改，测试里有对照。
+// 以及 heading 这个 id（小标题不计入划线预算）、默认划线比例（DEFAULT_SETTINGS.markRatio）的副本，改动时一并修改，测试里有对照。
 // 阅读速度相关的两个 classic script 也是同样的情况：
 // 下面的 PACE 是 pace-core.js 里 PACE 的参考副本，以 pace-core.js 为准；
 // pace.js 里的存储 key 前缀是 paceKey 的副本。改动时必须同步。

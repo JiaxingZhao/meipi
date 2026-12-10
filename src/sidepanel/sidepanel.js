@@ -790,6 +790,11 @@ function statusOf(session, p, inflight) {
   return 'pending';
 }
 
+// 这个正文段落的分析结果是不是 heading（模型认出来的小标题）。
+function isHeadingResult(session, p) {
+  return p.kind === 'text' && Object.hasOwn(session.results, p.id) && session.results[p.id].label === 'heading';
+}
+
 // 当前配色方案的 id。设置里没有或未知的值按默认方案算。
 function currentScheme() {
   return LS.resolveScheme(state.settings.lineScheme);
@@ -860,7 +865,9 @@ function paragraphsView(ch) {
     const onVisiblePage = p.pageIds.some((id) => visible.has(id));
     if (state.ui.onlyCurrent && !onVisiblePage) continue;
 
-    if (p.kind === 'heading') {
+    // 分段时认出的小标题，和模型分析后标成 heading 的正文段落（字号和正文一样的小标题），都画成标题卡片：
+    // 只显示文字，不显示色块、概括、可跳过这些
+    if (p.kind === 'heading' || isHeadingResult(session, p)) {
       cards.push(h('div', { class: 'card heading' + (onVisiblePage ? ' visible' : ''), text: p.text }));
       continue;
     }

@@ -333,6 +333,28 @@ test('selectSpans 不修改输入', () => {
   assert.deepEqual(plain(results), copy);
 });
 
+test('label 为 heading 的结果（模型认出来的小标题）不计入预算的分母，也不选句，但结果里仍有它的空数组', () => {
+  const body = () => para(0, 100, [[0, 10, 2], [20, 30, 2]]);
+  const title = (extra = {}) => ({ start: 100, end: 200, label: 'heading', skippable: false, batch: 1, spans: [], ...extra });
+  // 标题 100 字节如果算进分母，总长 200，比例 0.1 的预算是 20，正文两句都保留；不算的话预算是 10，只保留第一句
+  const out = selectSpans({ p0: body(), p100: title() }, 0.1);
+  assert.deepEqual(kept(out, 'p0', 0), [[0, 10]]);
+  assert.deepEqual(plain(out.p100), []);
+  assert.deepEqual(plain(selectSpans({ p0: body() }, 0.1)), plain({ p0: out.p0 }));
+  // 对照：同样长度的可跳过段落（filler）要算进分母
+  const filler = { ...title(), label: 'filler', skippable: true };
+  assert.deepEqual(kept(selectSpans({ p0: body(), p100: filler }, 0.1), 'p0', 0), [[0, 10], [20, 30]]);
+  // 标题在另一批里、或者没有 batch 字段，同样不算
+  assert.deepEqual(kept(selectSpans({ p0: body(), p100: title({ batch: 2 }) }, 0.1), 'p0', 0), [[0, 10]]);
+  assert.deepEqual(kept(selectSpans({ p0: body(), p100: title({ batch: undefined }) }, 0.1), 'p0', 0), [[0, 10]]);
+  // 标题里就算有残留的 spans（正常情况下校验已经清空）也不会被选出来
+  const odd = selectSpans({ p0: body(), p100: title({ spans: [[100, 110, 'claim', 3]] }) }, 0.5);
+  assert.deepEqual(plain(odd.p100), []);
+  assert.deepEqual(kept(odd, 'p0', 0), [[0, 10], [20, 30]]);
+  // 只有标题的批没有任何划线，不报错
+  assert.deepEqual(plain(selectSpans({ p100: title() }, 0.2)), { p100: [] });
+});
+
 // ---------- measureSpans ----------
 
 test('measureSpans：保留的划线字节数除以全部段落的字节数（含可跳过的），按字节算', () => {
@@ -345,6 +367,17 @@ test('measureSpans：保留的划线字节数除以全部段落的字节数（�
   assert.deepEqual(plain(m), { spanBytes: 30, totalBytes: 200, ratio: 0.15 });
   // 选出来的占比不超过比例（排序第一的候选超预算的例外除外）
   assert.ok(m.ratio <= 0.2);
+});
+
+test('measureSpans：label 为 heading 的结果不计入正文总量', () => {
+  const results = {
+    p0: para(0, 100, [[0, 10, 2]]),
+    p100: { start: 100, end: 200, label: 'heading', skippable: false, batch: 1, spans: [] },
+  };
+  const selected = selectSpans(results, 0.2);
+  assert.deepEqual(plain(measureSpans(results, selected)), { spanBytes: 10, totalBytes: 100, ratio: 0.1 });
+  // 只有标题时总量为 0，占比是 null
+  assert.deepEqual(plain(measureSpans({ p100: results.p100 }, {})), { spanBytes: 0, totalBytes: 0, ratio: null });
 });
 
 test('measureSpans：没有结果或总长为 0 时占比是 null，不报错', () => {

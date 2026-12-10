@@ -24,6 +24,8 @@
 //   一批分析完就不再变，所以按批选出的结果是稳定的。
 //   预算 = 比例 x 这一组所有段落的 (end - start)，单位是字节：spans 也是字节 offset，
 //   中文为主时字节比例约等于字数比例。可跳过的段落也算进分母，但它们没有候选。
+//   label 为 heading 的结果（模型认出来的小标题）不算：它不是正文，不画线，字数不进分母，也没有候选。
+//   measureSpans 量实际划线占比时同样不把它算进正文总量。
 //   所有候选（包括 3 级）都受预算约束，比例是硬上限。
 //   候选依次排序，先放得下就保留，放不下就跳过、继续看后面更短的：
 //     1. 重要度从高到低；
@@ -36,6 +38,7 @@
 // label 的 id 和顺序是 src/lib/config.js 里 LABELS 的副本，改动时必须同步（测试里有对照）。
 // 其中参与排序的只有前三个（LABEL_ORDER），其余 label 都排在最后，包括最末尾的 heading（插件没认出来的小标题，
 // 校验时 marks 被清空，没有候选划线），所以新增 heading 不需要改 LABEL_ORDER。
+// heading 的 id 另有一份副本 HEADING_LABEL，用来把小标题排除在划线预算的分母之外。
 // 默认比例 DEFAULT_RATIO 是设置默认值 DEFAULT_SETTINGS.markRatio 的副本，测试里也有对照。
 (function () {
   'use strict';
@@ -45,6 +48,8 @@
   const RATIO_OPTIONS = [0.1, 0.15, 0.2, 0.25, 0.3, 0.4];
   // 排在前面的 label，越靠前越先选；不在里面的（filler、repeat、缺失）排在最后。
   const LABEL_ORDER = ['core', 'evidence', 'example'];
+  // 模型认出来的小标题的 label：不是正文，不计入划线预算的分母。
+  const HEADING_LABEL = 'heading';
   // 比较"放不放得下"时的容差，免得 0.15 x 60 这类浮点误差让刚好放得下的句子被丢掉。
   const EPSILON = 1e-9;
 
@@ -72,6 +77,11 @@
     return i < 0 ? LABEL_ORDER.length : i;
   }
 
+  // 是不是模型认出来的小标题（label 为 heading）。
+  function isHeading(r) {
+    return r.label === HEADING_LABEL;
+  }
+
   // 一个段落的长度（字节）。start、end 不是有效范围时是 0。
   function lengthOf(r) {
     return isNum(r.start) && isNum(r.end) && r.end > r.start ? r.end - r.start : 0;
@@ -90,6 +100,7 @@
     for (const [id, res] of Object.entries(results)) {
       if (!res || typeof res !== 'object') continue;
       out[id] = [];
+      if (isHeading(res)) continue; // 小标题：没有划线，字数也不算进预算的分母
       const key = isNum(res.batch) ? `b${res.batch}` : 'none';
       let g = groups.get(key);
       if (!g) {
@@ -129,13 +140,13 @@
   // 量一下选出来的划线占多少，按字节算（和选句的预算同一个单位）。
   //   selected：selectSpans 的返回值。
   // 返回 { spanBytes, totalBytes, ratio }：spanBytes 是保留的划线句长度合计，
-  // totalBytes 是 results 里所有段落（含可跳过的）的长度合计，ratio 是两者之比，totalBytes 为 0 时是 null。
+  // totalBytes 是 results 里所有段落（含可跳过的，不含模型认出来的小标题）的长度合计，ratio 是两者之比，totalBytes 为 0 时是 null。
   function measureSpans(results, selected) {
     let spanBytes = 0;
     let totalBytes = 0;
     if (results && typeof results === 'object') {
       for (const [id, res] of Object.entries(results)) {
-        if (!res || typeof res !== 'object') continue;
+        if (!res || typeof res !== 'object' || isHeading(res)) continue;
         totalBytes += lengthOf(res);
         const kept = selected && Array.isArray(selected[id]) ? selected[id] : [];
         for (const span of kept) if (isSpan(span)) spanBytes += span[1] - span[0];
