@@ -37,11 +37,9 @@ import {
   paragraphsOnPages,
   pointsForParagraphs,
   termsInText,
-  chapterEnded,
-  lastPageOf,
+  leftChapterAtEnd,
   latestSummary,
   uncoveredPoints,
-  nextConsolidation,
   normalizeStaticPages,
   staticPagesByChapter,
   staticLocations,
@@ -65,7 +63,6 @@ const ANALYZE_DEBOUNCE_MS = 500;
 const RENDER_DEBOUNCE_MS = 60;
 const SEEN_SAVE_DEBOUNCE_MS = 1000; // 看过的段落写回存储的去抖
 const SEEN_MARK_DEBOUNCE_MS = 150; // 页数据到达后补记看过的段落的去抖（页数据是一页一条消息，不能每条都重新分段）
-const CONSOLIDATE_DEBOUNCE_MS = 1000; // 自动整理的检查去抖
 
 const state = {
   tab: { id: null, url: '' },
@@ -80,10 +77,6 @@ const state = {
   // 没有读到时是 null，这时要点和段落不显示页码。换书时清空。
   staticPages: null,
   lastChapter: null, // 最近一次上报页所属的章节
-  prevChapter: null, // 位置从这一章切到了别的章：上一次所在的章，章末判断要用
-  prevChapterAtEnd: false, // 离开 prevChapter 时，可见页里有没有它已知的最后一页（从目录跳走时没有）
-  pageSeq: new Map(), // 页 id -> 收到这一页的先后序号，章末判断要用
-  pageSeqNext: 0,
   settings: normalizeSettings(null, DEFAULT_SETTINGS),
   analyzers: new Map(), // bookKey -> analyzer
   refillTimer: null, // 补齐式分析的防抖定时器，全书一个
@@ -96,12 +89,7 @@ const state = {
   seen: new Map(),
   seenTimer: null,
   seenMarkTimer: null,
-  consolidateTimer: null,
   termsRequested: new Set(), // 已经请求过读取术语缓存的 bookKey
-  // 自动整理的状态，键是 lockKey(bookKey, chapterId)：
-  consolidating: new Set(), // 正在整理的章（中途整理、章末整理和手动生成清单共用，同一章同时只跑一个）
-  mergeFailedAt: new Map(), // 中途整理失败时没覆盖的要点数，数量增加后才再试
-  endFailed: new Set(), // 章末整理失败过，不自动重试，等用户手动点按钮
   ui: {
     uncoveredOpen: false, // "之后记下的"折叠块是否展开（render 会重建 DOM，展开状态要记在这里）
     allPointsOpen: false, // "阅读中记下的全部"折叠块是否展开
@@ -109,7 +97,7 @@ const state = {
     tab: 'paragraphs',
     onlyCurrent: false,
     scrollToVisible: false,
-    checklistBusy: false,
+    checklistBusy: false, // 正在生成本章清单：全书同一时间只生成一份，按钮禁用，onChecklist 也据此挡住重复点击
     checklistError: '',
     scopeOverride: null, // 手动生成清单后临时切到"本章"，不改设置里记住的范围；点范围按钮时清掉
     exportMsg: '',
@@ -228,9 +216,6 @@ function resetBookData() {
   state.position = { chapterId: null, visiblePageIds: [] };
   state.staticPages = null;
   state.lastChapter = null;
-  state.prevChapter = null;
-  state.prevChapterAtEnd = false;
-  state.pageSeq = new Map();
   state.errors = new Map();
   state.loadingSessions = new Set();
   clearTimeout(state.refillTimer);
@@ -270,14 +255,8 @@ function mergePages(pages) {
       m = new Map();
       state.pages.set(ch, m);
     }
-    for (const id of overlappedPages(m, list)) {
-      m.delete(id);
-      state.pageSeq.delete(id);
-    }
-    for (const p of list) {
-      if (!state.pageSeq.has(p.pageId)) state.pageSeq.set(p.pageId, ++state.pageSeqNext);
-      m.set(p.pageId, p);
-    }
+    for (const id of overlappedPages(m, list)) m.delete(id);
+    for (const p of list) m.set(p.pageId, p);
     touched.add(ch);
   }
   for (const ch of touched) state.versions.set(ch, (state.versions.get(ch) || 0) + 1);
@@ -358,7 +337,7 @@ function refAdder(session, seg, starts = startsOf(session, seg)) {
 
 // ---------- 看过的段落 ----------
 // 每次位置更新，把当前可见页上的段落并进它所在那一章的"已看过"集合（可见页可能分属两章，各记各的）。
-// 要点页的"本章"范围和自动整理只看已经看过的段落里的要点，阅读器预加载、还没读到的不算。
+// 要点页的"本章"范围只看已经看过的段落里的要点，阅读器预加载、还没读到的不算。
 // 已知局限：段落如果从一个还没加载的页开始，加载后它的 id（起始偏移）会变，所以页边界附近可能漏掉个别段落。
 
 function seenEntry(bookKey, chapterId) {
@@ -465,101 +444,6 @@ function seenPointsOf(session, seg, entry) {
   return pointsForParagraphs(session.keyPoints, entry.ids, startsOf(session, seg));
 }
 
-// ---------- 自动整理 ----------
-// 两种整理，都只在 canAuto() 为真时做，检查都放在 maybeConsolidate 里，由去抖的 scheduleConsolidate 调用：
-//   中途整理：当前章里看过的、还没整理的要点攒够 ANALYZE.mergeThreshold 条，整理一次"到目前为止"
-//   章末整理：读到章节结尾，且这一章看过的要点多于 ANALYZE.checklistMinPoints 条，整理全章一次（清单请求）
-// 触发条件的判断在 points.js 的 nextConsolidation 里。
-
-function lockKey(bookKey, chapterId) {
-  return `${bookKey}\n${chapterId}`;
-}
-
-// 只在两处调用：位置更新之后（setPosition）和 runAnalyze 完成之后。
-// 不要放进 render，也不要挂在 analyzer 的 onChange 上：每次 persist 和每次 inflight 变化都会触发 onChange。
-function scheduleConsolidate() {
-  if (!canAuto()) return;
-  clearTimeout(state.consolidateTimer);
-  state.consolidateTimer = setTimeout(() => {
-    state.consolidateTimer = null;
-    maybeConsolidate().catch((err) => console.error('[dra] 自动整理出错', err));
-  }, CONSOLIDATE_DEBOUNCE_MS);
-}
-
-async function maybeConsolidate() {
-  if (!canAuto()) return;
-  const book = state.book;
-  const current = currentChapter();
-  // 可见页涉及的章，加上上一次所在的章（翻进下一章之后要给上一章做章末整理）
-  const chapters = chaptersOfPages(state.position.visiblePageIds);
-  if (state.prevChapter && !chapters.includes(state.prevChapter)) chapters.push(state.prevChapter);
-  if (current && !chapters.includes(current)) chapters.push(current);
-  for (const ch of chapters) {
-    if (!state.book || state.book.key !== book.key) return; // 中途换书了
-    await consolidateChapter(book, ch, ch === current);
-  }
-}
-
-async function consolidateChapter(book, ch, isCurrent) {
-  const analyzer = analyzerFor(book);
-  const lock = lockKey(book.key, ch);
-  if (state.consolidating.has(lock)) return;
-  const session = await analyzer.getSession(ch);
-  const entry = await loadSeen(seenEntry(book.key, ch));
-  // 从这里到 consolidating.add 之间不能有 await：检查和占位要在同一个同步段里完成，同一章才不会同时跑两个整理
-  if (state.consolidating.has(lock) || !canAuto() || !state.book || state.book.key !== book.key) return;
-  const seg = segmentOf(ch);
-  if (!seg) return;
-
-  const seen = seenPointsOf(session, seg, entry);
-  const summary = latestSummary(session);
-  const uncovered = uncoveredPoints(seen, summary);
-  const action = nextConsolidation({
-    checklist: session.checklist,
-    ended: chapterEnded({
-      chapterId: ch,
-      visiblePageIds: state.position.visiblePageIds,
-      pagesByChapter: pagesByChapterMap(),
-      prevChapterId: state.prevChapter,
-      prevLeftAtEnd: state.prevChapterAtEnd,
-      pageSeq: state.pageSeq,
-    }),
-    isCurrent,
-    seenCount: seen.length,
-    uncoveredCount: uncovered.length,
-    endFailed: state.endFailed.has(lock),
-    mergeFailedAt: state.mergeFailedAt.has(lock) ? state.mergeFailedAt.get(lock) : null,
-    minPoints: ANALYZE.checklistMinPoints,
-    mergeThreshold: ANALYZE.mergeThreshold,
-  });
-  if (!action) return;
-
-  state.consolidating.add(lock);
-  scheduleRender();
-  try {
-    if (action === 'end') {
-      const r = await analyzer.generateChecklist(ch, seg.paragraphs, { chapterEnd: true, covered: seen.map((k) => k.point) });
-      if (!r.ok) {
-        state.endFailed.add(lock); // 失败后不自动重试，等用户手动点"生成本章清单"
-        console.warn('[dra] 章末整理失败：', r.error);
-      }
-    } else {
-      const r = await analyzer.mergePoints(ch, { previous: summary ? summary.points : [], added: uncovered });
-      if (r.ok) {
-        state.mergeFailedAt.delete(lock);
-      } else {
-        state.mergeFailedAt.set(lock, uncovered.length); // 没覆盖的要点增加之后才再试
-        console.warn('[dra] 中途整理失败：', r.error);
-      }
-    }
-  } finally {
-    state.consolidating.delete(lock);
-    scheduleRender();
-  }
-  // 这里不再调用 scheduleConsolidate：只在位置更新和 runAnalyze 完成之后检查。
-  // 请求期间攒下的要点，由下一次翻页或下一次分析完成时的检查接上。
-}
-
 // ---------- 调度 ----------
 
 function canAuto() {
@@ -577,7 +461,6 @@ async function runAnalyze(chapterId, includeTrailing, opts = {}) {
   if (summary.error) state.errors.set(chapterId, summary.error);
   else state.errors.delete(chapterId);
   scheduleRender();
-  scheduleConsolidate(); // 分析出了新要点，可能攒够了
   return summary;
 }
 
@@ -684,24 +567,29 @@ async function evaluateRefill(force) {
 
 function setPosition(pos) {
   const prev = currentChapter();
-  const prevPosChapter = state.position.chapterId; // 上一次位置所在的章，不受预加载的页影响
   const prevVisible = state.position.visiblePageIds;
   const prevKey = prevVisible.join('|');
   state.position = { chapterId: pos.chapterId || null, visiblePageIds: pos.visiblePageIds || [] };
   if (state.position.visiblePageIds.join('|') !== prevKey) state.ui.scrollToVisible = true;
-  if (prevPosChapter && state.position.chapterId && prevPosChapter !== state.position.chapterId) {
-    state.prevChapter = prevPosChapter;
-    // 离开时看的是不是它已知的最后一页：从目录跳到后面的章节时不是，章末判断不能把它当成读完了
-    const last = lastPageOf(pagesByChapterMap(), prevPosChapter);
-    state.prevChapterAtEnd = Boolean(last && prevVisible.includes(last));
-  }
   const now = currentChapter();
-  // 切换到新章节时，把上一章最后一段也分析掉
-  if (prev && now && prev !== now && canAuto()) {
+  // 离开一章时，只有离开前停在这一章的末尾才收尾：把它已加载的剩余段落（含可能没加载完的最后一段）分析掉，
+  // 最后一节当作已结束去选重点。从目录跳走、翻目录浏览时不在章末，那一章没读的内容不提前分析，
+  // 以后回到这一章时，补齐式分析照常处理。判断见 points.js 的 leftChapterAtEnd。
+  if (
+    prev &&
+    now &&
+    prev !== now &&
+    canAuto() &&
+    leftChapterAtEnd({
+      chapterId: prev,
+      pagesByChapter: pagesByChapterMap(),
+      prevVisiblePageIds: prevVisible,
+      visiblePageIds: state.position.visiblePageIds,
+    })
+  ) {
     runAnalyze(prev, true).catch((err) => console.error('[dra] 章节切换时分析出错', err));
   }
   markSeen();
-  scheduleConsolidate();
 }
 
 async function requestSnapshot() {
@@ -849,11 +737,9 @@ function renderHeader(ch) {
   notice.replaceChildren(...notes.map((n) => h('div', { text: n })));
 
   const canRun = Boolean(seg && seg.paragraphs.length && hasKey() && !running && !state.ui.checklistBusy);
-  // 这一章正在自动整理时，手动生成清单要等它结束，同一章同时只跑一个整理
-  const consolidating = Boolean(state.book && ch && state.consolidating.has(lockKey(state.book.key, ch)));
   $('btn-analyze').disabled = !canRun;
-  $('btn-checklist').disabled = !canRun || consolidating;
-  $('btn-checklist').textContent = state.ui.checklistBusy ? '生成中…' : consolidating ? '整理中…' : '生成本章清单';
+  $('btn-checklist').disabled = !canRun;
+  $('btn-checklist').textContent = state.ui.checklistBusy ? '生成中…' : '生成本章清单';
   $('chk-auto').checked = Boolean(state.settings.autoAnalyze);
   $('chk-highlight').checked = Boolean(state.settings.highlight);
   $('chk-legend').checked = state.settings.legend !== false;
@@ -1182,7 +1068,8 @@ function screenPointsNodes(scope) {
   ];
 }
 
-// 本章：最近一次整理，加上之后记下的要点，以及这一章看过的全部要点。
+// 本章：有手动生成的清单时，显示清单，加上清单之后记下的要点，以及这一章看过的全部要点；
+// 没有清单时，直接列出这一章看过的全部要点。
 function chapterPointsNodes(ch) {
   if (!ch || !state.book) return [h('div', { class: 'empty', text: '还没有读到页面。' })];
   ensureSession(ch);
@@ -1192,23 +1079,21 @@ function chapterPointsNodes(ch) {
   ensureSeen(entry);
   const seen = seenPointsOf(session, seg, entry);
   const summary = latestSummary(session);
-  const uncovered = uncoveredPoints(seen, summary);
   const withRefs = refAdder(session, seg); // 这一章只建一次，下面几个列表共用
 
   const out = [];
   if (summary) {
-    out.push(
-      h('h3', { text: summary.kind === 'checklist' ? (summary.chapterEnd ? '本章整理' : '本章整理（手动生成）') : '到目前为止' }),
-    );
+    const uncovered = uncoveredPoints(seen, summary);
+    out.push(h('h3', { text: '本章清单' }));
     if (summary.overview) out.push(h('div', { text: summary.overview }));
     out.push(pointList(withRefs(summary.points)));
-    // 之后记下的：有整理时默认折叠，条数写在标题里；没有整理时下面直接展开
+    // 清单之后记下的要点默认折叠，条数写在标题里
     if (uncovered.length > 0) out.push(foldBlock(`之后记下的（${uncovered.length} 条）`, 'uncoveredOpen', pointList(withRefs(uncovered))));
+    if (seen.length > 0) out.push(foldBlock(`阅读中记下的全部（${seen.length} 条）`, 'allPointsOpen', pointList(withRefs(seen))));
   } else {
     out.push(h('h3', { text: '要点' }));
-    out.push(uncovered.length ? pointList(withRefs(uncovered)) : h('div', { class: 'empty', text: '还没有要点' }));
+    out.push(seen.length ? pointList(withRefs(seen)) : h('div', { class: 'empty', text: '还没有要点' }));
   }
-  if (seen.length > 0) out.push(foldBlock(`阅读中记下的全部（${seen.length} 条）`, 'allPointsOpen', pointList(withRefs(seen))));
 
   const texts = seg ? seg.paragraphs.filter((p) => p.kind === 'text' && entry.ids.has(p.id)).map((p) => p.text) : [];
   out.push(...termsSection(texts));
@@ -1390,7 +1275,7 @@ function debugView(ch) {
           bad: !b.ok,
           cells: [
             fmtTime(b.at),
-            b.kind === 'checklist' ? '清单' : b.kind === 'merge' ? '整理' : b.kind === 'section' ? '小节重点' : '批次',
+            b.kind === 'checklist' ? '清单' : b.kind === 'section' ? '小节重点' : '批次',
             `${b.ms} ms`,
             b.paragraphs,
             b.contextChars > 0 ? `${b.chars}（后文 ${b.contextChars}）` : b.chars, // 后文：这一批后面附的参考原文，不分析
@@ -1630,8 +1515,6 @@ async function onClear() {
   state.ui.clearArmed = false;
   await analyzer.clearChapter(ch);
   state.errors.delete(ch);
-  state.mergeFailedAt.delete(lockKey(analyzer.bookKey, ch));
-  state.endFailed.delete(lockKey(analyzer.bookKey, ch));
   state.ui.checklistError = '';
   scheduleRender();
 }
@@ -1647,19 +1530,17 @@ async function onChecklist() {
   const analyzer = currentAnalyzer();
   const seg = ch ? segmentOf(ch) : null;
   if (!ch || !analyzer || !seg) return;
-  const lock = lockKey(analyzer.bookKey, ch);
-  if (state.consolidating.has(lock)) return; // 这一章正在自动整理，按钮此时是禁用的
-  state.consolidating.add(lock);
+  // 按钮的禁用状态要等下一次渲染才更新，这里同步挡住重复点击：同一时间只生成一份清单
+  if (state.ui.checklistBusy) return;
   state.ui.checklistBusy = true;
   state.ui.checklistError = '';
   scheduleRender();
   try {
-    // 手动生成的清单也要记下"覆盖了哪些要点"（生成时这一章看过的），否则这些要点会被当成还没整理，
-    // 马上又触发一次中途整理。chapterEnd 为 false：它不能挡住之后读到章末时的自动整理。
+    // 记下"覆盖了哪些要点"（生成时这一章看过的），清单之后新记下的要点以它为界，显示在"之后记下的"里
     const session = await analyzer.getSession(ch);
     const entry = await loadSeen(seenEntry(analyzer.bookKey, ch));
     const covered = seenPointsOf(session, seg, entry).map((k) => k.point);
-    const r = await analyzer.generateChecklist(ch, seg.paragraphs, { chapterEnd: false, covered });
+    const r = await analyzer.generateChecklist(ch, seg.paragraphs, { covered });
     if (r.ok) {
       // 清单只在"本章"范围里显示，临时切过去，免得生成完却看不到；不改设置里记住的范围
       state.ui.tab = 'points';
@@ -1670,7 +1551,6 @@ async function onChecklist() {
   } catch (err) {
     state.ui.checklistError = String(err && err.message ? err.message : err);
   }
-  state.consolidating.delete(lock);
   state.ui.checklistBusy = false;
   renderTabs();
   renderPanel(true);

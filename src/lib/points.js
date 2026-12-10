@@ -1,4 +1,4 @@
-// 要点、术语和自动整理相关的纯函数，侧边栏和 analyzer 共用，全部可以在 node 里单测。
+// 要点、术语和章末收尾判断相关的纯函数，侧边栏和 analyzer 共用，全部可以在 node 里单测。
 // 不碰 DOM、不碰 chrome，也不依赖时间。
 //
 // 几个约定：
@@ -336,109 +336,47 @@ export function lastPageOf(pagesByChapter, chapterId) {
   return own.length ? own[own.length - 1] : null;
 }
 
-// 判断某一章是不是已经读到结尾。下面任一条成立就返回 true：
-//   1. 可见页里有这一章已知的最后一页，并且有更靠后章节的页是在这一页之后才加载进来的
-//   2. 可见页里同时有这一章和更靠后章节的页
-//   3. prevChapterId 就是这一章，离开它时可见页里有它已知的最后一页（prevLeftAtEnd 为 true），
-//      并且当前所在的章节（第一个可见页所属的章）在它之后
-// pageSeq：Map(页 id -> 收到这一页的先后序号)，由调用方在收到页数据时记下。
-// 第 1 条要求"后面章节的页加载得更晚"，第 3 条要求"离开时在最后一页"，都是为了排除两种误判：
-//   之前跳到过后面的章节（那些页早就加载了），回到这一章快速翻页时，阅读器还没来得及加载后面的页；
-//   从目录跳到后面的章节时，这一章其实没读完。
-// 第 1 条依赖阅读器怎么预加载，没有在浏览器里验证过。
-export function chapterEnded({ chapterId, visiblePageIds, pagesByChapter, prevChapterId, prevLeftAtEnd = false, pageSeq }) {
-  if (!chapterId) return false;
-  const visible = (visiblePageIds || []).map((id) => ({ id, o: pageOrder(id) })).filter((v) => v.o);
-  const isLater = (section) => compareChapters(section, chapterId) > 0;
-
-  const showsLater = visible.some((v) => isLater(v.o.section));
-  if (showsLater && visible.some((v) => v.o.section === chapterId)) return true;
-  if (prevChapterId === chapterId && prevLeftAtEnd === true && visible.length > 0 && isLater(visible[0].o.section)) {
-    return true;
-  }
-
+// 离开一章时，是不是停在这一章的末尾：这一章已加载的最后一页，在离开前那一屏的可见页里，
+// 或者在现在这一屏的可见页里（一屏可能同时显示上一章最后一页和下一章第一页）。
+// 离开的章没有页数据（找不到最后一页）时返回 false。
+// 只有停在章末才对离开的章收尾（把最后一段也分析掉、最后一节选重点）；从目录跳走、翻目录浏览时不在章末，
+// 返回 false：那一章没读的内容不该被提前分析，没结束的小节也不该被提前选重点。
+//   chapterId：离开的章。
+//   pagesByChapter：Map(章节 id -> 页 id 数组)，已加载的页。
+//   prevVisiblePageIds：离开前那一屏的可见页；visiblePageIds：现在这一屏的可见页。
+export function leftChapterAtEnd({ chapterId, pagesByChapter, prevVisiblePageIds, visiblePageIds }) {
   const last = lastPageOf(pagesByChapter, chapterId);
-  const seqOf = (id) => (pageSeq instanceof Map && Number.isFinite(pageSeq.get(id)) ? pageSeq.get(id) : null);
-  const lastSeq = last ? seqOf(last) : null;
-  if (last && lastSeq !== null && visible.some((v) => v.id === last)) {
-    for (const [ch, ids] of pagesByChapter) {
-      if (!isLater(ch) || !Array.isArray(ids)) continue;
-      if (ids.some((id) => seqOf(id) !== null && seqOf(id) > lastSeq)) return true;
-    }
-  }
-  return false;
+  if (!last) return false;
+  const includes = (ids) => Array.isArray(ids) && ids.includes(last);
+  return includes(prevVisiblePageIds) || includes(visiblePageIds);
 }
 
-// ---------- 最近一次整理 ----------
+// ---------- 本章清单 ----------
 
-// session.rolling 和 session.checklist 里 at 较新的那个（时间相同取清单），统一成
-//   { kind: 'rolling' | 'checklist', points: [{ point, ids }], covered, chapterEnd, overview, at }
-// 两个都没有时返回 null。covered 是这次整理已经覆盖的要点文字。
+// 本章清单（session.checklist）统一成
+//   { points: [{ point, ids }], covered, overview, at }
+// 没有清单时返回 null。covered 是生成清单时这一章已经看过的要点文字，之后记下的要点以它为界。
+// 旧数据里的 rolling（中途整理的结果）和清单里的 chapterEnd 字段已经不用，一律忽略。
 export function latestSummary(session) {
   const s = session || {};
   const strings = (list) => (Array.isArray(list) ? list.filter((x) => typeof x === 'string') : []);
-  const roll = s.rolling && typeof s.rolling === 'object' ? s.rolling : null;
   const list = s.checklist && typeof s.checklist === 'object' ? s.checklist : null;
-  const rollAt = roll && Number.isFinite(roll.at) ? roll.at : -Infinity;
-  const listAt = list && Number.isFinite(list.at) ? list.at : -Infinity;
-  if (list && listAt >= rollAt) {
-    const items = Array.isArray(list.checklist) ? list.checklist : [];
-    return {
-      kind: 'checklist',
-      points: items
-        .filter((it) => it && typeof it.point === 'string')
-        .map((it) => ({ point: it.point, ids: strings(it.paragraphIds) })),
-      covered: strings(list.covered),
-      chapterEnd: list.chapterEnd === true,
-      overview: typeof list.overview === 'string' ? list.overview : '',
-      at: list.at,
-    };
-  }
-  if (roll) {
-    const items = Array.isArray(roll.points) ? roll.points : [];
-    return {
-      kind: 'rolling',
-      points: items.filter((it) => it && typeof it.point === 'string').map((it) => ({ point: it.point, ids: strings(it.ids) })),
-      covered: strings(roll.covered),
-      chapterEnd: false,
-      overview: '',
-      at: roll.at,
-    };
-  }
-  return null;
+  if (!list) return null;
+  const items = Array.isArray(list.checklist) ? list.checklist : [];
+  return {
+    points: items
+      .filter((it) => it && typeof it.point === 'string')
+      .map((it) => ({ point: it.point, ids: strings(it.paragraphIds) })),
+    covered: strings(list.covered),
+    overview: typeof list.overview === 'string' ? list.overview : '',
+    at: list.at,
+  };
 }
 
-// 看过的要点里，文字不在最近一次整理的 covered 里的那些。summary 为 null 时全部返回。
+// 看过的要点里，文字不在清单的 covered 里的那些，也就是清单之后才记下的。summary 为 null 时全部返回。
 export function uncoveredPoints(seenPoints, summary) {
   const list = seenPoints || [];
   if (!summary) return [...list];
   const covered = new Set(summary.covered || []);
   return list.filter((p) => !covered.has(p.point));
-}
-
-// ---------- 整理触发 ----------
-
-// 判断某一章现在要不要自动整理，返回 'end'（章末整理）、'merge'（中途整理）或 null。
-//   checklist：这一章的 session.checklist，没有为 null。已经有章末清单（chapterEnd 为 true）就不再整理。
-//   ended：chapterEnded 的结果。
-//   isCurrent：这一章是不是当前所在的章，中途整理只对当前章做。
-//   seenCount：这一章看过的要点数；uncoveredCount：其中还没被最近一次整理覆盖的数。
-//   endFailed：这一章的章末整理失败过，失败后不自动重试，等用户手动点按钮。
-//   mergeFailedAt：上次中途整理失败时 uncovered 的数量（没失败过为 null），数量增加之后才再试。
-//   minPoints：章末整理要求看过的要点数超过它；mergeThreshold：中途整理要求没覆盖的要点数达到它。
-export function nextConsolidation({
-  checklist,
-  ended,
-  isCurrent,
-  seenCount,
-  uncoveredCount,
-  endFailed = false,
-  mergeFailedAt = null,
-  minPoints,
-  mergeThreshold,
-}) {
-  if (checklist && checklist.chapterEnd === true) return null;
-  if (ended && !endFailed && seenCount > minPoints) return 'end';
-  if (isCurrent && uncoveredCount >= mergeThreshold && (mergeFailedAt == null || uncoveredCount > mergeFailedAt)) return 'merge';
-  return null;
 }

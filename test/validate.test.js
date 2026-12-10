@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseModelJson, validateBatch, validateChecklist, validateMerge, validateSectionTop } from '../src/lib/validate.js';
+import { parseModelJson, validateBatch, validateChecklist, validateSectionTop } from '../src/lib/validate.js';
 import { LIMITS } from '../src/lib/config.js';
 
 test('parseModelJson：空内容、全空白、非字符串都返回 empty', () => {
@@ -872,43 +872,4 @@ test('validateChecklist：最多保留 LIMITS.checklistPoints 条，丢弃的无
   );
   // 刚好 8 条时全部保留
   assert.equal(validateChecklist({ checklist: items.slice(2, 10) }, ['p1']).checklist.length, 8);
-});
-
-test('validateMerge：ids 只保留 knownIds 里的，去重；point 为空的丢弃，过长的截断', () => {
-  const got = validateMerge(
-    {
-      points: [
-        { point: '  甲  ', ids: ['p1', 'p9', 'p2', 'p1'] },
-        { point: '   ', ids: ['p1'] },
-        { ids: ['p1'] },
-        { point: '乙', ids: 'p1' },
-        { point: '丙' },
-        { point: '长'.repeat(70), ids: ['p2'] },
-        null,
-        'x',
-      ],
-    },
-    ['p1', 'p2'],
-  );
-  assert.deepEqual(got.map((k) => k.point), ['甲', '乙', '丙', '长'.repeat(60)]);
-  assert.deepEqual(got.map((k) => k.ids), [['p1', 'p2'], [], [], ['p2']]);
-  // knownIds 可以是 Set
-  assert.deepEqual(validateMerge({ points: [{ point: '甲', ids: ['p1'] }] }, new Set(['p1'])), [{ point: '甲', ids: ['p1'] }]);
-});
-
-test('validateMerge：结构不对时返回空数组，不抛异常', () => {
-  for (const bad of [null, undefined, 5, 'x', [], {}, { points: 'x' }, { points: {} }, { keyPoints: [{ point: 'a' }] }]) {
-    assert.deepEqual(validateMerge(bad, ['p1']), [], JSON.stringify(bad));
-  }
-  assert.deepEqual(validateMerge({ points: [{ point: 'a', ids: ['p1'] }] }, undefined), [{ point: 'a', ids: [] }]);
-});
-
-test('validateMerge：模型给多了只留前 LIMITS.mergePoints 条，丢弃的无效项不占名额', () => {
-  const items = [{ point: '' }, ...Array.from({ length: 8 }, (_, i) => ({ point: `第${i + 1}条`, ids: ['p1'] }))];
-  const got = validateMerge({ points: items }, ['p1']);
-  assert.equal(got.length, 5);
-  assert.deepEqual(
-    got.map((x) => x.point),
-    ['第1条', '第2条', '第3条', '第4条', '第5条'],
-  );
 });

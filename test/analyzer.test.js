@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAnalyzer, planBatches, splitBatch, selectCandidates, emptySession, keySentences, summarizeResults, contextAfter } from '../src/lib/analyzer.js';
-import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE, MERGE_PROMPT, KNOWN_TERMS_HEAD, BATCH_TAIL, SECTIONS_HEAD, CONTEXT_HEAD } from '../src/lib/prompt.js';
+import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE, KNOWN_TERMS_HEAD, BATCH_TAIL, SECTIONS_HEAD, CONTEXT_HEAD } from '../src/lib/prompt.js';
 import { ApiError } from '../src/lib/deepseek.js';
 import { ANALYZE, sessionKey, resultKey, termsKey } from '../src/lib/config.js';
 import { segmentChapter } from '../src/lib/segment.js';
@@ -1645,129 +1645,7 @@ test('等术语缓存读进来的时候这一章被清掉：不发请求，也�
   assert.ok(!storage.map.has(SKEY) && !storage.map.has(RKEY));
 });
 
-// ---------- 中途整理 ----------
-
-const MERGE_MARK = '上次整理的结果';
-
-function mergeContent(points) {
-  return JSON.stringify({ points });
-}
-
-// 先分析一章，让它有 session；之后的整理请求都由 merge handler 应答
-async function mergeSetup(mergeHandler) {
-  const ctx = setup({
-    handler: ({ last, ids, idx }) => {
-      if (last.includes(MERGE_MARK)) return mergeHandler({ last, idx });
-      return undefined;
-    },
-  });
-  await ctx.analyzer.analyzePending(CH, paras(2));
-  return ctx;
-}
-
-test('mergePoints 成功：独立请求，只有 system 和 user 两条，写入 rolling，用量计入这一章，不进对话历史', async () => {
-  const { analyzer, client, storage } = await mergeSetup(() => ({
-    content: mergeContent([{ point: '合并一', ids: ['p0', 'p999'] }, { point: '合并二', ids: ['p100'] }]),
-  }));
-  const before = structuredClone(storage.map.get(SKEY));
-  const r = await analyzer.mergePoints(CH, {
-    previous: [{ point: '旧整理', ids: ['p0'] }],
-    added: [{ point: '新甲', ids: ['p100'] }, { point: '新乙', ids: ['p0'] }],
-  });
-  assert.deepEqual(r, { ok: true, error: null });
-
-  const call = client.calls[1];
-  assert.equal(call.messages.length, 2);
-  assert.deepEqual(call.messages[0], { role: 'system', content: MERGE_PROMPT });
-  assert.equal(call.messages[1].role, 'user');
-  assert.ok(call.messages[1].content.includes('1. 旧整理（p0）'));
-  assert.ok(call.messages[1].content.includes('2. 新乙（p0）'));
-  assert.equal(call.maxTokens, 6000);
-
-  const session = storage.map.get(SKEY);
-  assert.deepEqual(session.rolling, {
-    points: [{ point: '合并一', ids: ['p0'] }, { point: '合并二', ids: ['p100'] }], // p999 不在输入里，被去掉
-    covered: ['新甲', '新乙'],
-    at: 1700000000000,
-  });
-  assert.deepEqual(session.messages, before.messages, '整理请求不进章节对话历史');
-  assert.equal(session.usage.requests, before.usage.requests + 1);
-  assert.equal(session.usage.promptHit, before.usage.promptHit + 60);
-  assert.deepEqual(Object.keys(session.batches.at(-1)).sort(), ['at', 'chars', 'error', 'kind', 'ms', 'ok', 'paragraphs', 'usage']);
-  assert.equal(session.batches.at(-1).kind, 'merge');
-  assert.equal(session.batches.at(-1).ok, true);
-  assert.deepEqual(session.results, before.results);
-});
-
-test('mergePoints 的 covered：上次整理的 covered 加上这次 added 的文字，去重；基础可以是清单', async () => {
-  let n = 0;
-  const { analyzer, storage } = await mergeSetup(() => ({ content: mergeContent([{ point: `整理${++n}`, ids: ['p0'] }]) }));
-  await analyzer.mergePoints(CH, { previous: [], added: [{ point: '甲', ids: ['p0'] }, { point: '乙', ids: ['p0'] }] });
-  assert.deepEqual(storage.map.get(SKEY).rolling.covered, ['甲', '乙']);
-  await analyzer.mergePoints(CH, { previous: [{ point: '整理1', ids: ['p0'] }], added: [{ point: '丙', ids: ['p0'] }, { point: '乙', ids: ['p0'] }] });
-  assert.deepEqual(storage.map.get(SKEY).rolling.covered, ['甲', '乙', '丙']);
-
-  // 最近一次整理是较新的清单时，covered 在清单的 covered 上累加
-  const session = await analyzer.getSession(CH);
-  session.checklist = { overview: 'o', checklist: [], covered: ['清单覆盖'], chapterEnd: false, at: 1700000000001 };
-  await analyzer.mergePoints(CH, { previous: [], added: [{ point: '丁', ids: ['p0'] }] });
-  assert.deepEqual(storage.map.get(SKEY).rolling.covered, ['清单覆盖', '丁']);
-});
-
-test('mergePoints 失败（接口错误、空内容、非法 json、被截断、没有有效要点）：不改 rolling，记失败日志，不进历史', async () => {
-  const cases = [
-    ['抛异常', () => { throw new ApiError(500, 'boom'); }, '500 boom'],
-    ['空内容', () => ({ content: '  ' }), '返回内容为空'],
-    ['非法 json', () => ({ content: 'not json' }), '返回内容不是合法的 json'],
-    ['被截断', () => ({ content: '{"points":[', finishReason: 'length' }), '输出被截断'],
-    ['没有有效要点', () => ({ content: mergeContent([{ point: '  ', ids: ['p0'] }, null]) }), '返回里没有有效的整理结果'],
-    ['结构不对', () => ({ content: '{"keyPoints":[{"point":"a"}]}' }), '返回里没有有效的整理结果'],
-  ];
-  for (const [name, handler, expected] of cases) {
-    const { analyzer, storage } = await mergeSetup(handler);
-    const session = await analyzer.getSession(CH);
-    session.rolling = { points: [{ point: '原来的', ids: [] }], covered: ['x'], at: 5 };
-    const messagesBefore = structuredClone(session.messages);
-    const r = await analyzer.mergePoints(CH, { previous: [], added: [{ point: '新', ids: ['p0'] }] });
-    assert.equal(r.ok, false, name);
-    assert.ok(r.error.includes(expected), `${name}：${r.error}`);
-    assert.deepEqual(session.rolling, { points: [{ point: '原来的', ids: [] }], covered: ['x'], at: 5 }, name);
-    assert.deepEqual(session.messages, messagesBefore, name);
-    const log = storage.map.get(SKEY).batches.at(-1);
-    assert.equal(log.kind, 'merge', name);
-    assert.equal(log.ok, false, name);
-    assert.ok(log.error.includes(expected), name);
-  }
-});
-
-test('mergePoints：用量照计（重试的空内容也是请求），没有 added 时不发请求，缓存被清掉后不写回', async () => {
-  const { analyzer, client, storage } = await mergeSetup(({ idx }) => (idx === 1 ? { content: '  ' } : { content: mergeContent([{ point: 'a', ids: [] }]) }));
-  const requests = storage.map.get(SKEY).usage.requests;
-  const r = await analyzer.mergePoints(CH, { previous: [], added: [{ point: 'x', ids: ['p0'] }] });
-  assert.equal(r.ok, true); // 空内容重试了一次
-  assert.equal(client.calls.length, 3);
-  assert.equal(storage.map.get(SKEY).usage.requests, requests + 2);
-
-  assert.deepEqual(await analyzer.mergePoints(CH, { previous: [], added: [] }), { ok: false, error: '没有要整理的要点' });
-  assert.deepEqual(await analyzer.mergePoints(CH, {}), { ok: false, error: '没有要整理的要点' });
-  assert.equal(client.calls.length, 3);
-
-  // 请求发出后这一章被清掉：不写回
-  const gate = deferred();
-  const ctx = await mergeSetup(async () => {
-    await gate.promise;
-    return { content: mergeContent([{ point: 'a', ids: [] }]) };
-  });
-  const pending = ctx.analyzer.mergePoints(CH, { previous: [], added: [{ point: 'x', ids: ['p0'] }] });
-  await until(() => ctx.client.calls.length === 2);
-  await ctx.analyzer.clearChapter(CH);
-  gate.resolve();
-  const res = await pending;
-  assert.equal(res.ok, false);
-  assert.ok(!ctx.storage.map.has(SKEY));
-});
-
-test('生成清单：写入 chapterEnd 和 covered；不传参数时 chapterEnd 为 false、covered 为空数组', async () => {
+test('生成清单：写入 covered（去重，只留字符串），不传参数时 covered 为空数组；不再写 chapterEnd，传了也忽略', async () => {
   const handler = ({ last }) =>
     last.includes('要点清单') ? { content: JSON.stringify({ overview: '概要', checklist: [{ point: '要点', paragraphIds: ['p0'] }] }) } : undefined;
   const a = setup({ handler });
@@ -1776,46 +1654,43 @@ test('生成清单：写入 chapterEnd 和 covered；不传参数时 chapterEnd 
     overview: '概要',
     checklist: [{ point: '要点', paragraphIds: ['p0'] }],
     covered: ['甲', '乙'],
-    chapterEnd: true,
     at: 1700000000000,
   });
   assert.equal(a.storage.map.get(SKEY).messages.length, 2, '清单这一轮仍不进历史');
 
   const b = setup({ handler });
   await b.analyzer.generateChecklist(CH, paras(2));
-  assert.equal(b.storage.map.get(SKEY).checklist.chapterEnd, false);
   assert.deepEqual(b.storage.map.get(SKEY).checklist.covered, []);
+  assert.ok(!Object.hasOwn(b.storage.map.get(SKEY).checklist, 'chapterEnd'));
   const c = setup({ handler });
-  await c.analyzer.generateChecklist(CH, paras(2), { chapterEnd: 'yes', covered: 'x' });
-  assert.equal(c.storage.map.get(SKEY).checklist.chapterEnd, false, '只有 true 才算章末');
+  await c.analyzer.generateChecklist(CH, paras(2), { covered: 'x' });
   assert.deepEqual(c.storage.map.get(SKEY).checklist.covered, []);
 });
 
-test('已经有章末清单时，手动重新生成保留 chapterEnd 为 true；原来是手动清单时仍是 false', async () => {
+test('重新生成清单：整个换成新的，旧数据里的 chapterEnd 不再带着', async () => {
   const handler = ({ last }) =>
-    last.includes('要点清单') ? { content: JSON.stringify({ overview: '概要', checklist: [{ point: '要点', paragraphIds: ['p0'] }] }) } : undefined;
+    last.includes('要点清单') ? { content: JSON.stringify({ overview: '新概要', checklist: [{ point: '新要点', paragraphIds: ['p0'] }] }) } : undefined;
   const { analyzer, storage } = setup({ handler });
-  await analyzer.generateChecklist(CH, paras(2), { chapterEnd: true, covered: ['甲'] });
-  await analyzer.generateChecklist(CH, paras(2), { chapterEnd: false, covered: ['甲', '乙'] });
-  let c = storage.map.get(SKEY).checklist;
-  assert.equal(c.chapterEnd, true, '自动章末整理过的章，手动重新生成不能让自动整理再来一次');
-  assert.deepEqual(c.covered, ['甲', '乙']);
-
-  const manual = setup({ handler });
-  await manual.analyzer.generateChecklist(CH, paras(2), { chapterEnd: false });
-  await manual.analyzer.generateChecklist(CH, paras(2), { chapterEnd: false });
-  c = manual.storage.map.get(SKEY).checklist;
-  assert.equal(c.chapterEnd, false);
+  await analyzer.analyzePending(CH, paras(2));
+  const session = await analyzer.getSession(CH);
+  session.checklist = { overview: '旧', checklist: [], covered: ['旧'], chapterEnd: true, at: 1 };
+  assert.deepEqual(await analyzer.generateChecklist(CH, paras(2), { covered: ['甲', '乙'] }), { ok: true, error: null });
+  assert.deepEqual(storage.map.get(SKEY).checklist, {
+    overview: '新概要',
+    checklist: [{ point: '新要点', paragraphIds: ['p0'] }],
+    covered: ['甲', '乙'],
+    at: 1700000000000,
+  });
 });
 
-test('生成清单失败时不写入 chapterEnd 和 covered，原来的清单保持不变', async () => {
+test('生成清单失败时不写入 covered，原来的清单保持不变', async () => {
   const { analyzer, storage } = setup({ handler: ({ last }) => (last.includes('要点清单') ? { content: 'not json' } : undefined) });
   await analyzer.analyzePending(CH, paras(2));
   const session = await analyzer.getSession(CH);
-  session.checklist = { overview: '旧', checklist: [], covered: ['旧'], chapterEnd: false, at: 1 };
-  const r = await analyzer.generateChecklist(CH, paras(2), { chapterEnd: true, covered: ['新'] });
+  session.checklist = { overview: '旧', checklist: [], covered: ['旧'], at: 1 };
+  const r = await analyzer.generateChecklist(CH, paras(2), { covered: ['新'] });
   assert.equal(r.ok, false);
-  assert.deepEqual(storage.map.get(SKEY).checklist, { overview: '旧', checklist: [], covered: ['旧'], chapterEnd: false, at: 1 });
+  assert.deepEqual(storage.map.get(SKEY).checklist, { overview: '旧', checklist: [], covered: ['旧'], at: 1 });
 });
 
 // ---------- 重点句按小节选（sectionTop） ----------

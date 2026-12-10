@@ -80,14 +80,6 @@ export const CONTEXT_HEAD = '后文（只供参考，下一次再分析，这一
 // 已解释过的术语名单的开头。名单随每批变化，所以放在每批的 user 消息里，不能放进 SYSTEM_PROMPT。
 export const KNOWN_TERMS_HEAD = '以下术语前面已经解释过，这一批不要再放进 terms：';
 
-// 中途整理要点用的提示词，单独一次请求，不走章节对话。固定常量，不拼任何变量。
-// 请求用了 json 输出模式，提示词里必须出现"json"这个词，并给出输出示例。
-export const MERGE_PROMPT = `你是读书助理。用户会给你一章书里读者已经读过的要点：上次整理的结果（可能没有），加上之后新记下的要点。每条要点后面括号里是它出自的段落 id，id 里的数字是段落在本章里的位置，数字越小越靠前。
-请把它们整理成这一章到目前为止的要点：意思重复的合并，次要的去掉，最多 5 条，每条不超过 40 个字，按在本章里出现的先后排序。
-每条要点带 ids，是这条要点出自的段落 id 数组，只能取自用户给出的 id。
-输出 json，格式如下：
-{"points":[{"point":"……","ids":["p8426"]}]}`;
-
 const CHECKLIST_MESSAGE =
   '请根据本章目前已发送的全部段落，生成本章要点清单，最多 8 条，不收练习题和评分说明，按要求输出 json：{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}。';
 
@@ -178,19 +170,4 @@ export function buildSectionTopMessage(sections) {
 // 要点清单请求。固定字符串。
 export function buildChecklistMessage() {
   return CHECKLIST_MESSAGE;
-}
-
-// 中途整理的 user 消息。
-//   previous：上次整理的结果 [{ point, ids }]，可以为空。
-//   added：之后新记下的要点 [{ point, ids }]。
-// 每条要点一行，段落 id 放在行末的括号里。行首不能是 [p…]，也不要出现"要点清单"：
-// 前者是批次消息的段落行格式，后者是清单请求的标记，测试里的 mock 和日志都靠它们区分请求类型。
-export function buildMergeMessage({ previous = [], added = [] } = {}) {
-  const line = (kp, i) => {
-    const ids = Array.isArray(kp.ids) ? kp.ids.filter((id) => typeof id === 'string' && id) : [];
-    return `${i + 1}. ${oneLine(kp.point)}（${ids.join('、')}）`;
-  };
-  const prev = (previous || []).length ? previous.map(line).join('\n') : '（没有）';
-  const add = (added || []).map(line).join('\n');
-  return `上次整理的结果：\n${prev}\n\n之后新记下的要点：\n${add}\n\n请按要求输出 json。`;
 }

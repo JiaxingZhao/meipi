@@ -97,20 +97,17 @@ export const ANALYZE = {
   emptyRetries: 1, // content 为空时的重试次数
   maxTerms: 2000, // 一本书的术语缓存最多这么多条，超出时丢弃最旧的
   maxKnownTerms: 50, // 每批的 user 消息里最多列这么多个已解释过的术语
-  mergeThreshold: 8, // 一章里看过的、还没整理的要点攒到这么多条，自动整理一次"到目前为止"
-  checklistMinPoints: 3, // 读到章末时，这一章看过的要点超过这么多条才自动整理全章
   sectionMaxChars: 3000, // 一个小节的正文超过这么多字，就在这之后切开，后面算新的一节（重点句按小节选，见 sections.js）
   maxSectionsPerBatch: 4, // 每次请求（批次或单独的小节重点请求）最多列这么多个已结束的小节，多出的留到下一次
   refillRatio: 0.5, // 当前屏后面已分析的页数降到已加载页数的这个比例及以下时，补齐分析（判断见 src/lib/refill.js）
   contextChars: 800, // 每批后面附的后文最多这么多字，只供模型参考，不分析
 };
 
-// 校验时的截断长度（字符数），以及中途整理结果的条数上限。
+// 校验时的截断长度（字符数），以及各类条数上限。
 export const LIMITS = {
   summary: 80,
   reason: 60,
   keyPoint: 60, // 要点的文字，提示词要求不超过 40 字，这里是宽松的上限
-  mergePoints: 5, // 中途整理最多保留几条，和 prompt.js 里 MERGE_PROMPT 写的"最多 5 条"一致
   sectionTops: 2, // 每个小节最多保留几句重点句，和 prompt.js 里 SYSTEM_PROMPT 写的"最多 2 句"一致
   checklistPoints: 8, // 章节清单最多保留几条，和 prompt.js 里 SYSTEM_PROMPT 写的"最多 8 条"一致
 };

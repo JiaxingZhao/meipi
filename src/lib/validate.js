@@ -276,7 +276,7 @@ export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []
 // exerciseIds：本章 label 为 exercise 的段落 id（数组或 Set），可以不传。练习题不是书里的要点：
 // paragraphIds 先按 knownIds 过滤，过滤后不为空时再去掉练习题段落的 id，去掉后为空的整条丢弃（它只出自练习题）；
 // 模型本来就没给出有效 id 的条目照旧保留，paragraphIds 为空数组。
-// 最多保留 LIMITS.checklistPoints 条，丢弃的无效项不占名额（写法同 validateMerge）。
+// 最多保留 LIMITS.checklistPoints 条，丢弃的无效项不占名额。
 // 返回 { overview, checklist: [{ point, paragraphIds }] }
 export function validateChecklist(value, knownIds, exerciseIds = []) {
   const known = new Set(Array.from(knownIds || []));
@@ -303,23 +303,4 @@ export function validateChecklist(value, knownIds, exerciseIds = []) {
     }
   }
   return { overview, checklist };
-}
-
-// 校验中途整理的返回 { points: [{ point, ids }] }，返回 [{ point, ids }]。
-// point 为空的丢弃，超过 LIMITS.keyPoint 的截断；ids 只保留 knownIds（输入里出现过的段落 id）里的，去重。
-// 没有任何 id 可保留时 ids 为空数组，这条仍然保留：整理结果在"本章"页里整条显示，不需要靠 ids 匹配。
-// 模型多给了的话只留前 LIMITS.mergePoints 条，保证"本章"页一眼看到的条数有上限。
-export function validateMerge(value, knownIds) {
-  const known = new Set(Array.from(knownIds || []));
-  const points = [];
-  if (value && Array.isArray(value.points)) {
-    for (const item of value.points) {
-      if (points.length >= LIMITS.mergePoints) break;
-      if (!item || typeof item !== 'object') continue;
-      const point = pointText(item.point, LIMITS.keyPoint);
-      if (!point) continue;
-      points.push({ point, ids: toIds(item.ids, known) });
-    }
-  }
-  return points;
 }

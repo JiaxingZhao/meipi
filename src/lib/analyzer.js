@@ -32,19 +32,11 @@
 // 存储里的旧数据在下次 persist 时被覆盖。
 
 import { ANALYZE, DEFAULT_SETTINGS, LABEL_IDS, MARK_TYPE_IDS, resultKey, sessionKey, termsKey } from './config.js';
-import { latestSummary, termKey, termsInText } from './points.js';
-import {
-  MERGE_PROMPT,
-  PROMPT_VERSION,
-  SYSTEM_PROMPT,
-  buildBatchMessage,
-  buildChecklistMessage,
-  buildMergeMessage,
-  buildSectionTopMessage,
-} from './prompt.js';
+import { termKey, termsInText } from './points.js';
+import { PROMPT_VERSION, SYSTEM_PROMPT, buildBatchMessage, buildChecklistMessage, buildSectionTopMessage } from './prompt.js';
 import { heldIds } from './refill.js';
 import { readySections } from './sections.js';
-import { parseModelJson, validateBatch, validateChecklist, validateMerge, validateSectionTop } from './validate.js';
+import { parseModelJson, validateBatch, validateChecklist, validateSectionTop } from './validate.js';
 
 function zeroUsage() {
   return { requests: 0, promptHit: 0, promptMiss: 0, completion: 0 };
@@ -61,8 +53,7 @@ export function emptySession({ bookKey, chapterId, bookTitle }) {
     failures: {},
     keyPoints: [], // [{ point, ids }]，ids 是要点出自的段落 id
     terms: [], // 已弃用：术语改存整本书的缓存，这个字段只为兼容旧数据保留
-    checklist: null, // { overview, checklist, covered, chapterEnd, at }
-    rolling: null, // 中途整理的结果 { points, covered, at }
+    checklist: null, // 手动生成的本章清单 { overview, checklist, covered, at }
     batchSeq: 0, // 已成功写入结果的批次数，每次成功的请求加一，结果里的 batch 取自它
     sectionTops: {}, // { 小节id: { picks: [[段落id, 句子编号]], at } }，有记录的小节就是处理过了；picks 是真正标成 3 级的句子
     sectionTopFailures: {}, // { 小节id: 单独的小节重点请求失败的次数 }，达到上限后按"没有重点"记进 sectionTops
@@ -87,7 +78,6 @@ function normalizeSession(stored, base) {
         .map((k) => ({ point: k.point, ids: Array.isArray(k.ids) ? k.ids.filter((id) => typeof id === 'string') : [] }))
     : [];
   s.terms = Array.isArray(s.terms) ? s.terms : [];
-  s.rolling = s.rolling && typeof s.rolling === 'object' ? s.rolling : null;
   // batchSeq 不能小于已有结果里最大的 batch，否则新批次会和旧批次重号，选句时被当成同一批
   let maxBatch = 0;
   for (const r of Object.values(s.results)) {
@@ -165,13 +155,6 @@ export function mergeKeyPoints(list, incoming) {
     }
   }
   return list;
-}
-
-// 整理请求的输入：只留 point 是非空字符串的条目，ids 只留字符串。
-function cleanPoints(list) {
-  return (Array.isArray(list) ? list : [])
-    .filter((k) => k && typeof k.point === 'string' && k.point)
-    .map((k) => ({ point: k.point, ids: Array.isArray(k.ids) ? k.ids.filter((id) => typeof id === 'string' && id) : [] }));
 }
 
 function cleanTexts(list) {
@@ -937,12 +920,10 @@ export function createAnalyzer({
     return flow.promise;
   }
 
-  // 生成本章要点清单。先把还没分析的段落（含最后一段）分析完，再发清单请求。
+  // 生成本章要点清单（只有手动的"生成本章清单"按钮会调用）。先把还没分析的段落（含最后一段）分析完，再发清单请求。
   // 清单这一轮不追加进 session.messages。返回 { ok, error }。
-  //   chapterEnd：true 表示这是读到章末时自动生成的，手动按钮传 false。这一章已经有章末清单时，
-  //     手动重新生成也保留 true，否则自动的章末整理又会再来一次。
   //   covered：生成时这一章读者看过的要点文字（由侧边栏传入），之后记下的要点以它为界。
-  async function generateChecklist(chapterId, paragraphs, { chapterEnd = false, covered = [] } = {}) {
+  async function generateChecklist(chapterId, paragraphs, { covered = [] } = {}) {
     const summary = await analyzePending(chapterId, paragraphs, { includeTrailing: true });
     if (summary.error) return { ok: false, error: summary.error };
     const session = await loadSession(chapterId);
@@ -985,64 +966,11 @@ export function createAnalyzer({
       overview: checked.overview,
       checklist: checked.checklist,
       covered: cleanTexts(covered),
-      chapterEnd: chapterEnd === true || Boolean(session.checklist && session.checklist.chapterEnd === true),
       at: now(),
     };
     pushLog(session, { ...logBase, ok: true, error: null });
     await persist(session);
     onChange(chapterId);
-    return { ok: true, error: null };
-  }
-
-  // 中途整理：把上次整理的结果加上之后新记下的要点，整理成"到目前为止"的要点。
-  // 单独一次请求（system 是 MERGE_PROMPT），不走章节对话，也不追加进 session.messages。
-  // 成功时写入 session.rolling = { points, covered, at }：covered 是上次整理的 covered 加上这次 added 的文字；
-  // 失败时不改 rolling。用量计入这一章，日志的 kind 是 'merge'。返回 { ok, error }。
-  //   previous、added：[{ point, ids }]
-  async function mergePoints(chapterId, { previous = [], added = [] } = {}) {
-    const session = await loadSession(chapterId);
-    const prev = cleanPoints(previous);
-    const add = cleanPoints(added);
-    if (add.length === 0) return { ok: false, error: '没有要整理的要点' };
-
-    const messages = [
-      { role: 'system', content: MERGE_PROMPT },
-      { role: 'user', content: buildMergeMessage({ previous: prev, added: add }) },
-    ];
-    let call;
-    try {
-      call = await callModel(messages);
-    } catch (err) {
-      pushLog(session, { kind: 'merge', ms: 0, paragraphs: 0, chars: 0, usage: usageOf(null), ok: false, error: errorText(err) });
-      await persist(session);
-      return { ok: false, error: errorText(err) };
-    }
-    if (isStale(session)) return { ok: false, error: '本章缓存已被清除' };
-    countUsage(session, call);
-
-    const logBase = { kind: 'merge', ms: call.ms, paragraphs: 0, chars: 0, usage: call.usage };
-    let error = null;
-    let points = [];
-    if (call.resp.finishReason === 'length') error = '输出被截断（finish_reason=length）';
-    else if (!call.parsed.ok) error = call.parsed.error === 'empty' ? '返回内容为空' : '返回内容不是合法的 json';
-    else {
-      points = validateMerge(call.parsed.value, [...prev, ...add].flatMap((k) => k.ids));
-      if (points.length === 0) error = '返回里没有有效的整理结果';
-    }
-    if (error) {
-      pushLog(session, { ...logBase, ok: false, error });
-      await persist(session);
-      return { ok: false, error };
-    }
-    // covered 的基础是写入时最近一次整理（rolling 或清单）的 covered，而不是发请求时的：等待期间可能有手动生成的清单
-    const last = latestSummary(session);
-    session.rolling = {
-      points,
-      covered: cleanTexts([...(last ? last.covered : []), ...add.map((k) => k.point)]),
-      at: now(),
-    };
-    pushLog(session, { ...logBase, ok: true, error: null });
-    await persist(session);
     return { ok: true, error: null };
   }
 
@@ -1066,7 +994,6 @@ export function createAnalyzer({
     bookTitle,
     analyzePending,
     generateChecklist,
-    mergePoints,
     clearChapter,
     terms: () => (termsCache ? termsCache.items : []), // 同步，整本书已解释的术语；还没读进内存时是空数组
     loadTerms, // 异步，把术语缓存读进内存

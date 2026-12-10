@@ -8,9 +8,7 @@ import {
   BATCH_TAIL,
   buildBatchMessage,
   buildChecklistMessage,
-  buildMergeMessage,
   buildSectionTopMessage,
-  MERGE_PROMPT,
   KNOWN_TERMS_HEAD,
   SECTIONS_HEAD,
   CONTEXT_HEAD,
@@ -491,51 +489,6 @@ test('SYSTEM_PROMPT 里没有已解释术语的名单，名单只在 user 消息
   assert.ok(!SYSTEM_PROMPT.includes('已经解释过，这一批'));
   const withTerms = buildBatchMessage({ bookTitle: 'x', chapterId: 'c', paragraphs, knownTerms: ['甲'] });
   assert.ok(withTerms.includes(KNOWN_TERMS_HEAD));
-});
-
-test('MERGE_PROMPT 是固定常量，不含变量，明确要求 json 并给出示例', () => {
-  assert.equal(typeof MERGE_PROMPT, 'string');
-  assert.equal(promptModule.MERGE_PROMPT, MERGE_PROMPT);
-  assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(MERGE_PROMPT));
-  // json 输出模式要求提示词里出现 json 这个词
-  assert.ok(MERGE_PROMPT.includes('输出 json'));
-  const line = MERGE_PROMPT.split('\n').find((l) => l.startsWith('{"points"'));
-  assert.ok(line, '找得到示例行');
-  assert.deepEqual(JSON.parse(line), { points: [{ point: '……', ids: ['p8426'] }] });
-  assert.ok(MERGE_PROMPT.includes('最多 5 条'));
-  assert.ok(MERGE_PROMPT.includes('不超过 40 个字'));
-  assert.ok(MERGE_PROMPT.includes('只能取自用户给出的 id'));
-});
-
-test('buildMergeMessage：上次整理的结果和新记下的要点各一段，每条一行，id 放在括号里', () => {
-  const msg = buildMergeMessage({
-    previous: [{ point: '旧一', ids: ['p10', 'p20'] }, { point: '旧二', ids: [] }],
-    added: [{ point: '新一', ids: ['p300'] }, { point: '新二\n换行', ids: ['p400', 'p500'] }],
-  });
-  assert.equal(
-    msg,
-    [
-      '上次整理的结果：',
-      '1. 旧一（p10、p20）',
-      '2. 旧二（）',
-      '',
-      '之后新记下的要点：',
-      '1. 新一（p300）',
-      '2. 新二 换行（p400、p500）',
-      '',
-      '请按要求输出 json。',
-    ].join('\n'),
-  );
-});
-
-test('buildMergeMessage：没有上次整理时写"没有"；消息里没有行首的 [p…] 和"要点清单"，不会被当成批次或清单请求', () => {
-  const msg = buildMergeMessage({ previous: [], added: [{ point: '新', ids: ['p1'] }] });
-  assert.ok(msg.startsWith('上次整理的结果：\n（没有）\n'));
-  assert.ok(!/^\[p\d+\]/m.test(msg));
-  assert.ok(!msg.includes('要点清单'));
-  assert.ok(msg.includes('json'));
-  // 缺省参数不报错
-  assert.ok(buildMergeMessage().includes('（没有）'));
 });
 
 // ---------- 小节名单（sections）和单独的小节重点请求 ----------
