@@ -449,7 +449,8 @@ async function consolidateChapter(book, ch, isCurrent) {
     state.consolidating.delete(lock);
     scheduleRender();
   }
-  scheduleConsolidate(); // 请求期间可能又攒了新的要点，或者翻到了章末
+  // 这里不再调用 scheduleConsolidate：只在位置更新和 runAnalyze 完成之后检查。
+  // 请求期间攒下的要点，由下一次翻页或下一次分析完成时的检查接上。
 }
 
 // ---------- 调度 ----------
