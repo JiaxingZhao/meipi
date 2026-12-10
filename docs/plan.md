@@ -1185,7 +1185,7 @@ points.js 的纯函数（单元 1）：
 
 - `normalizeStaticPages(raw)`：只保留合法的项（cid 是非空字符串且不超过 200 字，pageNum 是正整数，startOffset 是非负有限数，endOffset 是有限数且等于 -1 或不小于 startOffset），每项只复制这四个字段，保持顺序；不是数组或超过 20000 项时整张表无效，返回空数组。
 - `staticPagesByChapter(pages)`：按 cid 分成 Map，章内保持表里的顺序。
-- `staticPageIndex(chapterPages, offset)`：照抄阅读器的规则，返回这一章的项里的下标，找不到返回 -1。
+- `staticPageIndex(chapterPages, offset)`：返回 offset 处那个字在这一章的项里的下标，找不到返回 -1。规则是第一个满足"endOffset 为 -1，或 offset 小于 endOffset"的项，和阅读器差一个等号：阅读器查的是当前一屏的结束偏移，那个偏移不属于这一屏（接口返回的上一页 end_offset 等于下一页的 begin_offset），用"不大于"是对的；这里查的是一个字的位置，一页的 endOffset 正好是下一页第一个字，用"不大于"会把恰好从页首开始的段落算到前一页，而页界落在段首很常见（初审改）。
 - `staticLocations(chapterPages, paragraphs)`：返回 Map(段落 id -> { page, para })。page 是表里那一项的 pageNum；para 是这一页上第几段：从前面的页延续到这一页的段落占第 1 位，这一页上起始偏移落在本页的段落按起始偏移依次排在后面，和 v0.10 的数法一致。标题不计数也没有位置，段首没加载全的段落计数但自己没有位置，起始偏移不是有限数或查不到页的段落跳过。段首没加载全、起点又落在另一个段落范围里的段落，是那个段落的后半截，不重复计数（侧边栏重开后，前面分析过的段落按结果里的起点补进来，新分段里它在第一个加载的页上的那一截会成为一个独立的半截段落，不去重的话页内序号会多算一位）。
 - 出处的悬停说明：新增 `pointFirstLocation`（取和 `pointRef` 同一处的位置）和 `locationHint`（"全书第 212 页的第 2 段，可在阅读器页脚的页码处输入 212 跳转"）。`pointRef` 的结果不变，内部把"去重排序"拆成了可复用的小函数。
 - 删掉 `paragraphLocations`（侧边栏和 analyzer 都不再用）。

@@ -147,13 +147,18 @@ export function staticPagesByChapter(pages) {
   return out;
 }
 
-// 一个章内偏移落在这一章的第几项（chapterPages 的下标），找不到或 offset 不是有限数返回 -1。
-// 规则照抄阅读器自己把位置换成页码的写法：依次看每一项，第一个满足"endOffset 为 -1 或 offset 不大于 endOffset"的就是。
+// offset 处的那个字在这一章的第几项（chapterPages 的下标），找不到或 offset 不是有限数返回 -1。
+// 依次看每一项，第一个满足"endOffset 为 -1 或 offset 小于 endOffset"的就是。
+// 和阅读器的写法差一个等号：阅读器用"offset 不大于 endOffset"，但它查的是当前一屏的结束偏移，那个偏移本身不属于这一屏
+// （接口返回的上一页 end_offset 等于下一页的 begin_offset），所以等号对它是对的。这里查的是一个字的位置（段落的起点、
+// 段落最后一个字），一页的 endOffset 正好是下一页第一个字的位置，用等号会把恰好从页首开始的段落算到前一页；
+// 页界落在段首很常见。endOffset 如果是这一页最后一个字的位置（另一种可能的约定），用小于号只在
+// "一个段落的第一个字正好是这一页最后一个字"时差一页，几乎不会发生。
 export function staticPageIndex(chapterPages, offset) {
   if (!Array.isArray(chapterPages) || !Number.isFinite(offset)) return -1;
   for (let i = 0; i < chapterPages.length; i++) {
     const it = chapterPages[i];
-    if (it && (it.endOffset === -1 || offset <= it.endOffset)) return i;
+    if (it && (it.endOffset === -1 || offset < it.endOffset)) return i;
   }
   return -1;
 }

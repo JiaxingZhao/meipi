@@ -233,12 +233,13 @@ test('staticPagesByChapter：两章混在一张表里时按 cid 分开，每章�
   }
 });
 
-test('staticPageIndex：照阅读器的规则，第一个 endOffset 为 -1 或 offset 不大于 endOffset 的项', () => {
-  const ch = [sp(CH3, 211, 0, 499), sp(CH3, 212, 500, 999), sp(CH3, 213, 1000, -1)];
+test('staticPageIndex：第一个 endOffset 为 -1 或 offset 小于 endOffset 的项', () => {
+  // 上一页的 endOffset 等于下一页的 startOffset（和接口返回的页一样）
+  const ch = [sp(CH3, 211, 0, 500), sp(CH3, 212, 500, 1000), sp(CH3, 213, 1000, -1)];
   assert.equal(staticPageIndex(ch, 0), 0);
   assert.equal(staticPageIndex(ch, 250), 0);
-  // offset 正好等于 endOffset，属于这一页
   assert.equal(staticPageIndex(ch, 499), 0);
+  // offset 正好等于 endOffset：这个字是下一页的第一个字，属于下一页（阅读器查一屏结束偏移时用的"不大于"在这里不适用）
   assert.equal(staticPageIndex(ch, 500), 1);
   assert.equal(staticPageIndex(ch, 999), 1);
   // 最后一页 endOffset 为 -1，后面所有偏移都落在它上面
@@ -249,7 +250,7 @@ test('staticPageIndex：照阅读器的规则，第一个 endOffset 为 -1 或 o
 });
 
 test('staticPageIndex：找不到或输入不合法时返回 -1', () => {
-  const noTail = [sp(CH3, 1, 0, 99), sp(CH3, 2, 100, 199)];
+  const noTail = [sp(CH3, 1, 0, 100), sp(CH3, 2, 100, 200)];
   assert.equal(staticPageIndex(noTail, 200), -1);
   assert.equal(staticPageIndex(noTail, 199), 1);
   assert.equal(staticPageIndex([], 5), -1);
@@ -260,7 +261,7 @@ test('staticPageIndex：找不到或输入不合法时返回 -1', () => {
 });
 
 test('staticLocations：同一页多段按起始偏移排序，页码取页码表里的 pageNum', () => {
-  const ch = [sp(CH3, 211, 0, 499), sp(CH3, 212, 500, 999), sp(CH3, 213, 1000, -1)];
+  const ch = [sp(CH3, 211, 0, 500), sp(CH3, 212, 500, 1000), sp(CH3, 213, 1000, -1)];
   const locs = staticLocations(ch, [
     sPara(0, 100),
     sPara(100, 300),
@@ -279,7 +280,7 @@ test('staticLocations：同一页多段按起始偏移排序，页码取页码�
 });
 
 test('staticLocations：跨页的段落在起始页算位置，在下一页占第 1 位，新开始的第一段是第 2 段', () => {
-  const ch = [sp(CH3, 211, 0, 499), sp(CH3, 212, 500, 999), sp(CH3, 213, 1000, -1)];
+  const ch = [sp(CH3, 211, 0, 500), sp(CH3, 212, 500, 1000), sp(CH3, 213, 1000, -1)];
   const locs = staticLocations(ch, [
     sPara(0, 100),
     sPara(100, 700), // 从 211 页跨到 212 页
@@ -294,7 +295,7 @@ test('staticLocations：跨页的段落在起始页算位置，在下一页占�
 });
 
 test('staticLocations：一个段落跨三页时中间那页只有它，下一个段落是那页的第 2 段；end 正好在页边界不算延续', () => {
-  const ch = [sp(CH3, 1, 0, 499), sp(CH3, 2, 500, 999), sp(CH3, 3, 1000, -1)];
+  const ch = [sp(CH3, 1, 0, 500), sp(CH3, 2, 500, 1000), sp(CH3, 3, 1000, -1)];
   const locs = staticLocations(ch, [
     sPara(0, 1200), // 跨三页
     sPara(1200, 1300),
@@ -312,7 +313,7 @@ test('staticLocations：一个段落跨三页时中间那页只有它，下一�
 });
 
 test('staticLocations：标题不计数也没有位置', () => {
-  const ch = [sp(CH3, 7, 0, 499), sp(CH3, 8, 500, -1)];
+  const ch = [sp(CH3, 7, 0, 500), sp(CH3, 8, 500, -1)];
   const locs = staticLocations(ch, [
     sPara(0, 50, { heading: true }),
     sPara(50, 200),
@@ -326,7 +327,7 @@ test('staticLocations：标题不计数也没有位置', () => {
 });
 
 test('staticLocations：段首没加载全的段落计数但自己没有位置', () => {
-  const ch = [sp(CH3, 7, 0, 499), sp(CH3, 8, 500, -1)];
+  const ch = [sp(CH3, 7, 0, 500), sp(CH3, 8, 500, -1)];
   const locs = staticLocations(ch, [
     sPara(10, 120, { partial: true }), // 第一个加载的页顶部，段首没加载全
     sPara(120, 300),
@@ -344,7 +345,7 @@ test('staticLocations：段首没加载全的段落计数但自己没有位置',
 });
 
 test('staticLocations：段首没加载全的段落起点落在另一个段落里时，是那个段落的后半截，不重复计数', () => {
-  const ch = [sp(CH3, 7, 0, 499), sp(CH3, 8, 500, -1)];
+  const ch = [sp(CH3, 7, 0, 500), sp(CH3, 8, 500, -1)];
   // 侧边栏重开：第 7 页的段落按分析结果里的起点和终点补进来（p300 跨到第 8 页），
   // 新分段里第 8 页顶部的那一截成了独立的、段首没加载全的段落 p500
   const locs = staticLocations(ch, [
@@ -370,7 +371,7 @@ test('staticLocations：段首没加载全的段落起点落在另一个段落�
 });
 
 test('staticLocations：start 不是有限数或查不到页的段落被跳过，不影响别的段落的序号', () => {
-  const ch = [sp(CH3, 1, 0, 99), sp(CH3, 2, 100, 199)]; // 最后一页的 endOffset 不是 -1，200 以后查不到页
+  const ch = [sp(CH3, 1, 0, 100), sp(CH3, 2, 100, 200)]; // 最后一页的 endOffset 不是 -1，200 以后查不到页
   const locs = staticLocations(ch, [
     { id: 'pa', start: NaN, end: 50, heading: false, partial: false },
     { id: 'pb', start: undefined, end: 50, heading: false, partial: false },
@@ -403,8 +404,8 @@ test('staticLocations：chapterPages 为空或输入不合法时返回空 Map', 
 
 test('staticLocations：两章混在一张表里，按 cid 分开后各用各的页码，页内序号互不影响', () => {
   const by = staticPagesByChapter([
-    sp(CH3, 10, 0, 499),
-    sp(CH4, 40, 0, 99),
+    sp(CH3, 10, 0, 500),
+    sp(CH4, 40, 0, 100),
     sp(CH3, 11, 500, -1),
     sp(CH4, 41, 100, -1),
   ]);
@@ -432,8 +433,8 @@ test('staticLocations：用 segmentChapter 的真实输出，页内序号与版�
   });
   const { paragraphs } = segmentChapter([p1, p2]);
   assert.equal(paragraphs.length, 4);
-  // 阅读器的页码表：这两页分别是全书第 7、8 页，最后一页的 endOffset 是 -1
-  const table = [sp(p1.chapterId, 7, p1.beginOffset, p1.endOffset - 1), sp(p1.chapterId, 8, p2.beginOffset, -1)];
+  // 阅读器的页码表：这两页分别是全书第 7、8 页，第 7 页的 endOffset 等于第 8 页的起点（和接口返回的页一样），最后一页的 endOffset 是 -1
+  const table = [sp(p1.chapterId, 7, p1.beginOffset, p1.endOffset), sp(p1.chapterId, 8, p2.beginOffset, -1)];
   const locs = staticLocations(
     table,
     paragraphs.map((p) => ({ id: p.id, start: p.start, end: p.end, heading: p.kind === 'heading', partial: p.partialStart })),
