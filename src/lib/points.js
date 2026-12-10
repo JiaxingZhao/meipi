@@ -1,0 +1,234 @@
+// 要点、术语和自动整理相关的纯函数，侧边栏和 analyzer 共用，全部可以在 node 里单测。
+// 不碰 DOM、不碰 chrome，也不依赖时间。
+//
+// 几个约定：
+// 页 id 的格式是 <章节id>-<起始偏移>-<页底像素>（见 config.js 的 PAGE_ID_RE），
+// 同一章里按起始偏移排序就是阅读顺序，章节之间按章节 id 里的数字排序。
+// 段落 id 是 'p' + 章内字节偏移，不同章之间会重复，所以凡是跨章的地方都要带上章节 id。
+// 要点是 { point, ids }，ids 是要点出自的段落 id。
+
+import { PAGE_ID_RE } from './config.js';
+
+// 从页 id 解析出 { section, begin, bottom }：章节 id、起始偏移、页底像素。解析不了返回 null。
+export function pageOrder(pageId) {
+  const m = PAGE_ID_RE.exec(typeof pageId === 'string' ? pageId : '');
+  if (!m) return null;
+  return { section: m[1], begin: Number(m[2]), bottom: Number(m[3]) };
+}
+
+// 章节 id 里的第一段数字，用来给章节排序，如 Section0012.xhtml 得到 12。没有数字返回 null。
+export function chapterOrder(chapterId) {
+  const m = /\d+/.exec(typeof chapterId === 'string' ? chapterId : '');
+  return m ? Number(m[0]) : null;
+}
+
+// 章节比较：两边都有数字且不同时按数字，否则按字符串。
+export function compareChapters(a, b) {
+  const oa = chapterOrder(a);
+  const ob = chapterOrder(b);
+  if (oa !== null && ob !== null && oa !== ob) return oa - ob;
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+// 把页 id 按书序排好（先章节，再起始偏移，再页底像素），解析不了的丢掉，去重。
+function sortPages(pageIds) {
+  const seen = new Set();
+  const rows = [];
+  for (const id of pageIds) {
+    if (seen.has(id)) continue;
+    const o = pageOrder(id);
+    if (!o) continue;
+    seen.add(id);
+    rows.push({ id, o });
+  }
+  rows.sort(
+    (x, y) => compareChapters(x.o.section, y.o.section) || x.o.begin - y.o.begin || x.o.bottom - y.o.bottom,
+  );
+  return rows.map((r) => r.id);
+}
+
+function toSet(value) {
+  return value instanceof Set ? value : new Set(value || []);
+}
+
+// 屏的范围，返回参与的页 id 列表（按书序）。
+//   scope：'screen' 只取当前可见页；'screen2' 取当前可见页，加上它们前面紧挨着的、数量相同的页。
+//     别的取值（包括 'chapter'）这里不处理，返回空数组。
+//   visiblePageIds：当前可见页。
+//   pagesByChapter：Map(章节id -> 页 id 数组)，只含已经加载的页。
+// screen2 可以跨到上一章的末尾；前面没有页（第一屏，或可见页还没加载进来）时只返回可见页。
+export function screenScope(scope, visiblePageIds, pagesByChapter) {
+  if (scope !== 'screen' && scope !== 'screen2') return [];
+  const visible = sortPages(visiblePageIds || []);
+  if (scope === 'screen' || visible.length === 0) return visible;
+  const loaded = [];
+  if (pagesByChapter) for (const ids of pagesByChapter.values()) loaded.push(...ids);
+  const all = sortPages(loaded);
+  const first = all.indexOf(visible[0]);
+  if (first <= 0) return visible;
+  return [...all.slice(Math.max(0, first - visible.length), first), ...visible];
+}
+
+// 取 pageIds 与集合有交集的段落（标题段落也算，调用方按 kind 再筛）。
+export function paragraphsOnPages(paragraphs, pageIdSet) {
+  const set = toSet(pageIdSet);
+  return (paragraphs || []).filter((p) => p && Array.isArray(p.pageIds) && p.pageIds.some((id) => set.has(id)));
+}
+
+// 取 ids 与集合有交集的要点，按 ids 里最小的段落位置排序（位置相同或没有位置的保持原来的先后）。
+//   starts：段落 id -> 段落起始偏移，Map 或普通对象，由调用方传入。
+export function pointsForParagraphs(keyPoints, idSet, starts) {
+  const set = toSet(idSet);
+  const startOf = (id) => {
+    let v;
+    if (starts instanceof Map) v = starts.get(id);
+    else if (starts && typeof starts === 'object' && Object.hasOwn(starts, id)) v = starts[id];
+    return Number.isFinite(v) ? v : null;
+  };
+  const rows = [];
+  (keyPoints || []).forEach((kp, index) => {
+    if (!kp || typeof kp.point !== 'string' || !Array.isArray(kp.ids)) return;
+    if (!kp.ids.some((id) => set.has(id))) return;
+    let pos = Infinity;
+    for (const id of kp.ids) {
+      const s = startOf(id);
+      if (s !== null && s < pos) pos = s;
+    }
+    rows.push({ kp, pos, index });
+  });
+  rows.sort((a, b) => (a.pos === b.pos ? a.index - b.index : a.pos - b.pos));
+  return rows.map((r) => r.kp);
+}
+
+// ---------- 术语 ----------
+
+// 末尾的括号部分（全角或半角），如"贝叶斯定理（Bayes' theorem）"里的括号。
+const TRAILING_PAREN_RE = /\s*[（(][^（）()]*[）)]\s*$/;
+
+// 只把 ASCII 大写字母转成小写，其他字符不动。
+function lowerAscii(text) {
+  return text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+// 术语的匹配键：去掉末尾括号部分，ASCII 字母不区分大小写。去掉括号后为空时用原词。
+export function termKey(term) {
+  const t = typeof term === 'string' ? term.trim() : '';
+  const stripped = t.replace(TRAILING_PAREN_RE, '').trim();
+  return lowerAscii(stripped || t);
+}
+
+// 返回匹配键出现在 text 里的术语，保持传入的先后。terms 的每一项至少有 term 字段。
+export function termsInText(terms, text) {
+  const hay = lowerAscii(String(text ?? ''));
+  if (!hay) return [];
+  const out = [];
+  for (const t of terms || []) {
+    if (!t) continue;
+    const key = termKey(t.term);
+    if (key && hay.includes(key)) out.push(t);
+  }
+  return out;
+}
+
+// ---------- 章末判断 ----------
+
+// 判断某一章是不是已经读到结尾。下面任一条成立就返回 true：
+//   1. 可见页里有这一章已知的最后一页，并且已加载的页里有更靠后的章节的页
+//   2. 可见页里同时有这一章和更靠后章节的页
+//   3. prevChapterId 就是这一章，并且当前所在的章节（第一个可见页所属的章）在它之后
+// 第 1 条依赖阅读器怎么预加载，没有在浏览器里验证过，可能触发得偏早。
+export function chapterEnded({ chapterId, visiblePageIds, pagesByChapter, prevChapterId }) {
+  if (!chapterId) return false;
+  const visible = (visiblePageIds || []).map((id) => ({ id, o: pageOrder(id) })).filter((v) => v.o);
+  const isLater = (section) => compareChapters(section, chapterId) > 0;
+
+  const showsLater = visible.some((v) => isLater(v.o.section));
+  if (showsLater && visible.some((v) => v.o.section === chapterId)) return true;
+  if (prevChapterId === chapterId && visible.length > 0 && isLater(visible[0].o.section)) return true;
+
+  if (pagesByChapter) {
+    const own = sortPages(pagesByChapter.get(chapterId) || []);
+    const last = own.length ? own[own.length - 1] : null;
+    if (last && visible.some((v) => v.id === last)) {
+      for (const [ch, ids] of pagesByChapter) {
+        if (isLater(ch) && ids && ids.length > 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// ---------- 最近一次整理 ----------
+
+// session.rolling 和 session.checklist 里 at 较新的那个（时间相同取清单），统一成
+//   { kind: 'rolling' | 'checklist', points: [{ point, ids }], covered, chapterEnd, overview, at }
+// 两个都没有时返回 null。covered 是这次整理已经覆盖的要点文字。
+export function latestSummary(session) {
+  const s = session || {};
+  const strings = (list) => (Array.isArray(list) ? list.filter((x) => typeof x === 'string') : []);
+  const roll = s.rolling && typeof s.rolling === 'object' ? s.rolling : null;
+  const list = s.checklist && typeof s.checklist === 'object' ? s.checklist : null;
+  const rollAt = roll && Number.isFinite(roll.at) ? roll.at : -Infinity;
+  const listAt = list && Number.isFinite(list.at) ? list.at : -Infinity;
+  if (list && listAt >= rollAt) {
+    const items = Array.isArray(list.checklist) ? list.checklist : [];
+    return {
+      kind: 'checklist',
+      points: items
+        .filter((it) => it && typeof it.point === 'string')
+        .map((it) => ({ point: it.point, ids: strings(it.paragraphIds) })),
+      covered: strings(list.covered),
+      chapterEnd: list.chapterEnd === true,
+      overview: typeof list.overview === 'string' ? list.overview : '',
+      at: list.at,
+    };
+  }
+  if (roll) {
+    const items = Array.isArray(roll.points) ? roll.points : [];
+    return {
+      kind: 'rolling',
+      points: items.filter((it) => it && typeof it.point === 'string').map((it) => ({ point: it.point, ids: strings(it.ids) })),
+      covered: strings(roll.covered),
+      chapterEnd: false,
+      overview: '',
+      at: roll.at,
+    };
+  }
+  return null;
+}
+
+// 看过的要点里，文字不在最近一次整理的 covered 里的那些。summary 为 null 时全部返回。
+export function uncoveredPoints(seenPoints, summary) {
+  const list = seenPoints || [];
+  if (!summary) return [...list];
+  const covered = new Set(summary.covered || []);
+  return list.filter((p) => !covered.has(p.point));
+}
+
+// ---------- 整理触发 ----------
+
+// 判断某一章现在要不要自动整理，返回 'end'（章末整理）、'merge'（中途整理）或 null。
+//   checklist：这一章的 session.checklist，没有为 null。已经有章末清单（chapterEnd 为 true）就不再整理。
+//   ended：chapterEnded 的结果。
+//   isCurrent：这一章是不是当前所在的章，中途整理只对当前章做。
+//   seenCount：这一章看过的要点数；uncoveredCount：其中还没被最近一次整理覆盖的数。
+//   endFailed：这一章的章末整理失败过，失败后不自动重试，等用户手动点按钮。
+//   mergeFailedAt：上次中途整理失败时 uncovered 的数量（没失败过为 null），数量增加之后才再试。
+//   minPoints：章末整理要求看过的要点数超过它；mergeThreshold：中途整理要求没覆盖的要点数达到它。
+export function nextConsolidation({
+  checklist,
+  ended,
+  isCurrent,
+  seenCount,
+  uncoveredCount,
+  endFailed = false,
+  mergeFailedAt = null,
+  minPoints,
+  mergeThreshold,
+}) {
+  if (checklist && checklist.chapterEnd === true) return null;
+  if (ended && !endFailed && seenCount > minPoints) return 'end';
+  if (isCurrent && uncoveredCount >= mergeThreshold && (mergeFailedAt == null || uncoveredCount > mergeFailedAt)) return 'merge';
+  return null;
+}

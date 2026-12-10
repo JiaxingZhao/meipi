@@ -1,0 +1,336 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  pageOrder,
+  chapterOrder,
+  compareChapters,
+  screenScope,
+  paragraphsOnPages,
+  pointsForParagraphs,
+  termKey,
+  termsInText,
+  chapterEnded,
+  latestSummary,
+  uncoveredPoints,
+  nextConsolidation,
+} from '../src/lib/points.js';
+
+const CH3 = 'Section0003.xhtml';
+const CH4 = 'Section0004.xhtml';
+const CH10 = 'Section0010.xhtml';
+
+// 页 id：<章节id>-<起始偏移>-<页底像素>
+const pg = (ch, begin, bottom = 1000) => `${ch}-${begin}-${bottom}`;
+const map = (obj) => new Map(Object.entries(obj));
+
+test('pageOrder：解析章节、起始偏移、页底，解析不了返回 null', () => {
+  assert.deepEqual(pageOrder(pg(CH3, 120, 2000)), { section: CH3, begin: 120, bottom: 2000 });
+  assert.deepEqual(pageOrder('Text/ch1.html-0-900'), { section: 'Text/ch1.html', begin: 0, bottom: 900 });
+  for (const bad of ['', 'abc', 'Section1.xhtml-1', 'Section1.xhtml-a-b', null, undefined, 5, {}]) {
+    assert.equal(pageOrder(bad), null, String(bad));
+  }
+});
+
+test('chapterOrder 与 compareChapters：按数字而不是字典序排章节', () => {
+  assert.equal(chapterOrder(CH10), 10);
+  assert.equal(chapterOrder('Section3.xhtml'), 3);
+  assert.equal(chapterOrder('cover.xhtml'), null);
+  assert.equal(chapterOrder(null), null);
+  assert.ok(compareChapters(CH3, CH10) < 0);
+  // 不补零时字典序里 10 排在 3 前面，必须按数字比
+  assert.ok(compareChapters('Section3.xhtml', 'Section10.xhtml') < 0);
+  assert.ok(compareChapters('Section10.xhtml', 'Section3.xhtml') > 0);
+  assert.equal(compareChapters(CH3, CH3), 0);
+  // 没有数字时退回字符串比较，且不报错
+  assert.ok(compareChapters('a.xhtml', 'b.xhtml') < 0);
+  assert.ok(compareChapters('cover.xhtml', 'Section1.xhtml') !== 0);
+  // 数字相同、字符串不同时仍然能分出先后
+  assert.notEqual(compareChapters('Section3.xhtml', 'Section03.xhtml'), 0);
+});
+
+test('screenScope screen：只取可见页，按书序，丢掉解析不了的和重复的', () => {
+  const visible = [pg(CH3, 500), pg(CH3, 100), 'bad-id', pg(CH3, 500)];
+  assert.deepEqual(screenScope('screen', visible, new Map()), [pg(CH3, 100), pg(CH3, 500)]);
+  assert.deepEqual(screenScope('screen', [], new Map()), []);
+  assert.deepEqual(screenScope('screen', undefined, undefined), []);
+});
+
+test('screenScope screen2：可见页加上前面紧挨着的、数量相同的页', () => {
+  const pages = map({ [CH3]: [pg(CH3, 0), pg(CH3, 100), pg(CH3, 200), pg(CH3, 300), pg(CH3, 400)] });
+  // 单页：加上前一页
+  assert.deepEqual(screenScope('screen2', [pg(CH3, 300)], pages), [pg(CH3, 200), pg(CH3, 300)]);
+  // 双页并排：加上前面两页
+  assert.deepEqual(screenScope('screen2', [pg(CH3, 300), pg(CH3, 400)], pages), [
+    pg(CH3, 100),
+    pg(CH3, 200),
+    pg(CH3, 300),
+    pg(CH3, 400),
+  ]);
+  // 前面的页不够时有多少取多少
+  assert.deepEqual(screenScope('screen2', [pg(CH3, 100), pg(CH3, 200)], pages), [pg(CH3, 0), pg(CH3, 100), pg(CH3, 200)]);
+});
+
+test('screenScope screen2：第一页没有上一屏；可见页还没加载进来时只返回可见页', () => {
+  const pages = map({ [CH3]: [pg(CH3, 0), pg(CH3, 100)] });
+  assert.deepEqual(screenScope('screen2', [pg(CH3, 0)], pages), [pg(CH3, 0)]);
+  assert.deepEqual(screenScope('screen2', [pg(CH3, 999)], pages), [pg(CH3, 999)]);
+  assert.deepEqual(screenScope('screen2', [pg(CH3, 100)], new Map()), [pg(CH3, 100)]);
+  assert.deepEqual(screenScope('screen2', [pg(CH3, 100)], undefined), [pg(CH3, 100)]);
+  assert.deepEqual(screenScope('screen2', [], pages), []);
+});
+
+test('screenScope screen2：可以跨到上一章的末尾，章节按数字排序', () => {
+  const pages = map({
+    [CH10]: [pg(CH10, 0), pg(CH10, 100)],
+    [CH3]: [pg(CH3, 0), pg(CH3, 100), pg(CH3, 200)],
+  });
+  // 第 10 章的第一页：上一屏是第 3 章的最后一页（Map 的插入顺序是 10 在前，不能依赖它）
+  assert.deepEqual(screenScope('screen2', [pg(CH10, 0)], pages), [pg(CH3, 200), pg(CH10, 0)]);
+  // 双页横跨两章：可见页是第 3 章末页和第 10 章首页，前面再取两页
+  assert.deepEqual(screenScope('screen2', [pg(CH3, 200), pg(CH10, 0)], pages), [
+    pg(CH3, 0),
+    pg(CH3, 100),
+    pg(CH3, 200),
+    pg(CH10, 0),
+  ]);
+});
+
+test('screenScope：chapter 和未知的范围不在这里处理，返回空数组', () => {
+  const pages = map({ [CH3]: [pg(CH3, 0)] });
+  assert.deepEqual(screenScope('chapter', [pg(CH3, 0)], pages), []);
+  assert.deepEqual(screenScope('bogus', [pg(CH3, 0)], pages), []);
+  assert.deepEqual(screenScope(undefined, [pg(CH3, 0)], pages), []);
+});
+
+test('paragraphsOnPages：pageIds 与集合有交集的段落，跨页段落两边都算', () => {
+  const ps = [
+    { id: 'p0', pageIds: ['a'] },
+    { id: 'p10', pageIds: ['a', 'b'] },
+    { id: 'p20', pageIds: ['b'] },
+    { id: 'p30', kind: 'heading', pageIds: ['c'] },
+    { id: 'p40' },
+    null,
+  ];
+  assert.deepEqual(paragraphsOnPages(ps, new Set(['b'])).map((p) => p.id), ['p10', 'p20']);
+  assert.deepEqual(paragraphsOnPages(ps, ['a', 'c']).map((p) => p.id), ['p0', 'p10', 'p30']);
+  assert.deepEqual(paragraphsOnPages(ps, new Set()), []);
+  assert.deepEqual(paragraphsOnPages(null, new Set(['a'])), []);
+});
+
+test('pointsForParagraphs：取 ids 与集合有交集的要点，按 ids 里最小的位置排序', () => {
+  const kps = [
+    { point: '丙', ids: ['p300'] },
+    { point: '甲', ids: ['p200', 'p100'] },
+    { point: '乙', ids: ['p150'] },
+    { point: '无关', ids: ['p900'] },
+    { point: '无 ids', ids: [] },
+  ];
+  const starts = new Map([['p100', 100], ['p150', 150], ['p200', 200], ['p300', 300], ['p900', 900]]);
+  const got = pointsForParagraphs(kps, new Set(['p100', 'p150', 'p300']), starts);
+  assert.deepEqual(got.map((k) => k.point), ['甲', '乙', '丙']);
+  // starts 也可以是普通对象
+  assert.deepEqual(
+    pointsForParagraphs(kps, ['p100', 'p150', 'p300'], { p100: 100, p150: 150, p300: 300 }).map((k) => k.point),
+    ['甲', '乙', '丙'],
+  );
+});
+
+test('pointsForParagraphs：没有位置信息的要点排在最后，位置相同时保持原来的先后，坏数据被跳过', () => {
+  const kps = [
+    { point: '没位置', ids: ['px'] },
+    { point: '同位置一', ids: ['pa'] },
+    { point: '同位置二', ids: ['pb'] },
+    { point: '有位置', ids: ['pc'] },
+    { ids: ['pa'] },
+    { point: '没有 ids 数组' },
+    null,
+    'x',
+  ];
+  const starts = { pa: 50, pb: 50, pc: 10 };
+  const got = pointsForParagraphs(kps, new Set(['px', 'pa', 'pb', 'pc']), starts);
+  assert.deepEqual(got.map((k) => k.point), ['有位置', '同位置一', '同位置二', '没位置']);
+  assert.deepEqual(pointsForParagraphs(null, new Set(['pa']), starts), []);
+  assert.deepEqual(pointsForParagraphs(kps, new Set(), starts), []);
+  // starts 缺失时不报错，保持原来的先后
+  assert.deepEqual(pointsForParagraphs(kps, new Set(['pa', 'pb']), undefined).map((k) => k.point), ['同位置一', '同位置二']);
+});
+
+test('termKey：去掉末尾的全角或半角括号，ASCII 字母转小写，其他不动', () => {
+  assert.equal(termKey('贝叶斯定理（Bayes theorem）'), '贝叶斯定理');
+  assert.equal(termKey('贝叶斯定理 (Bayes theorem) '), '贝叶斯定理');
+  assert.equal(termKey('Bayes’ Theorem'), 'bayes’ theorem');
+  assert.equal(termKey('GDP'), 'gdp');
+  assert.equal(termKey('Ünïcode ABC'), 'Ünïcode abc'); // 只转 ASCII 字母
+  // 括号在中间不去掉；整个词都是括号时不能变成空
+  assert.equal(termKey('甲（乙）丙'), '甲（乙）丙');
+  assert.equal(termKey('（乙）'), '（乙）');
+  assert.equal(termKey(''), '');
+  assert.equal(termKey(null), '');
+});
+
+test('termsInText：匹配键出现在文字里的术语，括号术语用括号前的部分匹配，大小写不敏感', () => {
+  const terms = [
+    { term: '贝叶斯定理（Bayes theorem）', explain: 'a' },
+    { term: 'GDP', explain: 'b' },
+    { term: '边际效用', explain: 'c' },
+    { term: '', explain: 'd' },
+    null,
+  ];
+  assert.deepEqual(termsInText(terms, '本章用贝叶斯定理推断，gdp 也出现了。').map((t) => t.explain), ['a', 'b']);
+  assert.deepEqual(termsInText(terms, 'Bayes theorem 只有括号里的英文').map((t) => t.explain), []); // 匹配键是括号前的部分
+  assert.deepEqual(termsInText(terms, 'GDP'), [terms[1]]);
+  assert.deepEqual(termsInText(terms, ''), []);
+  assert.deepEqual(termsInText(terms, undefined), []);
+  assert.deepEqual(termsInText(null, '文字'), []);
+  // 空匹配键的术语不会匹配所有文字
+  assert.deepEqual(termsInText([{ term: '   ', explain: 'x' }], '任何文字'), []);
+});
+
+test('chapterEnded 条件 1：可见页里有本章已知的最后一页，且已加载了更靠后章节的页', () => {
+  const pages = map({
+    [CH3]: [pg(CH3, 0), pg(CH3, 100), pg(CH3, 200)],
+    [CH4]: [pg(CH4, 0)],
+  });
+  const args = { chapterId: CH3, pagesByChapter: pages, prevChapterId: null };
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH3, 200)] }), true);
+  // 看的是倒数第二页：没到
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH3, 100)] }), false);
+  // 最后一页可见，但后面没有加载别的章节：不知道这是不是真的最后一页
+  const only = map({ [CH3]: [pg(CH3, 0), pg(CH3, 200)] });
+  assert.equal(chapterEnded({ ...args, pagesByChapter: only, visiblePageIds: [pg(CH3, 200)] }), false);
+  // 更靠前的章节加载了不算
+  const earlier = map({ [CH3]: [pg(CH3, 0), pg(CH3, 200)], 'Section0002.xhtml': [pg('Section0002.xhtml', 0)] });
+  assert.equal(chapterEnded({ ...args, pagesByChapter: earlier, visiblePageIds: [pg(CH3, 200)] }), false);
+});
+
+test('chapterEnded 条件 2：可见页里同时有本章和更靠后章节的页', () => {
+  const args = { chapterId: CH3, pagesByChapter: new Map(), prevChapterId: null };
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH3, 200), pg(CH4, 0)] }), true);
+  // 同时有本章和更靠前的章节：不算
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg('Section0002.xhtml', 0), pg(CH3, 0)] }), false);
+  // 只有靠后章节的页，没有本章的页：条件 2 不成立
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH4, 0)] }), false);
+});
+
+test('chapterEnded 条件 3：上一次所在的章是它，现在翻进了后面的章节', () => {
+  const args = { chapterId: CH3, pagesByChapter: new Map() };
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH4, 0)], prevChapterId: CH3 }), true);
+  // 章节按数字比较：第 10 章在第 3 章之后
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH10, 0)], prevChapterId: CH3 }), true);
+});
+
+test('chapterEnded 不成立的情况：跳回前面的章、上一章不是它、没有可见页、参数缺失', () => {
+  const args = { pagesByChapter: new Map() };
+  // 从第 4 章跳回第 3 章：对第 4 章来说当前章节在它之前
+  assert.equal(chapterEnded({ ...args, chapterId: CH4, visiblePageIds: [pg(CH3, 0)], prevChapterId: CH4 }), false);
+  // 上一次所在的章不是它
+  assert.equal(chapterEnded({ ...args, chapterId: CH3, visiblePageIds: [pg(CH4, 0)], prevChapterId: 'Section0002.xhtml' }), false);
+  assert.equal(chapterEnded({ ...args, chapterId: CH3, visiblePageIds: [pg(CH4, 0)], prevChapterId: null }), false);
+  assert.equal(chapterEnded({ ...args, chapterId: CH3, visiblePageIds: [], prevChapterId: CH3 }), false);
+  assert.equal(chapterEnded({ chapterId: CH3, visiblePageIds: ['bad'], prevChapterId: CH3 }), false);
+  assert.equal(chapterEnded({ chapterId: null, visiblePageIds: [pg(CH4, 0)], prevChapterId: CH3 }), false);
+  assert.equal(chapterEnded({ chapterId: CH3 }), false);
+});
+
+test('latestSummary：rolling 和 checklist 里 at 较新的那个，统一成同一种结构', () => {
+  const checklist = {
+    overview: '概要',
+    checklist: [{ point: '清单条目', paragraphIds: ['p1', 'p2'] }],
+    covered: ['甲', '乙'],
+    chapterEnd: true,
+    at: 200,
+  };
+  const rolling = { points: [{ point: '滚动条目', ids: ['p3'] }], covered: ['甲'], at: 100 };
+
+  assert.deepEqual(latestSummary({ rolling, checklist }), {
+    kind: 'checklist',
+    points: [{ point: '清单条目', ids: ['p1', 'p2'] }],
+    covered: ['甲', '乙'],
+    chapterEnd: true,
+    overview: '概要',
+    at: 200,
+  });
+  assert.deepEqual(latestSummary({ rolling: { ...rolling, at: 300 }, checklist }), {
+    kind: 'rolling',
+    points: [{ point: '滚动条目', ids: ['p3'] }],
+    covered: ['甲'],
+    chapterEnd: false,
+    overview: '',
+    at: 300,
+  });
+  // 只有一个时就是它；时间相同取清单
+  assert.equal(latestSummary({ rolling, checklist: null }).kind, 'rolling');
+  assert.equal(latestSummary({ rolling: null, checklist }).kind, 'checklist');
+  assert.equal(latestSummary({ rolling: { ...rolling, at: 200 }, checklist }).kind, 'checklist');
+});
+
+test('latestSummary：两个都没有时返回 null；旧清单没有 covered 和 chapterEnd 时给默认值', () => {
+  assert.equal(latestSummary({ rolling: null, checklist: null }), null);
+  assert.equal(latestSummary({}), null);
+  assert.equal(latestSummary(null), null);
+  const legacy = latestSummary({ checklist: { overview: 'o', checklist: [{ point: 'p', paragraphIds: [] }], at: 5 } });
+  assert.equal(legacy.kind, 'checklist');
+  assert.deepEqual(legacy.covered, []);
+  assert.equal(legacy.chapterEnd, false);
+  // 条目坏数据被跳过，不报错
+  const dirty = latestSummary({ rolling: { points: [null, { point: 3 }, { point: 'ok', ids: 'x' }], covered: ['a', 1], at: 1 } });
+  assert.deepEqual(dirty.points, [{ point: 'ok', ids: [] }]);
+  assert.deepEqual(dirty.covered, ['a']);
+});
+
+test('uncoveredPoints：summary 为 null 时全部返回，否则只返回文字不在 covered 里的', () => {
+  const seen = [{ point: '甲', ids: ['p1'] }, { point: '乙', ids: ['p2'] }, { point: '丙', ids: ['p3'] }];
+  assert.deepEqual(uncoveredPoints(seen, null), seen);
+  assert.notEqual(uncoveredPoints(seen, null), seen); // 返回的是副本
+  assert.deepEqual(uncoveredPoints(seen, { covered: ['甲', '丙', '不存在'] }), [seen[1]]);
+  assert.deepEqual(uncoveredPoints(seen, { covered: [] }), seen);
+  assert.deepEqual(uncoveredPoints(seen, { covered: ['甲', '乙', '丙'] }), []);
+  assert.deepEqual(uncoveredPoints([], null), []);
+  assert.deepEqual(uncoveredPoints(undefined, null), []);
+});
+
+// 整理触发：阈值 8、章末最少 3 条（严格大于）
+const base = { checklist: null, ended: false, isCurrent: true, seenCount: 0, uncoveredCount: 0, minPoints: 3, mergeThreshold: 8 };
+
+test('nextConsolidation 中途整理：只对当前章，未覆盖的要点不到 8 条时不触发', () => {
+  assert.equal(nextConsolidation({ ...base, seenCount: 7, uncoveredCount: 7 }), null);
+  assert.equal(nextConsolidation({ ...base, seenCount: 8, uncoveredCount: 8 }), 'merge');
+  assert.equal(nextConsolidation({ ...base, seenCount: 20, uncoveredCount: 12 }), 'merge');
+  // 只对当前章
+  assert.equal(nextConsolidation({ ...base, isCurrent: false, seenCount: 8, uncoveredCount: 8 }), null);
+});
+
+test('nextConsolidation 中途整理：失败后要等未覆盖数量增加才再试', () => {
+  const s = { ...base, seenCount: 9, uncoveredCount: 9 };
+  assert.equal(nextConsolidation({ ...s, mergeFailedAt: 9 }), null);
+  assert.equal(nextConsolidation({ ...s, mergeFailedAt: 10 }), null);
+  assert.equal(nextConsolidation({ ...s, mergeFailedAt: 8 }), 'merge');
+  assert.equal(nextConsolidation({ ...s, mergeFailedAt: null }), 'merge');
+});
+
+test('nextConsolidation 章末整理：读到结尾且看过的要点严格多于 3 条', () => {
+  assert.equal(nextConsolidation({ ...base, ended: true, seenCount: 4, uncoveredCount: 4 }), 'end');
+  assert.equal(nextConsolidation({ ...base, ended: true, seenCount: 3, uncoveredCount: 3 }), null);
+  assert.equal(nextConsolidation({ ...base, ended: true, seenCount: 0 }), null);
+  // 没读到结尾就不做章末整理
+  assert.equal(nextConsolidation({ ...base, ended: false, seenCount: 5, uncoveredCount: 5 }), null);
+  // 上一章（不是当前章）读完了也要整理
+  assert.equal(nextConsolidation({ ...base, ended: true, isCurrent: false, seenCount: 6, uncoveredCount: 6 }), 'end');
+  // 章末整理优先于中途整理
+  assert.equal(nextConsolidation({ ...base, ended: true, seenCount: 12, uncoveredCount: 12 }), 'end');
+});
+
+test('nextConsolidation 章末整理失败后不再自动重试；已有章末清单后什么都不做', () => {
+  const s = { ...base, ended: true, seenCount: 6, uncoveredCount: 6 };
+  assert.equal(nextConsolidation({ ...s, endFailed: true }), null);
+  // 章末失败后，当前章未覆盖的要点够多时仍可以做中途整理
+  assert.equal(nextConsolidation({ ...s, seenCount: 10, uncoveredCount: 10, endFailed: true }), 'merge');
+  // 已有章末清单：之后不再整理，不管要点有多少
+  const done = { checklist: { chapterEnd: true } };
+  assert.equal(nextConsolidation({ ...s, ...done }), null);
+  assert.equal(nextConsolidation({ ...base, ...done, seenCount: 30, uncoveredCount: 30 }), null);
+  // 手动生成的清单（chapterEnd 为 false）不挡后面的自动整理
+  const manual = { checklist: { chapterEnd: false } };
+  assert.equal(nextConsolidation({ ...s, ...manual }), 'end');
+  assert.equal(nextConsolidation({ ...base, ...manual, seenCount: 8, uncoveredCount: 8 }), 'merge');
+});
