@@ -205,7 +205,7 @@ test('样本窗口按页数裁剪：去掉最旧的之后页数合计仍然不�
   assert.equal(samplesOf(two).length, 30);
   assert.equal(two.tracker.summary().pages, 60);
 
-  // 每屏 7 页（页数不能整除 60）：去掉最旧的之后不足 60 就不去掉，窗口里是 61 页
+  // 每屏 7 页（页数不能整除 60）：去掉最旧的之后不足 60 就不去掉，窗口里是 9 个样本、63 页
   const seven = setup();
   for (let i = 0; i < 15; i++) show(seven, 10 + 7 * i, 10);
   show(seven, 115, 0);
