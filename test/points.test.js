@@ -8,6 +8,10 @@ import {
   paragraphsOnPages,
   pointsForParagraphs,
   paragraphLocations,
+  normalizeStaticPages,
+  staticPagesByChapter,
+  staticPageIndex,
+  staticLocations,
   formatLocation,
   pointRef,
   reasonWithPages,
@@ -161,6 +165,255 @@ test('pointsForParagraphs：没有位置信息的要点排在最后，位置相�
   assert.deepEqual(pointsForParagraphs(kps, new Set(), starts), []);
   // starts 缺失时不报错，保持原来的先后
   assert.deepEqual(pointsForParagraphs(kps, new Set(['pa', 'pb']), undefined).map((k) => k.point), ['同位置一', '同位置二']);
+});
+
+// 页码表的一项：{ cid, pageNum, startOffset, endOffset }
+const sp = (cid, pageNum, startOffset, endOffset) => ({ cid, pageNum, startOffset, endOffset });
+// 交给 staticLocations 的段落：{ id, start, end, heading, partial }
+const sPara = (start, end, extra = {}) => ({ id: `p${start}`, start, end, heading: false, partial: false, ...extra });
+
+test('normalizeStaticPages：只保留合法的项，只复制四个字段，保持原来的顺序', () => {
+  const raw = [
+    { cid: CH3, pageNum: 5, startOffset: 0, endOffset: 99, extra: 'x', __vue__: {} },
+    { cid: CH3, pageNum: 6, startOffset: 100, endOffset: -1 },
+    { cid: '', pageNum: 7, startOffset: 0, endOffset: 1 },
+    { cid: 5, pageNum: 7, startOffset: 0, endOffset: 1 },
+    { cid: CH3, pageNum: 0, startOffset: 0, endOffset: 1 },
+    { cid: CH3, pageNum: -2, startOffset: 0, endOffset: 1 },
+    { cid: CH3, pageNum: 1.5, startOffset: 0, endOffset: 1 },
+    { cid: CH3, pageNum: '8', startOffset: 0, endOffset: 1 },
+    { cid: CH3, pageNum: 9, startOffset: -1, endOffset: 5 },
+    { cid: CH3, pageNum: 9, startOffset: NaN, endOffset: 5 },
+    { cid: CH3, pageNum: 9, startOffset: '3', endOffset: 5 },
+    { cid: CH3, pageNum: 9, startOffset: 10, endOffset: 9 },
+    { cid: CH3, pageNum: 9, startOffset: 10, endOffset: -2 },
+    { cid: CH3, pageNum: 9, startOffset: 10, endOffset: Infinity },
+    { cid: CH3, pageNum: 9, startOffset: 10, endOffset: NaN },
+    { cid: CH3, pageNum: 9, startOffset: 10 },
+    { cid: CH4, pageNum: 3, startOffset: 7, endOffset: 7 }, // endOffset 等于 startOffset 合法
+    null,
+    'x',
+    5,
+    [],
+  ];
+  const got = normalizeStaticPages(raw);
+  assert.deepEqual(got, [
+    sp(CH3, 5, 0, 99),
+    sp(CH3, 6, 100, -1),
+    sp(CH4, 3, 7, 7),
+  ]);
+  // 只带四个字段，并且是复制出来的新对象
+  assert.deepEqual(Object.keys(got[0]).sort(), ['cid', 'endOffset', 'pageNum', 'startOffset']);
+  assert.notEqual(got[0], raw[0]);
+});
+
+test('normalizeStaticPages：cid 最长 200 字；raw 不是数组返回空数组；超过 20000 项整张表无效', () => {
+  assert.equal(normalizeStaticPages([sp('a'.repeat(200), 1, 0, 1)]).length, 1);
+  assert.equal(normalizeStaticPages([sp('a'.repeat(201), 1, 0, 1)]).length, 0);
+  for (const bad of [null, undefined, 'x', 5, {}, { length: 1, 0: sp(CH3, 1, 0, 1) }]) {
+    assert.deepEqual(normalizeStaticPages(bad), [], String(bad));
+  }
+  const big = (n) => Array.from({ length: n }, (_, i) => sp(CH3, i + 1, i * 10, i * 10 + 9));
+  assert.equal(normalizeStaticPages(big(20000)).length, 20000);
+  assert.deepEqual(normalizeStaticPages(big(20001)), []);
+});
+
+test('staticPagesByChapter：两章混在一张表里时按 cid 分开，每章内部保持表里的顺序', () => {
+  const pages = [sp(CH4, 20, 0, 49), sp(CH3, 5, 0, 99), sp(CH4, 21, 50, -1), sp(CH3, 6, 100, -1)];
+  const by = staticPagesByChapter(pages);
+  assert.deepEqual([...by.keys()], [CH4, CH3]);
+  assert.deepEqual(by.get(CH3), [sp(CH3, 5, 0, 99), sp(CH3, 6, 100, -1)]);
+  assert.deepEqual(by.get(CH4), [sp(CH4, 20, 0, 49), sp(CH4, 21, 50, -1)]);
+  assert.equal(by.get('Section0099.xhtml'), undefined);
+  for (const bad of [null, undefined, 'x', {}]) {
+    const m = staticPagesByChapter(bad);
+    assert.ok(m instanceof Map);
+    assert.equal(m.size, 0);
+  }
+});
+
+test('staticPageIndex：照阅读器的规则，第一个 endOffset 为 -1 或 offset 不大于 endOffset 的项', () => {
+  const ch = [sp(CH3, 211, 0, 499), sp(CH3, 212, 500, 999), sp(CH3, 213, 1000, -1)];
+  assert.equal(staticPageIndex(ch, 0), 0);
+  assert.equal(staticPageIndex(ch, 250), 0);
+  // offset 正好等于 endOffset，属于这一页
+  assert.equal(staticPageIndex(ch, 499), 0);
+  assert.equal(staticPageIndex(ch, 500), 1);
+  assert.equal(staticPageIndex(ch, 999), 1);
+  // 最后一页 endOffset 为 -1，后面所有偏移都落在它上面
+  assert.equal(staticPageIndex(ch, 1000), 2);
+  assert.equal(staticPageIndex(ch, 99999), 2);
+  // 比第一页起点还靠前时，规则只看 endOffset，仍然落在第一项
+  assert.equal(staticPageIndex([sp(CH3, 5, 100, 199)], 50), 0);
+});
+
+test('staticPageIndex：找不到或输入不合法时返回 -1', () => {
+  const noTail = [sp(CH3, 1, 0, 99), sp(CH3, 2, 100, 199)];
+  assert.equal(staticPageIndex(noTail, 200), -1);
+  assert.equal(staticPageIndex(noTail, 199), 1);
+  assert.equal(staticPageIndex([], 5), -1);
+  for (const bad of [NaN, Infinity, -Infinity, '5', null, undefined, {}]) {
+    assert.equal(staticPageIndex(noTail, bad), -1, String(bad));
+  }
+  for (const bad of [null, undefined, 'x', 5, {}]) assert.equal(staticPageIndex(bad, 5), -1, String(bad));
+});
+
+test('staticLocations：同一页多段按起始偏移排序，页码取页码表里的 pageNum', () => {
+  const ch = [sp(CH3, 211, 0, 499), sp(CH3, 212, 500, 999), sp(CH3, 213, 1000, -1)];
+  const locs = staticLocations(ch, [
+    sPara(0, 100),
+    sPara(100, 300),
+    sPara(300, 480),
+    sPara(500, 700),
+    sPara(700, 900),
+    sPara(1000, 1200),
+  ]);
+  assert.deepEqual(locs.get('p0'), { page: 211, para: 1 });
+  assert.deepEqual(locs.get('p100'), { page: 211, para: 2 });
+  assert.deepEqual(locs.get('p300'), { page: 211, para: 3 });
+  assert.deepEqual(locs.get('p500'), { page: 212, para: 1 });
+  assert.deepEqual(locs.get('p700'), { page: 212, para: 2 });
+  assert.deepEqual(locs.get('p1000'), { page: 213, para: 1 });
+  assert.equal(locs.size, 6);
+});
+
+test('staticLocations：跨页的段落在起始页算位置，在下一页占第 1 位，新开始的第一段是第 2 段', () => {
+  const ch = [sp(CH3, 211, 0, 499), sp(CH3, 212, 500, 999), sp(CH3, 213, 1000, -1)];
+  const locs = staticLocations(ch, [
+    sPara(0, 100),
+    sPara(100, 700), // 从 211 页跨到 212 页
+    sPara(700, 800),
+    sPara(800, 1100), // 从 212 页跨到 213 页
+    sPara(1100, 1300),
+  ]);
+  assert.deepEqual(locs.get('p100'), { page: 211, para: 2 });
+  assert.deepEqual(locs.get('p700'), { page: 212, para: 2 });
+  assert.deepEqual(locs.get('p800'), { page: 212, para: 3 });
+  assert.deepEqual(locs.get('p1100'), { page: 213, para: 2 });
+});
+
+test('staticLocations：一个段落跨三页时中间那页只有它，下一个段落是那页的第 2 段；end 正好在页边界不算延续', () => {
+  const ch = [sp(CH3, 1, 0, 499), sp(CH3, 2, 500, 999), sp(CH3, 3, 1000, -1)];
+  const locs = staticLocations(ch, [
+    sPara(0, 1200), // 跨三页
+    sPara(1200, 1300),
+  ]);
+  assert.deepEqual(locs.get('p0'), { page: 1, para: 1 });
+  assert.deepEqual(locs.get('p1200'), { page: 3, para: 2 });
+  // end 是最后一个字之后的位置：end 为 500 时最后一个字在 499，仍在第 1 页，下一页没有延续
+  const edge = staticLocations(ch, [sPara(0, 500), sPara(500, 600)]);
+  assert.deepEqual(edge.get('p500'), { page: 2, para: 1 });
+  // end 缺失、不是有限数或不大于 start 时不算延续
+  for (const end of [undefined, NaN, Infinity, 0, -5]) {
+    const m = staticLocations(ch, [sPara(0, end), sPara(500, 600)]);
+    assert.deepEqual(m.get('p500'), { page: 2, para: 1 }, String(end));
+  }
+});
+
+test('staticLocations：标题不计数也没有位置', () => {
+  const ch = [sp(CH3, 7, 0, 499), sp(CH3, 8, 500, -1)];
+  const locs = staticLocations(ch, [
+    sPara(0, 50, { heading: true }),
+    sPara(50, 200),
+    sPara(200, 520, { heading: true }), // 跨页的标题不让下一页产生延续
+    sPara(520, 700),
+  ]);
+  assert.equal(locs.has('p0'), false);
+  assert.equal(locs.has('p200'), false);
+  assert.deepEqual(locs.get('p50'), { page: 7, para: 1 });
+  assert.deepEqual(locs.get('p520'), { page: 8, para: 1 });
+});
+
+test('staticLocations：段首没加载全的段落计数但自己没有位置', () => {
+  const ch = [sp(CH3, 7, 0, 499), sp(CH3, 8, 500, -1)];
+  const locs = staticLocations(ch, [
+    sPara(10, 120, { partial: true }), // 第一个加载的页顶部，段首没加载全
+    sPara(120, 300),
+    sPara(300, 600),
+    sPara(600, 700),
+  ]);
+  assert.equal(locs.has('p10'), false);
+  assert.deepEqual(locs.get('p120'), { page: 7, para: 2 });
+  assert.deepEqual(locs.get('p300'), { page: 7, para: 3 });
+  assert.deepEqual(locs.get('p600'), { page: 8, para: 2 });
+  // 跨页的段落自己没有位置时，仍然让下一页的第 1 位被占住
+  const crossing = staticLocations(ch, [sPara(400, 700, { partial: true }), sPara(700, 800)]);
+  assert.equal(crossing.has('p400'), false);
+  assert.deepEqual(crossing.get('p700'), { page: 8, para: 2 });
+});
+
+test('staticLocations：start 不是有限数或查不到页的段落被跳过，不影响别的段落的序号', () => {
+  const ch = [sp(CH3, 1, 0, 99), sp(CH3, 2, 100, 199)]; // 最后一页的 endOffset 不是 -1，200 以后查不到页
+  const locs = staticLocations(ch, [
+    { id: 'pa', start: NaN, end: 50, heading: false, partial: false },
+    { id: 'pb', start: undefined, end: 50, heading: false, partial: false },
+    { id: 'pc', start: '5', end: 50, heading: false, partial: false },
+    sPara(10, 50),
+    sPara(150, 250),
+    sPara(300, 400), // 查不到页
+    null,
+    'x',
+  ]);
+  assert.deepEqual([...locs.keys()].sort(), ['p10', 'p150']);
+  assert.deepEqual(locs.get('p10'), { page: 1, para: 1 });
+  // p150 的 end 是 250，end - 1 查不到页，所以不算延续；它自己是第 2 页的第 1 段
+  assert.deepEqual(locs.get('p150'), { page: 2, para: 1 });
+});
+
+test('staticLocations：chapterPages 为空或输入不合法时返回空 Map', () => {
+  const ch = [sp(CH3, 1, 0, -1)];
+  for (const bad of [[], null, undefined, 'x', {}]) {
+    const m = staticLocations(bad, [sPara(0, 10)]);
+    assert.ok(m instanceof Map);
+    assert.equal(m.size, 0);
+  }
+  for (const bad of [null, undefined, 'x', {}, []]) {
+    const m = staticLocations(ch, bad);
+    assert.ok(m instanceof Map);
+    assert.equal(m.size, 0);
+  }
+});
+
+test('staticLocations：两章混在一张表里，按 cid 分开后各用各的页码，页内序号互不影响', () => {
+  const by = staticPagesByChapter([
+    sp(CH3, 10, 0, 499),
+    sp(CH4, 40, 0, 99),
+    sp(CH3, 11, 500, -1),
+    sp(CH4, 41, 100, -1),
+  ]);
+  // 两章的段落 id 会重复（都是 p 加章内偏移），各章单独算
+  const l3 = staticLocations(by.get(CH3), [sPara(0, 100), sPara(100, 600), sPara(600, 700)]);
+  const l4 = staticLocations(by.get(CH4), [sPara(0, 50), sPara(50, 150), sPara(150, 200)]);
+  assert.deepEqual(l3.get('p100'), { page: 10, para: 2 });
+  assert.deepEqual(l3.get('p600'), { page: 11, para: 2 });
+  assert.deepEqual(l4.get('p0'), { page: 40, para: 1 });
+  assert.deepEqual(l4.get('p50'), { page: 40, para: 2 });
+  assert.deepEqual(l4.get('p150'), { page: 41, para: 2 });
+});
+
+test('staticLocations：用 segmentChapter 的真实输出，页内序号与版面一致', () => {
+  // 版式：每行 10 个字，首行缩进 2 个字。第 1 页两个段落，第二个段落跨到第 2 页，第 2 页再开始两个段落。
+  const p1 = makePage({
+    beginOffset: 0,
+    pageIndex: 0,
+    lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(10, 3) }],
+  });
+  const p2 = makePage({
+    beginOffset: p1.endOffset,
+    pageIndex: 1,
+    lines: [{ text: chars(10, 4) }, { text: chars(4, 5) }, { text: chars(8, 6), x: 80 }, { text: chars(4, 7) }, { text: chars(8, 8), x: 80 }],
+  });
+  const { paragraphs } = segmentChapter([p1, p2]);
+  assert.equal(paragraphs.length, 4);
+  // 阅读器的页码表：这两页分别是全书第 7、8 页，最后一页的 endOffset 是 -1
+  const table = [sp(p1.chapterId, 7, p1.beginOffset, p1.endOffset - 1), sp(p1.chapterId, 8, p2.beginOffset, -1)];
+  const locs = staticLocations(
+    table,
+    paragraphs.map((p) => ({ id: p.id, start: p.start, end: p.end, heading: p.kind === 'heading', partial: p.partialStart })),
+  );
+  const got = paragraphs.map((p) => formatLocation(locs.get(p.id)));
+  // 第 2 页顶部是延续的段落（占第 1 位），后面新开始的两个段落是第 2、第 3 段
+  assert.deepEqual(got, ['p7-1', 'p7-2', 'p8-2', 'p8-3']);
 });
 
 // 造一个段落：只带 paragraphLocations 用到的字段

@@ -6,6 +6,8 @@
 // 同一章里按起始偏移排序就是阅读顺序，章节之间按章节 id 里的数字排序。
 // 段落 id 是 'p' + 章内字节偏移，不同章之间会重复，所以凡是跨章的地方都要带上章节 id。
 // 要点是 { point, ids }，ids 是要点出自的段落 id。
+// 要点的出处显示成阅读器的全书页码加页内第几段（如 p212-2），页码来自阅读器的页码表，
+// 和窗口大小、字号无关，可以直接输进阅读器页脚的跳页框跳转，见下面"要点的出处"一节。
 
 import { PAGE_ID_RE } from './config.js';
 
@@ -101,10 +103,102 @@ export function pointsForParagraphs(keyPoints, idSet, starts) {
   return rows.map((r) => r.kp);
 }
 
-// ---------- 要点的出处：章内页码和页内第几段 ----------
-// 段落 id 是给程序用的，读者看不懂，所以显示给读者的出处是"章内第几页 - 这一页上第几段"，如 p5-2。
-// 阅读器没有全书页码，这里的页码是章内页码（pageIndex 从 0 开始，显示时加 1）。
+// ---------- 要点的出处：阅读器的全书页码和页内第几段 ----------
+// 段落 id 是给程序用的，读者看不懂，所以显示给读者的出处是"全书第几页 - 这一页上第几段"，如 p212-2。
+// 页码是阅读器自己的全书页码，就是页脚"212 / 353"里的数字，来自阅读器的页码表（静态页码），
+// 和窗口大小、字号无关，可以直接输进页脚的跳页框跳转。
+// 页码表的每一项是 { cid, pageNum, startOffset, endOffset }：cid 是章节 id，pageNum 是全书页码，
+// startOffset、endOffset 是章内偏移，和页 id、段落 id 用的是同一套偏移。一章最后一页的 endOffset 可能是 -1。
 
+// 页码表最多接受这么多项，超过时整张表视为无效。
+const STATIC_PAGES_MAX = 20000;
+// 章节 id 的长度上限。
+const STATIC_CID_MAX = 200;
+
+// 整理阅读器的页码表：只保留合法的项，每项只复制 cid、pageNum、startOffset、endOffset 四个字段，保持原来的顺序。
+//   合法：cid 是非空字符串（不超过 200 字），pageNum 是正整数，startOffset 是非负有限数，
+//   endOffset 是有限数，并且等于 -1 或不小于 startOffset。
+//   raw 不是数组，或者超过 20000 项时返回空数组。
+export function normalizeStaticPages(raw) {
+  if (!Array.isArray(raw) || raw.length > STATIC_PAGES_MAX) return [];
+  const out = [];
+  for (const it of raw) {
+    if (!it || typeof it !== 'object') continue;
+    const { cid, pageNum, startOffset, endOffset } = it;
+    if (typeof cid !== 'string' || cid.length === 0 || cid.length > STATIC_CID_MAX) continue;
+    if (!Number.isInteger(pageNum) || pageNum <= 0) continue;
+    if (!Number.isFinite(startOffset) || startOffset < 0) continue;
+    if (!Number.isFinite(endOffset) || (endOffset !== -1 && endOffset < startOffset)) continue;
+    out.push({ cid, pageNum, startOffset, endOffset });
+  }
+  return out;
+}
+
+// 页码表按章节分开：Map(章节 id -> 这一章的项数组)，每一章内部保持表里的顺序。pages 不是数组时返回空 Map。
+export function staticPagesByChapter(pages) {
+  const out = new Map();
+  if (!Array.isArray(pages)) return out;
+  for (const it of pages) {
+    if (!it) continue;
+    const list = out.get(it.cid);
+    if (list) list.push(it);
+    else out.set(it.cid, [it]);
+  }
+  return out;
+}
+
+// 一个章内偏移落在这一章的第几项（chapterPages 的下标），找不到或 offset 不是有限数返回 -1。
+// 规则照抄阅读器自己把位置换成页码的写法：依次看每一项，第一个满足"endOffset 为 -1 或 offset 不大于 endOffset"的就是。
+export function staticPageIndex(chapterPages, offset) {
+  if (!Array.isArray(chapterPages) || !Number.isFinite(offset)) return -1;
+  for (let i = 0; i < chapterPages.length; i++) {
+    const it = chapterPages[i];
+    if (it && (it.endOffset === -1 || offset <= it.endOffset)) return i;
+  }
+  return -1;
+}
+
+// 返回 Map(段落 id -> { page, para })，page 是阅读器的全书页码，para 是这一页上的第几段（从 1 开始）。
+//   chapterPages：这一章的页码表项（staticPagesByChapter 的一项），为空时返回空 Map。
+//   paragraphs：调用方整理好的数组，每项 { id, start, end, heading, partial }，按 start 从小到大。
+//     start、end 是章内偏移，end 是段落最后一个字之后的位置；heading 为 true 的是标题；
+//     partial 为 true 的是段首没加载全的段落。
+//   标题不计数也没有位置；段首没加载全的段落计数（它确实出现在那一页上），但自己没有位置；
+//   start 不是有限数、或者查不到页的段落跳过。
+//   para 的数法：先看有没有从前面的页延续到这一页的段落，有的话它占这一页的第 1 位，
+//   然后这一页上起始偏移落在本页的段落按 start 从小到大排在后面。
+//   和读者看着这一页从上往下数的结果一致：上一页延续下来的算第 1 段，这一页新开始的第一个段落是第 2 段。
+export function staticLocations(chapterPages, paragraphs) {
+  const out = new Map();
+  if (!Array.isArray(chapterPages) || chapterPages.length === 0 || !Array.isArray(paragraphs)) return out;
+  const rows = [];
+  for (const p of paragraphs) {
+    if (!p || p.heading === true || !Number.isFinite(p.start)) continue;
+    const first = staticPageIndex(chapterPages, p.start);
+    if (first < 0) continue;
+    rows.push({ p, first });
+  }
+  rows.sort((a, b) => a.p.start - b.p.start);
+
+  // 有段落从前面的页延续过来的页（chapterPages 的下标）
+  const continued = new Set();
+  for (const { p, first } of rows) {
+    if (!Number.isFinite(p.end) || p.end <= p.start) continue;
+    const last = staticPageIndex(chapterPages, p.end - 1);
+    for (let k = first + 1; k <= last; k++) continued.add(k);
+  }
+
+  const counted = new Map(); // 页下标 -> 这一页上已经数过的新开始的段落数
+  for (const { p, first } of rows) {
+    const n = (counted.get(first) || 0) + 1;
+    counted.set(first, n);
+    if (p.partial === true) continue;
+    out.set(p.id, { page: chapterPages[first].pageNum, para: n + (continued.has(first) ? 1 : 0) });
+  }
+  return out;
+}
+
+// 章内页码版本（分析结果里记录的 page、para 目前还用它）：
 // 返回 Map(段落 id -> { page, para })，page 是章内页码（从 1 开始），para 是这一页上的第几段（从 1 开始）。
 //   只有正文段落（kind 为 'text'）、段首已经加载全（partialStart 为 false）、
 //   firstPageIndex 是有限数字的段落才有位置；标题段落和段首没加载全的段落没有。
@@ -162,7 +256,7 @@ export function pointRef(ids, locOf, startOf) {
   return n > 1 ? `${n} 处` : null;
 }
 
-// 跳过理由里的段落 id（如"重复 p8426 的观点"）读者看不懂，显示前换成章内页码。纯函数，不改存储里的原始理由。
+// 跳过理由里的段落 id（如"重复 p8426 的观点"）读者看不懂，显示前换成全书页码。纯函数，不改存储里的原始理由。
 //   reason：模型给的跳过理由；不是字符串时返回空字符串。
 //   locOf(id)：段落 id -> { page, para }，没有位置返回 null（同 pointRef）。
 //   isKnown：判断一个 id 是不是这一章已知的段落，可以是函数、Set 或数组，不传时都算未知。
