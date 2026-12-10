@@ -335,7 +335,7 @@
   }
 
   // 只看 skippable。模型偶尔给出 filler 加 skippable 为 false，这时按不可跳过处理，
-  // 和侧边栏的判断保持一致（skippable 缺失时，校验阶段已经按 label 补好）。
+  // 和侧边栏的判断保持一致（skippable 缺失时，校验阶段已经按不可跳过补成 false）。
   function isSkip(range) {
     return range.skippable === true;
   }
