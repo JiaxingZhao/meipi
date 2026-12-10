@@ -7,7 +7,6 @@ import {
   screenScope,
   paragraphsOnPages,
   pointsForParagraphs,
-  paragraphLocations,
   normalizeStaticPages,
   staticPagesByChapter,
   staticPageIndex,
@@ -442,97 +441,6 @@ test('staticLocations：用 segmentChapter 的真实输出，页内序号与版�
   const got = paragraphs.map((p) => formatLocation(locs.get(p.id)));
   // 第 2 页顶部是延续的段落（占第 1 位），后面新开始的两个段落是第 2、第 3 段
   assert.deepEqual(got, ['p7-1', 'p7-2', 'p8-2', 'p8-3']);
-});
-
-// 造一个段落：只带 paragraphLocations 用到的字段
-const para = (id, pageIds, firstPageIndex, extra = {}) => ({ id, kind: 'text', pageIds, firstPageIndex, partialStart: false, ...extra });
-
-test('paragraphLocations：page 是 firstPageIndex + 1，para 是在起始页上排第几', () => {
-  const P0 = pg(CH3, 0);
-  const P1 = pg(CH3, 500);
-  const paragraphs = [
-    para('p0', [P0], 0),
-    para('p100', [P0], 0),
-    para('p300', [P0, P1], 0), // 跨页：从第 1 页开始，延续到第 2 页
-    para('p600', [P1], 1),
-    para('p700', [P1], 1),
-  ];
-  const locs = paragraphLocations(paragraphs);
-  assert.deepEqual(locs.get('p0'), { page: 1, para: 1 });
-  assert.deepEqual(locs.get('p100'), { page: 1, para: 2 });
-  assert.deepEqual(locs.get('p300'), { page: 1, para: 3 }); // 取起始页上的位置
-  // 第 2 页顶部是上一页延续下来的 p300，它占第 1 位，这一页新开始的第一个段落是第 2 段
-  assert.deepEqual(locs.get('p600'), { page: 2, para: 2 });
-  assert.deepEqual(locs.get('p700'), { page: 2, para: 3 });
-  assert.equal(locs.size, 5);
-});
-
-test('paragraphLocations：标题不计数也没有位置，段首没加载全的段落没有位置但仍然计数', () => {
-  const P0 = pg(CH3, 0);
-  const P1 = pg(CH3, 500);
-  const paragraphs = [
-    // 第一个加载的页：顶部是上一页延续下来的、段首没加载全的段落
-    para('p10', [P0], 4, { partialStart: true }),
-    { id: 'p50', kind: 'heading', pageIds: [P0], firstPageIndex: 4, partialStart: false },
-    para('p80', [P0, P1], 4),
-    para('p400', [P1], 5),
-  ];
-  const locs = paragraphLocations(paragraphs);
-  assert.equal(locs.has('p10'), false);
-  assert.equal(locs.has('p50'), false);
-  // p10 占第 1 位，标题不占，所以 p80 是第 2 段
-  assert.deepEqual(locs.get('p80'), { page: 5, para: 2 });
-  // 第 6 页顶部是延续下来的 p80，p400 是第 2 段
-  assert.deepEqual(locs.get('p400'), { page: 6, para: 2 });
-});
-
-test('paragraphLocations：结果 label 为 heading 的正文段落（模型认出的小标题）和标题一样不计数、没有位置', () => {
-  const P0 = pg(CH3, 0);
-  const paragraphs = [para('p0', [P0], 0), para('p40', [P0], 0), para('p60', [P0], 0)];
-  const results = { p40: { label: 'heading' }, p60: { label: 'evidence' } };
-  const locs = paragraphLocations(paragraphs, results);
-  assert.deepEqual(locs.get('p0'), { page: 1, para: 1 });
-  assert.equal(locs.has('p40'), false);
-  assert.deepEqual(locs.get('p60'), { page: 1, para: 2 });
-  // 不传 results 或传了不合法的值时只认 kind
-  assert.deepEqual(paragraphLocations(paragraphs).get('p60'), { page: 1, para: 3 });
-  assert.deepEqual(paragraphLocations(paragraphs, null).get('p60'), { page: 1, para: 3 });
-  assert.deepEqual(paragraphLocations(paragraphs, { p40: null }).get('p60'), { page: 1, para: 3 });
-});
-
-test('paragraphLocations：firstPageIndex 不是有限数字的段落没有位置；输入不合法时返回空 Map', () => {
-  const P0 = pg(CH3, 0);
-  const locs = paragraphLocations([para('pa', [P0], null), para('pb', [P0], undefined), para('pc', [P0], NaN), para('pd', [P0], 0)]);
-  assert.deepEqual([...locs.keys()], ['pd']);
-  // 没有位置的段落仍然占页内的序号
-  assert.deepEqual(locs.get('pd'), { page: 1, para: 4 });
-  for (const bad of [null, undefined, 'x', 5, {}]) {
-    const m = paragraphLocations(bad);
-    assert.ok(m instanceof Map);
-    assert.equal(m.size, 0);
-  }
-  // 坏条目被跳过，不报错
-  assert.equal(paragraphLocations([null, 'x', { id: 'p1', kind: 'text' }, para('p2', [], 0)]).size, 0);
-});
-
-test('paragraphLocations：用 segmentChapter 的真实输出，段落页码和页内序号与版面一致', () => {
-  // 版式：每行 10 个字，首行缩进 2 个字。第 1 页两个段落，第二个段落跨到第 2 页，第 2 页再开始两个段落。
-  const p1 = makePage({
-    beginOffset: 0,
-    pageIndex: 0,
-    lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(10, 3) }],
-  });
-  const p2 = makePage({
-    beginOffset: p1.endOffset,
-    pageIndex: 1,
-    lines: [{ text: chars(10, 4) }, { text: chars(4, 5) }, { text: chars(8, 6), x: 80 }, { text: chars(4, 7) }, { text: chars(8, 8), x: 80 }],
-  });
-  const { paragraphs } = segmentChapter([p1, p2]);
-  assert.equal(paragraphs.length, 4);
-  const locs = paragraphLocations(paragraphs);
-  const got = paragraphs.map((p) => formatLocation(locs.get(p.id)));
-  // 第 2 页顶部是延续的段落（占第 1 位），后面新开始的两个段落是第 2、第 3 段
-  assert.deepEqual(got, ['p1-1', 'p1-2', 'p2-2', 'p2-3']);
 });
 
 test('formatLocation：p页码-段号，位置无效时返回空字符串', () => {

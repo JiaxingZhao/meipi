@@ -754,9 +754,8 @@ test('结果带 batch、marks、spans（带类型和重要度的四元组）、c
   }
 });
 
-test('结果带 page、para：章内第几页、这一页上第几段，延续下来的段落占页顶第 1 位；没有位置时不写这两个字段', async () => {
-  // 第 1 页：段落 A（缩进，短行收尾），段落 B（短行之后缩进开新段，一直写到页底）
-  // 第 2 页：顶部是 B 延续下来的内容，之后短行收尾，再缩进开新段 C
+test('结果里没有 page、para：页码改由侧边栏按阅读器的全书页码表现算，不再记在结果里', async () => {
+  // 版面：第 1 页段落 A、B，B 延续到第 2 页，第 2 页还有 C；段落里有 firstPageIndex，算章内页码的条件都齐
   const page1 = makePage({
     beginOffset: 0,
     pageIndex: 0,
@@ -771,43 +770,29 @@ test('结果带 page、para：章内第几页、这一页上第几段，延续�
   assert.equal(paragraphs.length, 3);
   const [a, b, c] = paragraphs;
   assert.deepEqual(b.pageIds, [page1.pageId, page2.pageId]);
+  assert.ok(Number.isFinite(a.firstPageIndex));
 
   const { analyzer, storage } = setup();
   await analyzer.analyzePending(CH, paragraphs, { includeTrailing: true });
   const session = storage.map.get(SKEY);
   assert.deepEqual(Object.keys(session.results), [a.id, b.id, c.id]);
-  assert.equal(session.results[a.id].page, 1);
-  assert.equal(session.results[a.id].para, 1);
-  assert.equal(session.results[b.id].page, 1);
-  assert.equal(session.results[b.id].para, 2);
-  assert.equal(session.results[c.id].page, 2);
-  assert.equal(session.results[c.id].para, 2); // 第 2 页顶部延续下来的 B 占第 1 位
-  // 给 result key 的精简结果不带这两个字段
-  for (const r of Object.values(storage.map.get(RKEY))) assert.ok(!Object.hasOwn(r, 'page') && !Object.hasOwn(r, 'para'));
-
-  // 段落里没有 firstPageIndex（算不出位置）：结果里没有 page、para，其余照常
-  const bare = setup();
-  await bare.analyzer.analyzePending(CH, paras(2));
-  for (const r of Object.values(bare.storage.map.get(SKEY).results)) {
+  for (const r of Object.values(session.results)) {
     assert.ok(!Object.hasOwn(r, 'page') && !Object.hasOwn(r, 'para'));
     assert.equal(r.batch, 1);
   }
+  // 给 result key 的精简结果同样没有这两个字段
+  for (const r of Object.values(storage.map.get(RKEY))) assert.ok(!Object.hasOwn(r, 'page') && !Object.hasOwn(r, 'para'));
 });
 
-test('结果的 para：模型在同一批里标成 heading 的段落不占段号，也不写 page、para', async () => {
-  // 版面同上一条：第 1 页 A、B，B 延续到第 2 页，第 2 页还有 C。模型把 A 标成小标题。
-  const page1 = makePage({
-    beginOffset: 0,
-    pageIndex: 0,
-    lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(10, 3) }],
-  });
-  const page2 = makePage({
-    beginOffset: page1.endOffset,
-    pageIndex: 1,
-    lines: [{ text: chars(10, 4) }, { text: chars(4, 5) }, { text: chars(8, 6), x: 80 }, { text: chars(10, 7) }],
-  });
-  const { paragraphs } = segmentChapter([page1, page2]);
-  const [a, b, c] = paragraphs;
+test('模型标成 heading 的段落照常写进结果，结果里没有 page、para', async () => {
+  const { paragraphs } = segmentChapter([
+    makePage({
+      beginOffset: 0,
+      pageIndex: 0,
+      lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(4, 3) }],
+    }),
+  ]);
+  const [a, b] = paragraphs;
   const { analyzer, storage } = setup({
     handler: ({ ids }) => {
       const obj = JSON.parse(validContent(ids));
@@ -818,10 +803,9 @@ test('结果的 para：模型在同一批里标成 heading 的段落不占段号
   await analyzer.analyzePending(CH, paragraphs, { includeTrailing: true });
   const session = storage.map.get(SKEY);
   assert.equal(session.results[a.id].label, 'heading');
-  assert.ok(!Object.hasOwn(session.results[a.id], 'page') && !Object.hasOwn(session.results[a.id], 'para'));
-  assert.equal(session.results[b.id].page, 1);
-  assert.equal(session.results[b.id].para, 1); // 小标题 A 不占段号
-  assert.equal(session.results[c.id].para, 2); // 第 2 页顶部延续下来的 B 仍占第 1 位
+  for (const id of [a.id, b.id]) {
+    assert.ok(!Object.hasOwn(session.results[id], 'page') && !Object.hasOwn(session.results[id], 'para'));
+  }
 });
 
 test('batch：同一次成功请求写入的段落 batch 相同，不同请求依次加一，session.batchSeq 记着最后一个', async () => {
@@ -2234,20 +2218,15 @@ test('模型把一段标成 exercise：skippable 为 false、reason 为空、没
   assert.deepEqual([compact.label, compact.skippable, compact.spans], ['exercise', false, []]);
 });
 
-test('结果的 para：模型标成 exercise 的段落仍是正文，占段号，也写 page、para（和 heading 不同）', async () => {
-  // 版面同 heading 的那一条：第 1 页 A、B，B 延续到第 2 页，第 2 页还有 C。模型把 A 标成练习题。
-  const page1 = makePage({
-    beginOffset: 0,
-    pageIndex: 0,
-    lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(10, 3) }],
-  });
-  const page2 = makePage({
-    beginOffset: page1.endOffset,
-    pageIndex: 1,
-    lines: [{ text: chars(10, 4) }, { text: chars(4, 5) }, { text: chars(8, 6), x: 80 }, { text: chars(10, 7) }],
-  });
-  const { paragraphs } = segmentChapter([page1, page2]);
-  const [a, b, c] = paragraphs;
+test('模型标成 exercise 的段落照常写进结果（仍是正文），结果里没有 page、para', async () => {
+  const { paragraphs } = segmentChapter([
+    makePage({
+      beginOffset: 0,
+      pageIndex: 0,
+      lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(4, 3) }],
+    }),
+  ]);
+  const [a, b] = paragraphs;
   const { analyzer, storage } = setup({
     handler: ({ ids }) => {
       const obj = JSON.parse(validContent(ids));
@@ -2258,9 +2237,9 @@ test('结果的 para：模型标成 exercise 的段落仍是正文，占段号�
   await analyzer.analyzePending(CH, paragraphs, { includeTrailing: true });
   const session = storage.map.get(SKEY);
   assert.equal(session.results[a.id].label, 'exercise');
-  assert.deepEqual([session.results[a.id].page, session.results[a.id].para], [1, 1]);
-  assert.deepEqual([session.results[b.id].page, session.results[b.id].para], [1, 2]);
-  assert.deepEqual([session.results[c.id].page, session.results[c.id].para], [2, 2]);
+  for (const id of [a.id, b.id]) {
+    assert.ok(!Object.hasOwn(session.results[id], 'page') && !Object.hasOwn(session.results[id], 'para'));
+  }
 });
 
 test('要点排除练习题：本批标成 exercise 的段落、前面批次的练习题（传给校验的 id），只出自它们的要点丢弃，混合的去掉练习题 id', async () => {

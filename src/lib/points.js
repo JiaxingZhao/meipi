@@ -205,33 +205,7 @@ export function staticLocations(chapterPages, paragraphs) {
   return out;
 }
 
-// 章内页码版本（分析结果里记录的 page、para 目前还用它）：
-// 返回 Map(段落 id -> { page, para })，page 是章内页码（从 1 开始），para 是这一页上的第几段（从 1 开始）。
-//   只有正文段落（kind 为 'text'）、段首已经加载全（partialStart 为 false）、
-//   firstPageIndex 是有限数字的段落才有位置；标题段落和段首没加载全的段落没有。
-//   para 的数法：看这个段落起始页（pageIds[0]）上出现的所有正文段落，按书序数它排第几。
-//   从上一页延续下来的段落占这一页的第 1 位（不管它的段首有没有加载全），这一页新开始的第一个段落是第 2 段，
-//   和读者看着这一页从上往下数的结果一致；标题不计数。
-//   results 是可选的 { 段落id: 结果 }：结果 label 为 heading 的段落（字号和正文一样、分段时没认出来、
-//   由模型标出的小标题）和 kind 为 'heading' 的一样，不计数也没有位置；不传时只认 kind。
-//   paragraphs 必须是书序（segment.js 的输出就是）。输入不是数组时返回空 Map。
-export function paragraphLocations(paragraphs, results) {
-  const out = new Map();
-  if (!Array.isArray(paragraphs)) return out;
-  const res = results && typeof results === 'object' ? results : {};
-  const isHeading = (id) => Object.hasOwn(res, id) && Boolean(res[id]) && res[id].label === 'heading';
-  const perPage = new Map(); // 页 id -> 到目前为止出现在这一页上的正文段落数
-  for (const p of paragraphs) {
-    if (!p || p.kind !== 'text' || !Array.isArray(p.pageIds) || p.pageIds.length === 0) continue;
-    if (isHeading(p.id)) continue;
-    for (const id of new Set(p.pageIds)) perPage.set(id, (perPage.get(id) || 0) + 1);
-    if (p.partialStart === true || !Number.isFinite(p.firstPageIndex)) continue;
-    out.set(p.id, { page: p.firstPageIndex + 1, para: perPage.get(p.pageIds[0]) });
-  }
-  return out;
-}
-
-// 位置的显示文字，如 p5-2。位置无效时返回空字符串。
+// 位置的显示文字，如 p212-2。位置无效时返回空字符串。
 export function formatLocation(loc) {
   if (!loc || !Number.isFinite(loc.page) || !Number.isFinite(loc.para)) return '';
   return `p${loc.page}-${loc.para}`;
