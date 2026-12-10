@@ -63,7 +63,7 @@ export const SYSTEM_PROMPT = `你是读书助理，帮读者判断书中每个�
 {"paragraphs":[{"id":"p8426","summary":"……","label":"core","skippable":false,"reason":"","key":{"claim":[2],"method":[],"fact":[4],"minor":[4]}},{"id":"p8610","summary":"……","label":"repeat","skippable":true,"reason":"重复 p8426 的观点","key":{"claim":[],"method":[],"fact":[],"minor":[]}}],"keyPoints":[{"point":"……","ids":["p8426"]}],"terms":[{"term":"……","explain":"……"}],"sectionTop":[]}
 paragraphs 必须包含本次发送的每一个段落 id，只能包含这些 id，顺序和发送顺序一致。
 如果用户只要求给出小节重点，改为只输出 json：{"sectionTop":[{"id":"p26931","n":1}]}
-如果用户要求生成本章要点清单，改为输出 json，要点的标准和 keyPoints 一样，不收练习题和评分说明，最多 8 条：
+如果用户要求生成本章要点清单，改为输出 json。清单里的要点指本章讲的观点、结论、方法和关键事实，不收练习题和评分说明，最多 8 条：
 {"overview":"本章概要，不超过 120 字","checklist":[{"point":"要点，不超过 40 字","paragraphIds":["p8426"]}]}`;
 
 export const SUPPLEMENT_NOTE =

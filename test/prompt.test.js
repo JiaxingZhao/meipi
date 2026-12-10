@@ -467,9 +467,14 @@ test('SYSTEM_PROMPT 的开头说明读者会跳过可跳过的段落；字段说
   assert.ok(order[0] > iBatch + 1);
   // 提示词里仍要出现 json 字样和输出格式示例
   assert.ok(SYSTEM_PROMPT.includes('输出必须是 json'));
-  // 要点清单那一行：标准同 keyPoints，不收练习题和评分说明，最多 8 条，示例保留
+  // 要点清单那一行：写明什么算要点，不收练习题和评分说明，最多 8 条，示例保留。
+  // 不写"标准和 keyPoints 一样"：keyPoints 排除"前面批次已经给过的要点"、ids 限本批，清单这一轮照搬会只剩很少几条。
   const iList = lines.findIndex((l) => l.startsWith('如果用户要求生成本章要点清单'));
-  assert.equal(lines[iList], '如果用户要求生成本章要点清单，改为输出 json，要点的标准和 keyPoints 一样，不收练习题和评分说明，最多 8 条：');
+  assert.equal(
+    lines[iList],
+    '如果用户要求生成本章要点清单，改为输出 json。清单里的要点指本章讲的观点、结论、方法和关键事实，不收练习题和评分说明，最多 8 条：',
+  );
+  assert.ok(!lines[iList].includes('keyPoints'));
   assert.ok(lines[iList + 1].startsWith('{"overview"'));
   // reason 说明读者已经从哪里知道了这些内容
   assert.ok(SYSTEM_PROMPT.includes('说明读者已经从哪一段知道了这些内容，或者为什么去掉不影响理解'));
