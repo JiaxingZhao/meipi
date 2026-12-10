@@ -127,8 +127,8 @@ test('刚好放得下的句子不会因为浮点误差被丢掉', () => {
 
 test('同一重要度下 label 的先后：core、evidence、example，其余最后', () => {
   // 五个段落各 100 字节，每段一句 10 字节的 2 级句。总长 500，比例 0.04 得预算 20：只放得下两句
-  // 五个有划线候选的 label，倒过来放：repeat、filler、example、evidence、core。heading 没有候选划线，不在这里
-  const labels = LABEL_IDS.filter((l) => l !== 'heading').reverse();
+  // 五个有划线候选的 label，倒过来放：repeat、filler、example、evidence、core。heading 和 exercise 没有候选划线，不在这里
+  const labels = LABEL_IDS.filter((l) => l !== 'heading' && l !== 'exercise').reverse();
   const results = {};
   labels.forEach((label, i) => {
     results[`p${i}`] = para(i * 100, 100, [[0, 10, 2]], { label });
@@ -143,8 +143,8 @@ test('同一重要度下 label 的先后：core、evidence、example，其余最
   assert.deepEqual(keptLabels(0.1), labels);
   // config.js 里 LABELS 的前三个就是这个顺序
   assert.deepEqual(LABEL_IDS.slice(0, 3), ['core', 'evidence', 'example']);
-  // 小标题是最后一个 label，不在排序的前三个里
-  assert.equal(LABEL_IDS[LABEL_IDS.length - 1], 'heading');
+  // 小标题和练习题是最后两个 label，不在排序的前三个里
+  assert.deepEqual(LABEL_IDS.slice(-2), ['heading', 'exercise']);
 });
 
 test('label 缺失或未知的段落排在已知 label 之后', () => {
@@ -355,6 +355,28 @@ test('label 为 heading 的结果（模型认出来的小标题）不计入预�
   assert.deepEqual(plain(selectSpans({ p100: title() }, 0.2)), { p100: [] });
 });
 
+test('label 为 exercise 的结果（练习题）同小标题：不计入预算的分母，也不选句，结果里仍有它的空数组', () => {
+  const body = () => para(0, 100, [[0, 10, 2], [20, 30, 2]]);
+  const drill = (extra = {}) => ({ start: 100, end: 200, label: 'exercise', skippable: false, batch: 1, spans: [], ...extra });
+  // 练习题 100 字节如果算进分母，总长 200，比例 0.1 的预算是 20，正文两句都保留；不算的话预算是 10，只保留第一句
+  const out = selectSpans({ p0: body(), p100: drill() }, 0.1);
+  assert.deepEqual(kept(out, 'p0', 0), [[0, 10]]);
+  assert.deepEqual(plain(out.p100), []);
+  assert.deepEqual(plain(selectSpans({ p0: body() }, 0.1)), plain({ p0: out.p0 }));
+  // 练习题在另一批里、或者没有 batch 字段，同样不算
+  assert.deepEqual(kept(selectSpans({ p0: body(), p100: drill({ batch: 2 }) }, 0.1), 'p0', 0), [[0, 10]]);
+  assert.deepEqual(kept(selectSpans({ p0: body(), p100: drill({ batch: undefined }) }, 0.1), 'p0', 0), [[0, 10]]);
+  // 练习题里就算有残留的 spans 也不会被选出来
+  const odd = selectSpans({ p0: body(), p100: drill({ spans: [[100, 110, 'claim', 3]] }) }, 0.5);
+  assert.deepEqual(plain(odd.p100), []);
+  assert.deepEqual(kept(odd, 'p0', 0), [[0, 10], [20, 30]]);
+  // 小标题和练习题同时存在时都不算：总长仍是正文的 100
+  const both = selectSpans({ p0: body(), p100: drill(), p200: { ...drill(), start: 200, end: 300, label: 'heading' } }, 0.1);
+  assert.deepEqual(kept(both, 'p0', 0), [[0, 10]]);
+  // 只有练习题的批没有任何划线，不报错
+  assert.deepEqual(plain(selectSpans({ p100: drill() }, 0.2)), { p100: [] });
+});
+
 // ---------- measureSpans ----------
 
 test('measureSpans：保留的划线字节数除以全部段落的字节数（含可跳过的），按字节算', () => {
@@ -377,6 +399,16 @@ test('measureSpans：label 为 heading 的结果不计入正文总量', () => {
   const selected = selectSpans(results, 0.2);
   assert.deepEqual(plain(measureSpans(results, selected)), { spanBytes: 10, totalBytes: 100, ratio: 0.1 });
   // 只有标题时总量为 0，占比是 null
+  assert.deepEqual(plain(measureSpans({ p100: results.p100 }, {})), { spanBytes: 0, totalBytes: 0, ratio: null });
+});
+
+test('measureSpans：label 为 exercise 的结果不计入正文总量', () => {
+  const results = {
+    p0: para(0, 100, [[0, 10, 2]]),
+    p100: { start: 100, end: 200, label: 'exercise', skippable: false, batch: 1, spans: [] },
+  };
+  const selected = selectSpans(results, 0.2);
+  assert.deepEqual(plain(measureSpans(results, selected)), { spanBytes: 10, totalBytes: 100, ratio: 0.1 });
   assert.deepEqual(plain(measureSpans({ p100: results.p100 }, {})), { spanBytes: 0, totalBytes: 0, ratio: null });
 });
 

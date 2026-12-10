@@ -135,23 +135,46 @@ function pointText(value, max) {
   return typeof value === 'string' ? truncate(value.trim(), max) : '';
 }
 
+// 把数组或 Set 形式的段落 id 收成 Set，只留字符串。不是数组也不是 Set 时是空集合。
+function toIdSet(value) {
+  const set = new Set();
+  if (Array.isArray(value) || value instanceof Set) {
+    for (const id of value) if (typeof id === 'string') set.add(id);
+  }
+  return set;
+}
+
+// 去掉练习题段落的 id。输入的 ids 已经是校验过的、不为空的数组。
+// 返回去掉之后剩下的 ids；为空说明这条只出自练习题，调用方要整条丢弃。
+function withoutExercises(ids, exerciseIds) {
+  return exerciseIds.size ? ids.filter((id) => !exerciseIds.has(id)) : ids;
+}
+
 // 校验一批段落的返回。
 //   expectedIds：本批发送的段落 id。
 //   unitCounts：{ 段落id: 该段的单元数 }，用来限定 key 里编号的范围；缺省或没有这个 id 时 marks 为空数组。
 //   knownIds：这一章前面批次已经有结果的段落 id，可以不传。模型常会引用前面批次的段落，要点的 ids 里这些也保留。
 //   sections：这一批的请求里列出的小节 [{ id, ids }]，可以不传（没列出小节时）。sectionTop 按它校验。
+//   priorExerciseIds：前面批次里 label 为 exercise 的段落 id（数组或 Set），可以不传。要点排除练习题时用，
+//     函数内部再并上本批结果里 label 为 exercise 的 id。
 // 返回 { results: { id: { label, skippable, summary, reason, marks } }, missing, extra, keyPoints, terms, sectionTop }
 //   missing：expectedIds 里没有得到有效结果的 id（缺失、label 非法都算）。
 //   extra：返回里出现、但不在 expectedIds 里的 id（已丢弃）。
 //   marks：[{ n, type, level }]，n 是句子编号，type 是 claim、method、fact 之一，level 是重要度 1 或 2，
 //     按 n 升序，解析规则见 toMarks。3 级的重点句不在 marks 里给出，见 sectionTop。
 //   key 缺失或不合法不算这一段缺失，marks 给空数组；skippable 为 true 的段落 marks 一律为空数组。
-//   label 为 heading（插件没认出来的小标题）时：skippable 强制为 false，reason 为空字符串，marks 为空数组，summary 照常校验。
+//   skippable 缺失或不是布尔值（也不是 "true"、"false" 字符串）时一律按 false：误标可跳过的代价（读者会直接跳过）
+//     比漏标大，和提示词里"拿不准填 false"一致，不再按 label 补默认值。
+//   label 为 heading（插件没认出来的小标题）或 exercise（练习题）时：skippable 强制为 false，reason 为空字符串，
+//     marks 为空数组，summary 照常校验。
 //   keyPoints：[{ point, ids }]。point 为空的丢弃，超过 LIMITS.keyPoint 的截断；
-//     ids 只保留本批 expectedIds 或 knownIds 里的，去重。过滤后为空（包括旧格式的字符串）时，
-//     ids 设为本批第一个段落的 id，否则这条要点在任何范围里都匹配不上，等于丢了。
+//     ids 只保留本批 expectedIds 或 knownIds 里的，去重。练习题的题目、答案、评分说明不是书里的要点：
+//       过滤后不为空时，去掉其中练习题段落的 id，去掉后为空的整条丢弃（它只出自练习题）；
+//       过滤后为空（包括旧格式的字符串）时，ids 设为本批第一个不是练习题的段落的 id，否则这条要点在任何范围里都匹配不上，
+//       等于丢了；本批有段落但全是练习题时没有这样的段落，整条丢弃。
+//       没有本批段落（expectedIds 为空）时没有兜底的 id，ids 为空，这条仍然保留。
 //   sectionTop：[{ section, id, n }]，见 validateSectionTop。缺失或结构不对时是空数组。
-export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = [], sections = []) {
+export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = [], sections = [], priorExerciseIds = []) {
   const counts = unitCounts && typeof unitCounts === 'object' ? unitCounts : {};
   const expected = Array.from(expectedIds || []);
   const expectedSet = new Set(expected);
@@ -170,19 +193,20 @@ export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []
     if (Object.hasOwn(results, id)) continue; // 重复的 id，保留第一个有效的
     if (!LABEL_IDS.includes(item.label)) continue; // label 非法，这一项算缺失
 
-    let skippable = toBool(item.skippable);
-    if (skippable === undefined) skippable = item.label === 'filler' || item.label === 'repeat';
+    // skippable 缺失或不是布尔值时按 false，不按 label 补默认值
+    let skippable = toBool(item.skippable) === true;
     if (item.label === 'core') skippable = false; // 核心论点一律不可跳过
-    // 小标题不是正文：不可跳过（正文上不变淡），没有跳过理由，也不划线。模型给的 skippable、reason、key 一律不要。
-    const heading = item.label === 'heading';
-    if (heading) skippable = false;
+    // 小标题和练习题不是论述正文：不可跳过（正文上不变淡），没有跳过理由，也不划线。
+    // 模型给的 skippable、reason、key 一律不要。
+    const nonProse = item.label === 'heading' || item.label === 'exercise';
+    if (nonProse) skippable = false;
 
     results[id] = {
       label: item.label,
       skippable,
       summary: toText(item.summary, LIMITS.summary),
-      reason: heading ? '' : toText(item.reason, LIMITS.reason),
-      marks: heading || skippable || !Object.hasOwn(counts, id) ? [] : toMarks(item.key, counts[id]),
+      reason: nonProse ? '' : toText(item.reason, LIMITS.reason),
+      marks: nonProse || skippable || !Object.hasOwn(counts, id) ? [] : toMarks(item.key, counts[id]),
     };
   }
 
@@ -191,13 +215,26 @@ export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []
   const keyPoints = [];
   if (value && Array.isArray(value.keyPoints)) {
     const allowed = new Set([...expected, ...Array.from(knownIds || [])]);
-    const fallback = expected.length ? [expected[0]] : [];
+    // 练习题段落：前面批次的，加上本批结果里 label 为 exercise 的
+    const exerciseIds = toIdSet(priorExerciseIds);
+    for (const [id, r] of Object.entries(results)) if (r.label === 'exercise') exerciseIds.add(id);
+    // 兜底的段落：本批第一个不是练习题的段落。本批有段落但全是练习题时没有，这时要点丢弃
+    const fallbackId = expected.find((id) => !exerciseIds.has(id));
+    const hasBatch = expected.length > 0;
     for (const k of value.keyPoints) {
       const isObject = k && typeof k === 'object' && !Array.isArray(k);
       const point = pointText(isObject ? k.point : k, LIMITS.keyPoint);
       if (!point) continue;
-      const ids = isObject ? toIds(k.ids, allowed) : [];
-      keyPoints.push({ point, ids: ids.length ? ids : [...fallback] });
+      const given = isObject ? toIds(k.ids, allowed) : [];
+      if (given.length) {
+        const ids = withoutExercises(given, exerciseIds);
+        if (ids.length === 0) continue; // 只出自练习题
+        keyPoints.push({ point, ids });
+      } else if (!hasBatch) {
+        keyPoints.push({ point, ids: [] });
+      } else if (fallbackId !== undefined) {
+        keyPoints.push({ point, ids: [fallbackId] });
+      }
     }
   }
 
@@ -217,21 +254,31 @@ export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []
 }
 
 // 校验要点清单。knownIds：本章已有结果的段落 id，paragraphIds 里只保留这些。
+// exerciseIds：本章 label 为 exercise 的段落 id（数组或 Set），可以不传。练习题不是书里的要点：
+// paragraphIds 先按 knownIds 过滤，过滤后不为空时再去掉练习题段落的 id，去掉后为空的整条丢弃（它只出自练习题）；
+// 模型本来就没给出有效 id 的条目照旧保留，paragraphIds 为空数组。
+// 最多保留 LIMITS.checklistPoints 条，丢弃的无效项不占名额（写法同 validateMerge）。
 // 返回 { overview, checklist: [{ point, paragraphIds }] }
-export function validateChecklist(value, knownIds) {
+export function validateChecklist(value, knownIds, exerciseIds = []) {
   const known = new Set(Array.from(knownIds || []));
+  const exercises = toIdSet(exerciseIds);
   const overview = toText(value && value.overview);
   const checklist = [];
   if (value && Array.isArray(value.checklist)) {
     for (const item of value.checklist) {
+      if (checklist.length >= LIMITS.checklistPoints) break;
       if (!item || typeof item !== 'object') continue;
       const point = toText(item.point);
       if (!point) continue;
-      const ids = [];
+      let ids = [];
       if (Array.isArray(item.paragraphIds)) {
         for (const id of item.paragraphIds) {
           if (typeof id === 'string' && known.has(id) && !ids.includes(id)) ids.push(id);
         }
+      }
+      if (ids.length) {
+        ids = withoutExercises(ids, exercises);
+        if (ids.length === 0) continue; // 只出自练习题
       }
       checklist.push({ point, paragraphIds: ids });
     }

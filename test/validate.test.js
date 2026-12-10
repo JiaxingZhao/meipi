@@ -65,7 +65,7 @@ test('validateBatch：core 被强制设为不可跳过', () => {
   assert.equal(r2.results.p1.skippable, false);
 });
 
-test('validateBatch：skippable 可以从字符串转换，缺失时按 label 给默认值', () => {
+test('validateBatch：skippable 可以从字符串转换，缺失或不是布尔值时一律按 false，不按 label 补默认值', () => {
   const r = validateBatch(
     {
       paragraphs: [
@@ -73,14 +73,24 @@ test('validateBatch：skippable 可以从字符串转换，缺失时按 label �
         item('p2', { label: 'evidence', skippable: ' False ' }),
         item('p3', { label: 'repeat', skippable: undefined }),
         item('p4', { label: 'example', skippable: 'maybe' }),
+        item('p5', { label: 'filler', skippable: null }),
+        item('p6', { label: 'repeat', skippable: 1 }),
+        item('p7', { label: 'filler', skippable: undefined }),
       ],
     },
-    ['p1', 'p2', 'p3', 'p4'],
+    ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'],
   );
   assert.equal(r.results.p1.skippable, true);
   assert.equal(r.results.p2.skippable, false);
-  assert.equal(r.results.p3.skippable, true);
+  // filler 和 repeat 缺失 skippable 时也是 false：误标可跳过的代价比漏标大
+  assert.equal(r.results.p3.skippable, false);
   assert.equal(r.results.p4.skippable, false);
+  assert.equal(r.results.p5.skippable, false);
+  assert.equal(r.results.p6.skippable, false);
+  assert.equal(r.results.p7.skippable, false);
+  // 没有 skippable 字段（不是值为 undefined）的情形同样
+  const bare = validateBatch({ paragraphs: [{ id: 'p1', label: 'repeat', summary: 's', reason: '重复' }] }, ['p1']);
+  assert.equal(bare.results.p1.skippable, false);
 });
 
 test('validateBatch：summary 截断到 80 字，reason 截断到 60 字，且先 trim', () => {
@@ -235,8 +245,8 @@ test('validateBatch：key 缺失或既不是数组也不是对象时 marks 为�
 test('validateBatch：skippable 为 true 的段落 marks 强制为空数组', () => {
   assert.deepEqual(keyOf([1, 2], 3, { label: 'filler', skippable: true }), []);
   assert.deepEqual(keyOf([1, 2], 3, { label: 'evidence', skippable: 'true' }), []);
-  // skippable 缺失时按 label 推断：filler 和 repeat 是 true，所以 marks 也是空
-  assert.deepEqual(keyOf([1, 2], 3, { label: 'repeat', skippable: undefined }), []);
+  // skippable 缺失时按 false：repeat 的 marks 照常保留
+  assert.deepEqual(keyOf([1, 2], 3, { label: 'repeat', skippable: undefined }), [1, 2]);
   // 不可跳过的段落保留 marks；core 的 skippable 被强制为 false，所以 marks 保留
   assert.deepEqual(keyOf([1, 2], 3, { label: 'evidence', skippable: false }), [1, 2]);
   assert.deepEqual(keyOf([1, 2], 3, { label: 'core', skippable: true }), [1, 2]);
@@ -468,6 +478,48 @@ test('validateBatch：heading 和其他 label 混在一批里，只有 heading �
   assert.deepEqual(r.results.p3, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', marks: [] });
 });
 
+// ---------- exercise ----------
+
+test('validateBatch：label 为 exercise 是合法的 label，summary 照常保留', () => {
+  const r = validateBatch(
+    { paragraphs: [item('p1', { label: 'exercise', skippable: false, summary: '第 3 题的选项', reason: '' })] },
+    ['p1'],
+    { p1: 1 },
+  );
+  assert.deepEqual(r.missing, []);
+  assert.deepEqual(r.results.p1, { label: 'exercise', skippable: false, summary: '第 3 题的选项', reason: '', marks: [] });
+});
+
+test('validateBatch：label 为 exercise 时 skippable 强制为 false（给了 true、字符串 true、缺失都一样），reason 置空，key 清空', () => {
+  for (const skippable of [true, 'true', 'TRUE', undefined, 'maybe']) {
+    const r = validateBatch(
+      { paragraphs: [item('p1', { label: 'exercise', skippable, reason: '只是选项', key: { claim: [1], method: [2], minor: [2] } })] },
+      ['p1'],
+      { p1: 3 },
+    );
+    assert.deepEqual(r.results.p1, { label: 'exercise', skippable: false, summary: '概括', reason: '', marks: [] }, String(skippable));
+  }
+  // 旧格式的数组 key 也一样
+  assert.deepEqual(validateBatch({ paragraphs: [item('p1', { label: 'exercise', key: [1, 2] })] }, ['p1'], { p1: 3 }).results.p1.marks, []);
+});
+
+test('validateBatch：exercise 和其他 label 混在一批里，只有 exercise 被清理', () => {
+  const r = validateBatch(
+    {
+      paragraphs: [
+        item('p1', { label: 'exercise', skippable: true, reason: '选项', key: { claim: [1] } }),
+        item('p2', { label: 'evidence', key: { claim: [1] } }),
+        item('p3', { label: 'filler', skippable: true, reason: '过渡' }),
+      ],
+    },
+    ['p1', 'p2', 'p3'],
+    { p1: 1, p2: 1, p3: 1 },
+  );
+  assert.deepEqual(r.results.p1, { label: 'exercise', skippable: false, summary: '概括', reason: '', marks: [] });
+  assert.deepEqual(r.results.p2.marks, [{ n: 1, type: 'claim', level: 2 }]);
+  assert.deepEqual(r.results.p3, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', marks: [] });
+});
+
 // ---------- sectionTop ----------
 
 // 列出的两个小节：S1 含 p1、p2、p3，S2 含 p4
@@ -634,6 +686,129 @@ test('validateBatch：keyPoints 不是数组时为空数组，不抛异常', () 
   for (const bad of [undefined, null, 'x', 5, { point: 'a' }]) {
     assert.deepEqual(pointsOf(bad, ['p1'], []), [], String(bad));
   }
+});
+
+// 本批发送 p1（正文）、p2（练习题）、p3（练习题）、p4（正文），返回里把 p2、p3 标成 exercise
+function exerciseBatch(keyPoints, { expected = ['p1', 'p2', 'p3', 'p4'], labels = { p2: 'exercise', p3: 'exercise' }, known = [], prior } = {}) {
+  const paragraphs = expected.map((id) => item(id, { label: labels[id] || 'evidence' }));
+  return validateBatch({ paragraphs, keyPoints }, expected, {}, known, [], prior).keyPoints;
+}
+
+test('validateBatch：要点的 ids 过滤后不为空时去掉练习题段落，去掉后为空的整条丢弃，其余保持原样', () => {
+  const got = exerciseBatch([
+    { point: '只出自练习题', ids: ['p2'] },
+    { point: '两个练习题', ids: ['p3', 'p2'] },
+    { point: '正文和练习题都有', ids: ['p2', 'p4', 'p3', 'p1'] },
+    { point: '只出自正文', ids: ['p4'] },
+  ]);
+  assert.deepEqual(got, [
+    { point: '正文和练习题都有', ids: ['p4', 'p1'] },
+    { point: '只出自正文', ids: ['p4'] },
+  ]);
+});
+
+test('validateBatch：要点只出自练习题，但 ids 里还有不认识的 id：不认识的先被过滤，所以仍然整条丢弃', () => {
+  assert.deepEqual(exerciseBatch([{ point: '甲', ids: ['p9', 'p2'] }]), []);
+});
+
+test('validateBatch：要点的 ids 过滤后为空时，记到本批第一个不是练习题的段落；本批全是练习题就丢弃', () => {
+  // 本批第一个段落 p1 就是练习题：兜底改成 p3 之后第一个不是练习题的 p4
+  const got = exerciseBatch(
+    [
+      { point: '全是错的 id', ids: ['p9'] },
+      { point: '没有 ids' },
+      '旧格式的字符串',
+    ],
+    { labels: { p1: 'exercise', p2: 'exercise', p3: 'exercise' } },
+  );
+  assert.deepEqual(got, [
+    { point: '全是错的 id', ids: ['p4'] },
+    { point: '没有 ids', ids: ['p4'] },
+    { point: '旧格式的字符串', ids: ['p4'] },
+  ]);
+  // 第一个段落不是练习题时兜底不变（对照）
+  assert.deepEqual(exerciseBatch([{ point: '没有 ids' }]), [{ point: '没有 ids', ids: ['p1'] }]);
+  // 本批全是练习题：没有可兜底的段落，这几条要点丢弃；ids 有效但只出自练习题的也丢弃
+  const allExercise = { labels: { p1: 'exercise', p2: 'exercise', p3: 'exercise', p4: 'exercise' } };
+  assert.deepEqual(exerciseBatch([{ point: '甲' }, { point: '乙', ids: ['p9'] }, '丙', { point: '丁', ids: ['p1'] }], allExercise), []);
+});
+
+test('validateBatch：前面批次的练习题 id（第六个参数，数组或 Set）也被排除，本批和前面批次的练习题合在一起算', () => {
+  const kp = [
+    { point: '只引用前面的练习题', ids: ['p50'] },
+    { point: '前面的练习题加本批正文', ids: ['p50', 'p1'] },
+    { point: '引用前面的正文', ids: ['p60'] },
+  ];
+  for (const prior of [['p50'], new Set(['p50'])]) {
+    assert.deepEqual(exerciseBatch(kp, { known: ['p50', 'p60'], prior }), [
+      { point: '前面的练习题加本批正文', ids: ['p1'] },
+      { point: '引用前面的正文', ids: ['p60'] },
+    ]);
+  }
+  // 不传第六个参数时，前面批次的练习题照旧保留（只认得出本批的练习题）
+  assert.equal(exerciseBatch(kp, { known: ['p50', 'p60'] }).length, 3);
+  // 第六个参数不是数组也不是 Set 时当空处理，不抛异常
+  for (const bad of [null, 'p50', 5, {}]) assert.equal(exerciseBatch(kp, { known: ['p50', 'p60'], prior: bad }).length, 3);
+});
+
+test('validateBatch：本批里被标成 exercise 的段落，模型 keyPoints 引用它时按练习题处理；没标 exercise 的段落不受影响', () => {
+  // 对照：同样的要点，p2 不是 exercise 时保留
+  assert.deepEqual(exerciseBatch([{ point: '甲', ids: ['p2'] }], { labels: {} }), [{ point: '甲', ids: ['p2'] }]);
+  assert.deepEqual(exerciseBatch([{ point: '甲', ids: ['p2'] }]), []);
+});
+
+test('validateBatch：没有本批段落时没有兜底的 id，要点 ids 为空但仍然保留（不是整批练习题）', () => {
+  assert.deepEqual(validateBatch({ paragraphs: [], keyPoints: [{ point: '甲' }] }, [], {}, [], [], ['p1']).keyPoints, [{ point: '甲', ids: [] }]);
+});
+
+test('validateChecklist：paragraphIds 去掉练习题段落后为空的整条丢弃，还有正文段落的保留并去掉练习题 id', () => {
+  const r = validateChecklist(
+    {
+      overview: '概要',
+      checklist: [
+        { point: '只出自练习题', paragraphIds: ['p2', 'p3'] },
+        { point: '混合', paragraphIds: ['p2', 'p1', 'p3'] },
+        { point: '只出自正文', paragraphIds: ['p1'] },
+        { point: '不认识的 id 加练习题', paragraphIds: ['p9', 'p2'] },
+        { point: '模型本来就没给有效 id，照旧保留' },
+        { point: '同上', paragraphIds: ['p9'] },
+      ],
+    },
+    ['p1', 'p2', 'p3'],
+    ['p2', 'p3'],
+  );
+  assert.equal(r.overview, '概要');
+  assert.deepEqual(r.checklist, [
+    { point: '混合', paragraphIds: ['p1'] },
+    { point: '只出自正文', paragraphIds: ['p1'] },
+    { point: '模型本来就没给有效 id，照旧保留', paragraphIds: [] },
+    { point: '同上', paragraphIds: [] },
+  ]);
+  // exerciseIds 可以是 Set，也可以不传（不传时练习题照旧保留）
+  const viaSet = validateChecklist({ checklist: [{ point: 'a', paragraphIds: ['p2'] }] }, ['p2'], new Set(['p2']));
+  assert.deepEqual(viaSet.checklist, []);
+  const none = validateChecklist({ checklist: [{ point: 'a', paragraphIds: ['p2'] }] }, ['p2']);
+  assert.deepEqual(none.checklist, [{ point: 'a', paragraphIds: ['p2'] }]);
+});
+
+test('配置：章节清单最多保留 8 条', () => {
+  assert.equal(LIMITS.checklistPoints, 8);
+});
+
+test('validateChecklist：最多保留 LIMITS.checklistPoints 条，丢弃的无效项（空 point、只出自练习题）不占名额', () => {
+  const items = [
+    { point: '', paragraphIds: ['p1'] },
+    { point: '只出自练习题', paragraphIds: ['p2'] },
+    ...Array.from({ length: 12 }, (_, i) => ({ point: `第${i + 1}条`, paragraphIds: ['p1'] })),
+  ];
+  const got = validateChecklist({ overview: 'x', checklist: items }, ['p1', 'p2'], ['p2']).checklist;
+  assert.equal(got.length, 8);
+  assert.deepEqual(
+    got.map((k) => k.point),
+    ['第1条', '第2条', '第3条', '第4条', '第5条', '第6条', '第7条', '第8条'],
+  );
+  // 刚好 8 条时全部保留
+  assert.equal(validateChecklist({ checklist: items.slice(2, 10) }, ['p1']).checklist.length, 8);
 });
 
 test('validateMerge：ids 只保留 knownIds 里的，去重；point 为空的丢弃，过长的截断', () => {

@@ -1139,7 +1139,7 @@ test('summarizeResults：已分析段数、各类段数、各类划线句数、�
   };
   const r = summarizeResults(results);
   assert.equal(r.analyzed, 6);
-  assert.deepEqual(r.byLabel, { core: 1, evidence: 2, example: 1, filler: 1, repeat: 1, heading: 0 });
+  assert.deepEqual(r.byLabel, { core: 1, evidence: 2, example: 1, filler: 1, repeat: 1, heading: 0, exercise: 0 });
   assert.deepEqual(r.byMark, { claim: 1, method: 2, fact: 3 });
   assert.equal(r.skippable, 3);
   assert.equal(r.chars, 400);
@@ -1185,6 +1185,24 @@ test('summarizeResults：heading 结果计入已分析和各类段数，但不�
   assert.equal(summarizeResults({ p1: { label: 'heading', skippable: false, chars: 50, keyChars: 0 } }).ratio, null);
 });
 
+test('summarizeResults：exercise 结果计入已分析和各类段数，但不计入正文字数，候选划线占比不被练习题稀释', () => {
+  const r = summarizeResults({
+    p0: { label: 'evidence', skippable: false, chars: 100, keyChars: 20, spans: [[0, 9, 'claim', 2]] },
+    p1: { label: 'exercise', skippable: false, chars: 60, keyChars: 0, spans: [] },
+    p2: { label: 'heading', skippable: false, chars: 10, keyChars: 0, spans: [] },
+    p3: { label: 'exercise', skippable: false, chars: 40, keyChars: 0, spans: [] },
+  });
+  assert.equal(r.analyzed, 4);
+  assert.equal(r.byLabel.exercise, 2);
+  assert.equal(r.byLabel.heading, 1);
+  assert.equal(r.skippable, 0);
+  assert.equal(r.chars, 100);
+  assert.equal(r.keyChars, 20);
+  assert.equal(r.ratio, 20 / 100);
+  // 只有练习题时没有正文，占比为 null
+  assert.equal(summarizeResults({ p1: { label: 'exercise', skippable: false, chars: 50, keyChars: 0 } }).ratio, null);
+});
+
 test('summarizeResults：没有带 chars 的结果时占比为 null，空输入不报错', () => {
   const none = summarizeResults({ p0: { label: 'core', skippable: false } });
   assert.equal(none.analyzed, 1);
@@ -1197,7 +1215,7 @@ test('summarizeResults：没有带 chars 的结果时占比为 null，空输入�
       [r.analyzed, r.skippable, r.chars, r.keyChars, r.ratio],
       [0, 0, 0, 0, null],
     );
-    assert.deepEqual(r.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0, heading: 0 });
+    assert.deepEqual(r.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0, heading: 0, exercise: 0 });
     assert.deepEqual(r.byMark, { claim: 0, method: 0, fact: 0 });
   }
   // chars 为 0 的结果不会造成除零
@@ -1205,7 +1223,7 @@ test('summarizeResults：没有带 chars 的结果时占比为 null，空输入�
   // 未知的 label 不计入各类，但仍算已分析
   const odd = summarizeResults({ p0: { label: 'bogus', skippable: false, chars: 10, keyChars: 5 } });
   assert.equal(odd.analyzed, 1);
-  assert.deepEqual(odd.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0, heading: 0 });
+  assert.deepEqual(odd.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0, heading: 0, exercise: 0 });
 });
 
 // ---------- 术语缓存（整本书一份） ----------
@@ -2179,4 +2197,182 @@ test('批次里标出的 heading 段落是小节边界：这一轮结束时它�
   assert.equal(client.calls.length, 3);
   assert.deepEqual(sectionLines(client.calls[2].last), ['- 「决策树」：p300 到 p300']);
   assert.deepEqual(Object.keys(storage.map.get(SKEY).sectionTops).sort(), ['p100', 'p300']);
+});
+
+// ---------- 模型标成 exercise 的练习题 ----------
+
+// 把某些段落的结果改成 exercise，并故意带上跳过理由、划线句等模型不该给的内容，看校验是否清掉。
+function withExerciseLabel(content, ids) {
+  const obj = JSON.parse(content);
+  for (const item of obj.paragraphs) {
+    if (!ids.includes(item.id)) continue;
+    item.label = 'exercise';
+    item.skippable = true;
+    item.summary = '第 3 题的选项';
+    item.reason = '只是选项';
+    item.key = { claim: [1, 2], method: [3], fact: [], minor: [3] };
+  }
+  return JSON.stringify(obj);
+}
+
+test('模型把一段标成 exercise：skippable 为 false、reason 为空、没有划线句；result key 里也一样；相邻正文不受影响', async () => {
+  const list = [withUnits(para(1)), withUnits(para(2, { text: '2.A和B' })), withUnits(para(3))];
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({
+      content: withExerciseLabel(sectionContent(ids, { keys: { p100: { claim: [1] }, p300: { claim: [2] } } }), ['p200']),
+    }),
+  });
+  await analyzer.analyzePending(CH, list);
+  const r = storage.map.get(SKEY).results;
+  assert.equal(r.p200.label, 'exercise');
+  assert.equal(r.p200.skippable, false);
+  assert.equal(r.p200.reason, '');
+  assert.deepEqual(r.p200.marks, []);
+  assert.deepEqual(r.p200.spans, []);
+  assert.deepEqual(r.p300.marks, [{ n: 2, type: 'claim', level: 2 }]);
+  const compact = storage.map.get(RKEY).p200;
+  assert.deepEqual([compact.label, compact.skippable, compact.spans], ['exercise', false, []]);
+});
+
+test('结果的 para：模型标成 exercise 的段落仍是正文，占段号，也写 page、para（和 heading 不同）', async () => {
+  // 版面同 heading 的那一条：第 1 页 A、B，B 延续到第 2 页，第 2 页还有 C。模型把 A 标成练习题。
+  const page1 = makePage({
+    beginOffset: 0,
+    pageIndex: 0,
+    lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(10, 3) }],
+  });
+  const page2 = makePage({
+    beginOffset: page1.endOffset,
+    pageIndex: 1,
+    lines: [{ text: chars(10, 4) }, { text: chars(4, 5) }, { text: chars(8, 6), x: 80 }, { text: chars(10, 7) }],
+  });
+  const { paragraphs } = segmentChapter([page1, page2]);
+  const [a, b, c] = paragraphs;
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => {
+      const obj = JSON.parse(validContent(ids));
+      for (const item of obj.paragraphs) if (item.id === a.id) item.label = 'exercise';
+      return { content: JSON.stringify(obj) };
+    },
+  });
+  await analyzer.analyzePending(CH, paragraphs, { includeTrailing: true });
+  const session = storage.map.get(SKEY);
+  assert.equal(session.results[a.id].label, 'exercise');
+  assert.deepEqual([session.results[a.id].page, session.results[a.id].para], [1, 1]);
+  assert.deepEqual([session.results[b.id].page, session.results[b.id].para], [1, 2]);
+  assert.deepEqual([session.results[c.id].page, session.results[c.id].para], [2, 2]);
+});
+
+test('要点排除练习题：本批标成 exercise 的段落、前面批次的练习题（传给校验的 id），只出自它们的要点丢弃，混合的去掉练习题 id', async () => {
+  const { analyzer, storage } = setup({
+    maxBatchChars: 20,
+    handler: ({ idx, ids }) => {
+      // 第一批 p0、p100：p100 是练习题；第二批 p200、p300：p200 是练习题
+      const content = JSON.parse(withExerciseLabel(validContent(ids), idx === 0 ? ['p100'] : ['p200']));
+      content.keyPoints =
+        idx === 0
+          ? [
+              { point: '出自练习题', ids: ['p100'] },
+              { point: '出自正文', ids: ['p0'] },
+            ]
+          : [
+              { point: '引用前面批次的练习题', ids: ['p100'] }, // 前面批次的练习题
+              { point: '本批的练习题', ids: ['p200'] },
+              { point: '前面的练习题加本批正文', ids: ['p100', 'p300'] },
+              { point: '没有有效 id', ids: ['p9999'] }, // 兜底到本批第一个不是练习题的段落 p300
+            ];
+      return { content: JSON.stringify(content) };
+    },
+  });
+  await analyzer.analyzePending(CH, paras(4));
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(session.keyPoints, [
+    { point: '出自正文', ids: ['p0'] },
+    { point: '前面的练习题加本批正文', ids: ['p300'] },
+    { point: '没有有效 id', ids: ['p300'] },
+  ]);
+});
+
+test('要点排除练习题：整批都是练习题时，模型给的要点全部丢弃，不记到第一个段落上', async () => {
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => {
+      const content = JSON.parse(validContent(ids, { label: 'exercise' }));
+      content.keyPoints = [{ point: '评分说明', ids: [ids[0]] }, { point: '没有 ids' }];
+      return { content: JSON.stringify(content) };
+    },
+  });
+  await analyzer.analyzePending(CH, paras(3));
+  const session = storage.map.get(SKEY);
+  assert.equal(Object.keys(session.results).length, 3);
+  assert.deepEqual(session.keyPoints, []);
+});
+
+test('sectionTop 选在模型标成 exercise 的段落上：忽略，不往练习题里插入 3 级划线句', async () => {
+  // 甲小节（p100、p200、p300）被小标题"乙"结束，在同一批里列出；p200 在这一批里被模型标成 exercise，
+  // 列小节名单时它还没有结果，所以仍在甲的 ids 里，模型把重点句选在了它上面
+  const list = [heading(0, '甲'), withUnits(para(1)), withUnits(para(2, { text: '2.A和B' })), withUnits(para(3)), heading(4, '乙'), withUnits(para(5))];
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({
+      content: withExerciseLabel(
+        sectionContent(ids, { keys: { p100: { claim: [1] }, p300: { claim: [2] } }, sectionTop: [{ id: 'p200', n: 2 }] }),
+        ['p200'],
+      ),
+    }),
+  });
+  await analyzer.analyzePending(CH, list);
+  const session = storage.map.get(SKEY);
+  assert.equal(session.results.p200.label, 'exercise');
+  assert.deepEqual(session.results.p200.marks, []);
+  assert.deepEqual(session.results.p200.spans, []);
+  assert.equal(session.results.p200.keyChars, 0);
+  assert.deepEqual(storage.map.get(RKEY).p200.spans, []);
+  // 这一节记为处理过，但没有标上句子
+  assert.deepEqual(session.sectionTops.p100.picks, []);
+  const log = session.batches.at(-1);
+  assert.deepEqual([log.sections, log.tops], [1, 0]);
+});
+
+test('sectionTop 选在前面批次已经标成 exercise 的段落上：同样忽略', async () => {
+  // 第一批只有 p100（练习题），第二批在"乙"出现后列出甲小节，模型选了 p100 上的句子
+  const first = [heading(0, '甲'), withUnits(para(1)), withUnits(para(2))];
+  const { analyzer, storage } = setup({
+    handler: ({ idx, ids }) =>
+      idx === 0
+        ? { content: withExerciseLabel(sectionContent(ids, { keys: { p200: { claim: [1] } } }), ['p100']) }
+        : { content: sectionContent(ids, { keys: { p500: { claim: [1] } }, sectionTop: [{ id: 'p100', n: 1 }] }) },
+  });
+  await analyzer.analyzePending(CH, first);
+  await analyzer.analyzePending(CH, [...first, heading(4, '乙'), withUnits(para(5))]);
+  const session = storage.map.get(SKEY);
+  assert.equal(session.results.p100.label, 'exercise');
+  assert.deepEqual(session.results.p100.spans, []);
+  assert.deepEqual(session.sectionTops.p100.picks, []);
+});
+
+test('生成清单：练习题的 id 传给校验，只出自练习题的条目丢弃，混合的去掉练习题 id，最多 8 条', async () => {
+  const { analyzer, storage } = setup({
+    maxBatchChars: 20,
+    handler: ({ idx, ids, last }) => {
+      if (last.includes('要点清单')) {
+        return {
+          content: JSON.stringify({
+            overview: '本章概要',
+            checklist: [
+              { point: '评分说明', paragraphIds: ['p100'] },
+              { point: '混合', paragraphIds: ['p100', 'p200'] },
+              ...Array.from({ length: 10 }, (_, i) => ({ point: `要点${i + 1}`, paragraphIds: ['p0'] })),
+            ],
+          }),
+        };
+      }
+      return { content: idx === 0 ? withExerciseLabel(validContent(ids), ['p100']) : validContent(ids) };
+    },
+  });
+  const r = await analyzer.generateChecklist(CH, paras(3));
+  assert.deepEqual(r, { ok: true, error: null });
+  const list = storage.map.get(SKEY).checklist.checklist;
+  assert.equal(list.length, 8);
+  assert.deepEqual(list[0], { point: '混合', paragraphIds: ['p200'] });
+  assert.ok(!list.some((x) => x.point === '评分说明'));
+  assert.deepEqual(list.at(-1), { point: '要点7', paragraphIds: ['p0'] });
 });

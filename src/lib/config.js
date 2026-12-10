@@ -7,7 +7,8 @@
 // 配色方案的 id 存在设置的 lineScheme 里，默认值要在 line-style.js 的 SCHEME_IDS 里。
 // 阅读页图例（src/content/legend.js）的 LEGEND_ITEMS 还带着下面 MARK_TYPES 里类型名的副本，改名时一并修改，测试里有对照。
 // 选句（src/content/mark-select.js）带着下面 LABELS 的 id 和顺序（core、evidence、example 先选）的副本，
-// 以及 heading 这个 id（小标题不计入划线预算）、默认划线比例（DEFAULT_SETTINGS.markRatio）的副本，改动时一并修改，测试里有对照。
+// 以及 heading、exercise 这两个 id（小标题和练习题不是正文论述，不计入划线预算）、
+// 默认划线比例（DEFAULT_SETTINGS.markRatio）的副本，改动时一并修改，测试里有对照。
 // 阅读速度相关的两个 classic script 也是同样的情况：
 // 下面的 PACE 是 pace-core.js 里 PACE 的参考副本，以 pace-core.js 为准；
 // pace.js 里的存储 key 前缀是 paceKey 的副本。改动时必须同步。
@@ -108,11 +109,14 @@ export const LIMITS = {
   keyPoint: 60, // 要点的文字，提示词要求不超过 40 字，这里是宽松的上限
   mergePoints: 5, // 中途整理最多保留几条，和 prompt.js 里 MERGE_PROMPT 写的"最多 5 条"一致
   sectionTops: 2, // 每个小节最多保留几句重点句，和 prompt.js 里 SYSTEM_PROMPT 写的"最多 2 句"一致
+  checklistPoints: 8, // 章节清单最多保留几条，和 prompt.js 里 SYSTEM_PROMPT 写的"最多 8 条"一致
 };
 
-// 六类标签。name 是界面上的中文名，color 是侧边栏卡片上的色块颜色。
+// 七类标签。name 是界面上的中文名，color 是侧边栏卡片上的色块颜色。
 // heading 是插件分段时没认出来的小标题（字号和正文一样），由模型标出；它不是正文，不画遮罩、不划线。
 // 侧边栏把它画成标题卡片，不显示色块，这里的颜色只是让每个标签都有 color 字段。
+// exercise 是练习题：题干、选项、答案、解析和练习后面的评分说明。它不是论述正文，没有可不可以跳过的问题：
+// 不可跳过（不画遮罩）、不划线，也不进要点和章节清单；侧边栏按普通卡片显示，色块是"练习题"。
 export const LABELS = {
   core: { name: '核心论点', color: '#f5b400' },
   evidence: { name: '论据', color: '#4285f4' },
@@ -120,6 +124,7 @@ export const LABELS = {
   filler: { name: '修饰过渡', color: '#9aa0a6' },
   repeat: { name: '重复', color: '#b0a090' },
   heading: { name: '小标题', color: '#5f6368' },
+  exercise: { name: '练习题', color: '#26a69a' },
 };
 export const LABEL_IDS = Object.keys(LABELS);
 

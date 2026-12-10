@@ -193,14 +193,26 @@ export function keySentences(p, result) {
   return out;
 }
 
+// 不是正文论述的 label：小标题和练习题。不计入划线预算的分母、不选重点句。
+function isNonProseLabel(label) {
+  return label === 'heading' || label === 'exercise';
+}
+
+// 一章已有结果里 label 为 exercise 的段落 id。要点和清单用它排除只出自练习题的条目。
+function exerciseIdsOf(results) {
+  return Object.entries(results || {})
+    .filter(([, r]) => r && r.label === 'exercise')
+    .map(([id]) => id);
+}
+
 // 汇总一章的分析结果，给设置页里的"调试信息"用。
 // 返回 { analyzed, byLabel, byMark, byLevel, skippable, keyChars, chars, ratio }：
 //   analyzed：有结果的段落数；byLabel：各类段落数；skippable：可跳过的段落数
 //   byMark：{ claim, method, fact }，各类划线句的数量，按 spans 计，缺 type 或 type 未知的算 claim
 //   byLevel：{ 1, 2, 3 }，各重要度的划线句数量，按 spans 计，缺 level 或 level 不是 1、2、3 的算 2
 //   keyChars、chars：候选划线字数合计（模型给出的全部划线句）、正文字数合计，只统计带 chars 字段的结果（旧结果没有）。
-//     label 为 heading 的结果（模型认出来的小标题）不算正文，不计入 chars，和选句时不把标题算进划线预算保持一致；
-//     它仍然计入 analyzed 和 byLabel，调试信息里能看到"小标题 N"。
+//     label 为 heading（模型认出来的小标题）或 exercise（练习题）的结果不算正文论述，不计入 chars，
+//     和选句时不把它们算进划线预算保持一致；它们仍然计入 analyzed 和 byLabel，调试信息里能看到"小标题 N"、"练习题 N"。
 //   ratio：候选划线占比 keyChars / chars，chars 合计为 0 时是 null。这只是模型给出的候选，
 //     实际画出来的占比还要经过 mark-select.js 按设置里的比例选句，由侧边栏另算。
 export function summarizeResults(results) {
@@ -219,7 +231,7 @@ export function summarizeResults(results) {
         out.byLevel[markLevelOf(span)] += 1;
       }
     }
-    if (Number.isFinite(r.chars) && r.label !== 'heading') {
+    if (Number.isFinite(r.chars) && !isNonProseLabel(r.label)) {
       out.chars += r.chars;
       out.keyChars += Number.isFinite(r.keyChars) ? r.keyChars : 0;
     }
@@ -498,11 +510,12 @@ export function createAnalyzer({
   // 应用一次请求里的 sectionTop，并把这次列出的所有小节记进 session.sectionTops（模型什么也没给也是结论，之后不再列）。
   // picks 是 validateSectionTop 的结果。记录里的 picks 只放真正标上了的句子。返回标上的句数。
   function applySectionTops(session, ctx, listed, picks) {
-    // 模型认出来的小标题（结果的 label 为 heading）不是正文：小节名单是批次发出之前列的，和这个小标题同批的段落
-    // 当时还没有结果，所以它可能还在某个小节的 ids 里，模型也可能把重点句选在它上面。它的 skippable 是 false、marks 为空，
-    // 不排除的话 applyPick 会往里插入一句 3 级划线，所以这里不收它，选在它上面的重点句一律忽略。
-    const isHeading = (id) => Object.hasOwn(session.results, id) && session.results[id].label === 'heading';
-    const byId = new Map(ctx.paragraphs.filter((p) => p && p.kind === 'text' && !isHeading(p.id)).map((p) => [p.id, p]));
+    // 模型认出来的小标题（结果的 label 为 heading）和练习题（label 为 exercise）不是正文论述：小节名单是批次发出之前列的，
+    // 和它们同批的段落当时还没有结果，所以它们可能还在某个小节的 ids 里，模型也可能把重点句选在它们上面。
+    // 它们的 skippable 是 false、marks 为空，不排除的话 applyPick 会往里插入一句 3 级划线，
+    // 所以这里不收它们，选在它们上面的重点句一律忽略（练习题不选重点句）。
+    const isNonProse = (id) => Object.hasOwn(session.results, id) && isNonProseLabel(session.results[id].label);
+    const byId = new Map(ctx.paragraphs.filter((p) => p && p.kind === 'text' && !isNonProse(p.id)).map((p) => [p.id, p]));
     let tops = 0;
     for (const s of listed) {
       const applied = [];
@@ -584,8 +597,9 @@ export function createAnalyzer({
       return;
     }
 
-    // 模型常会让要点引用前面批次的段落，这些 id 也算有效（此时本批的结果还没写进 session.results）
-    const v = validateBatch(parsed.value, ids, unitCounts, Object.keys(session.results), listed);
+    // 模型常会让要点引用前面批次的段落，这些 id 也算有效（此时本批的结果还没写进 session.results）。
+    // 前面批次里的练习题 id 一并传入：只出自练习题的要点要丢弃（本批的练习题由 validateBatch 自己从结果里认）。
+    const v = validateBatch(parsed.value, ids, unitCounts, Object.keys(session.results), listed, exerciseIdsOf(session.results));
     const okIds = Object.keys(v.results);
     if (okIds.length === 0) {
       markFailed(session, ids);
@@ -840,7 +854,7 @@ export function createAnalyzer({
     else if (!call.parsed.ok) error = call.parsed.error === 'empty' ? '返回内容为空' : '返回内容不是合法的 json';
     let checked = null;
     if (!error) {
-      checked = validateChecklist(call.parsed.value, knownIds);
+      checked = validateChecklist(call.parsed.value, knownIds, exerciseIdsOf(session.results));
       if (!checked.overview && checked.checklist.length === 0) error = '返回里没有有效的要点清单';
     }
     if (error) {
