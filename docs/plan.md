@@ -661,3 +661,83 @@ config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
 ### 12.6 README
 
 "工作方式"里的高亮规则改成三套配色；目录补上 line-style.js 和 legend.js；验证步骤和设置说明补上"配色"和"图例"。
+
+## 13. v0.6：要点按范围显示，边读边记，攒够或读到章末自动整理，术语按整本书缓存
+
+目标：要点页可以切换"本屏、本屏 + 上屏、本章"三种范围，默认"本屏 + 上屏"，记住上次的选择；要点边读边记，长章节攒够 8 条就自动整理一次，读到章末再整理全章一次；术语整本书只解释一次。
+
+### 13.1 已确认的需求
+
+- 跨章节：本屏和本屏 + 上屏按页取，横跨两章时两章的要点都显示，先列前一章；"本章"以屏幕上第一页所在的章为准（content.js 上报的 chapterId 已经是这个规则）。
+- 本章要点边读边记：只收已经看过的屏里的要点，阅读器预加载、还没读到的不显示。
+- 长章节：看过的、还没整理的要点攒到 8 条，自动整理一次"到目前为止"。
+- 章末：读到章节结尾时自动整理全章一次；一章看过的要点不超过 3 条时不整理。
+- 术语按整本书缓存，一个术语整本书只解释一次；术语页显示当前范围文字里出现的术语，包括前面章节解释过的。
+
+### 13.2 数据
+
+- session.keyPoints：`[{ point, ids }]`，ids 是要点出自的段落 id。段落 id 是 `'p' + 章内字节偏移`，不同章之间会重复，所以凡是跨章的地方都以（章节 id，段落 id）为键，要点放在各自章的 session 里。
+- session.rolling：`{ points, covered, at }`，中途整理的结果。covered 是已经被整理进去的要点文字。
+- session.checklist：`{ overview, checklist, covered, chapterEnd, at }`。covered 是生成时这一章看过的要点文字；chapterEnd 在自动的章末整理里为 true，手动按钮为 false。
+- session.terms 不再写入，normalizeSession 仍保留这个字段，免得旧数据报错。
+- `dra:v1:terms:<书key>`：`{ items: [{ term, explain, chapterId, at }] }`，整本书一份，上限 2000 条，超出丢弃最旧的。
+- `dra:v1:seen:<书key>:<章节id>`：一章里看过的段落 id（字符串数组）。它是阅读记录，不是分析结果，"清除本章缓存"不清它。
+- 设置 `pointsScope`：`screen`、`screen2`、`chapter`，默认 `screen2`，未知值按默认处理。
+- config.js 的 ANALYZE 增加：`maxTerms: 2000`、`maxKnownTerms: 50`、`mergeThreshold: 8`、`checklistMinPoints: 3`；LIMITS 增加 `keyPoint: 60`。
+
+### 13.3 提示词（PROMPT_VERSION 改为 4）
+
+- keyPoints 改成 `[{ "point": "……", "ids": ["p8426"] }]`：ids 是这条要点出自的段落 id 数组，至少一个，只能是本批发送的 id。
+- terms 说明加一句：用户消息里列出的"已解释过的术语"不要再输出。
+- `buildBatchMessage` 增加参数 `knownTerms`（字符串数组）。不为空时，在段落正文之后、`BATCH_TAIL` 之前加一行：`以下术语前面已经解释过，这一批不要再放进 terms：A、B、C`；为空时消息和以前逐字相同。名单只放在每批的 user 消息里，SYSTEM_PROMPT 保持固定常量，才能命中前缀缓存。
+- 中途整理用单独的 `MERGE_PROMPT` 和 `buildMergeMessage({ previous, added })`，是独立的一次请求，messages 只有 system 和 user 两条，不进章节对话。输出 `{"points":[{"point":"……","ids":["p……"]}]}`，最多 5 条，每条不超过 40 字，ids 只能取自输入里出现过的 id。请求带 `response_format: json_object`，所以 MERGE_PROMPT 里明确写"输出 json"并给出示例。
+- 整理消息每条要点占一行，段落 id 放在行末的括号里（`1. 要点文字（p100、p200）`）。行首不能是 `[p…]`，也不含"要点清单"：前者是批次消息的段落行格式，后者是清单请求的标记，测试里的 mock 靠它们区分请求类型。
+
+### 13.4 校验
+
+- `validateBatch(value, expectedIds, unitCounts, knownIds)`：keyPoints 返回 `[{ point, ids }]`。ids 只保留本批 expectedIds 或 knownIds 里的，去重；knownIds 是这一章前面批次已有结果的段落 id，因为模型常会引用前面批次的段落。过滤后为空（包括旧格式的字符串）时，ids 设为本批第一个段落的 id，否则这条要点在任何范围里都匹配不上，等于丢了。point 为空的丢弃，超过 60 字的截断。
+- `validateMerge(value, knownIds)`：返回 `[{ point, ids }]`，ids 只保留 knownIds 里的。
+
+### 13.5 analyzer
+
+- 要点合并：按 point 文字去重，文字相同的把 ids 并起来。
+- 术语缓存：第一次用到时从存储读进内存，同一个 analyzer 里只读一次，并发的两个章节流程共用这份内存数据，改完整体写回。每批发送前，算出缓存里匹配键出现在本批正文里的术语（最多 50 个）列进 user 消息；每批返回后，匹配键不在缓存里的新术语追加进缓存。匹配键是术语去掉末尾括号部分（全角或半角），ASCII 字母不区分大小写。对外有 `terms()`（同步，没读进内存时是空数组）和 `loadTerms()`（异步）。`clearChapter` 同时删掉缓存里这一章解释过的术语，重新分析时可以再解释一次。
+- `mergePoints(chapterId, { previous, added })`：发一次独立请求，用量计入这一章，日志 kind 为 `'merge'`。成功时写 `session.rolling`，其中 covered 等于写入时最近一次整理的 covered 加上这次 added 的文字；失败时不改 rolling。返回 `{ ok, error }`。
+- `generateChecklist(chapterId, paragraphs, { chapterEnd, covered })`：清单请求仍不追加进 session.messages。
+
+### 13.6 src/lib/points.js（纯函数，node 里单测）
+
+- `pageOrder`、`chapterOrder`、`compareChapters`：页 id 和章节排序（章节按 id 里的数字，不按字典序）。
+- `screenScope(scope, visiblePageIds, pagesByChapter)`：screen 取可见页；screen2 取可见页加上它们前面按书序紧挨着的、数量相同的页，可以跨到上一章末尾，只用已加载的页。
+- `paragraphsOnPages`、`pointsForParagraphs`：按页取段落，按段落取要点（按 ids 里最小的段落位置排序）。
+- `termKey`、`termsInText`：术语匹配。
+- `chapterEnded`：下面任一条成立就算读到章末：可见页里有这一章已知的最后一页，并且已加载了更靠后章节的页；可见页里同时有这一章和更靠后章节的页；上一次所在的章就是这一章，并且现在在它后面的章节。
+- `latestSummary(session)`：rolling 和 checklist 里 at 较新的那个，统一成 `{ kind, points, covered, chapterEnd, overview, at }`。`uncoveredPoints`：看过的要点里文字不在 covered 里的。
+- `nextConsolidation`：中途整理和章末整理的触发条件放在这里，侧边栏只负责取数和执行（这是方案之外增加的，为了让触发条件能单测）。已经有 chapterEnd 为 true 的清单时都不再整理；章末整理要求读到章末、没失败过、看过的要点严格多于 3 条；中途整理只对当前章，要求没覆盖的要点达到 8 条，并且比上次失败时的数量多。
+
+### 13.7 侧边栏
+
+- 看过的段落：每次位置更新（以及页数据比位置晚到时补记一次），把可见页上的段落并进所在章的集合，写入 seen key，去抖约 1 秒；写入前先把存储里已有的读回来合并，读取失败时不写。
+- 要点页：顶部三个选项按钮。本屏和本屏 + 上屏按范围内的页取要点，术语取范围内文字里出现的；范围内段落都没有结果时显示"还没分析到这里"，否则没有要点时显示"这一屏还没有要点"。"本章"显示最近一次整理（标题是"本章整理"，手动生成的加注"手动生成"；中途整理的标题是"到目前为止"）、"之后记下的"（看过的要点里文字不在最近一次整理的 covered 里的，有整理时默认折叠，标题带条数）、默认折叠的"阅读中记下的全部"、这一章看过的文字里出现的术语。render 每次重建 DOM，折叠块的展开状态记在 state.ui 里。
+- 自动整理（canAuto() 为真时）：检查放进去抖约 1 秒的 maybeConsolidate，只在位置更新之后和 runAnalyze 完成之后调用；不放进 render，也不挂在 analyzer 的 onChange 上（每次 persist 和每次 inflight 变化都会触发它）。同一章同时只跑一个整理（中途整理、章末整理和手动生成清单共用一个集合），集合的键带书 key，因为章节 id 在不同书里会重复。章末整理失败后不自动重试，等用户手动点按钮；中途整理失败后，没覆盖的要点增加了才再试。
+- 手动"生成本章清单"：带上生成时看过的要点作为 covered（不带的话，这些要点会被当成还没整理，马上又触发一次中途整理），chapterEnd 为 false，所以不会挡住之后读到章末时的自动整理；成功后切到"本章"范围，因为清单只在那里显示。
+- 调试 tab 的类型列：批次、清单、整理。
+
+### 13.8 已知局限和要在浏览器里验证的点
+
+- 段落如果从一个还没加载的页开始，加载后它的 id（起始偏移）会变，所以"看过的"集合在页边界附近可能漏掉个别段落。
+- `chapterEnded` 的第一条依赖阅读器怎么预加载：如果阅读器在读到章末之前就把下一章的页加载进来，而这一章的最后一页又已经可见，会触发得偏早。手动按钮生成的清单不会挡住之后的自动章末整理，而且章末整理之后记下的要点始终显示在"之后记下的"里，不会丢。要用真实的预加载行为验证。
+- 从目录或进度条跳到别的章，会让上一次所在的章被当成读完，如果那一章看过的要点多于 3 条会做一次章末整理。
+- 模型常给出不在本批里的 id，已经按 knownIds 放宽；仍然给不出有效 id 的要点会记在本批第一个段落上，位置可能不准。
+
+### 13.9 测试
+
+- points：每个函数的正常情况和边界：跨章的 screen2、第一页没有上一屏、页 id 解析失败、chapterEnded 的三种情况和不成立的情况、括号术语的匹配、latestSummary 选较新的那个、uncoveredPoints 在 summary 为 null 时全部返回、nextConsolidation 的各个条件。
+- prompt：PROMPT_VERSION 为 4；knownTerms 为空时消息和原来逐字相同，不为空时名单行在 BATCH_TAIL 之前；SYSTEM_PROMPT 不含变量也不含名单；MERGE_PROMPT 不含变量、包含 json 和示例；buildMergeMessage 的格式。
+- validate：keyPoints 对象格式，ids 过滤到本批和 knownIds，兜底到本批第一个段落，字符串兼容；validateMerge 过滤 ids。
+- analyzer：要点去重时 ids 并集；knownTerms 只含本批正文里出现的缓存术语；新术语写进 termsKey；术语缓存只读一次、上限、clearChapter 删掉这一章的术语；mergePoints 成功写 rolling、失败不改；generateChecklist 写入 chapterEnd 和 covered。
+- 侧边栏没有单测（依赖 DOM 和 chrome API），开发时用假 DOM、假 chrome、假 fetch 做过冒烟：位置更新、中途整理失败后的不重试、章末整理、跨章的本屏 + 上屏、手动清单。
+
+### 13.10 README
+
+工作方式补上要点范围、自动整理和术语缓存；存储补上 terms、seen 两个 key；目录补上 points.js；验证步骤补上要点页的检查；已知待验证项补上 chapterEnded 的预加载依赖。
