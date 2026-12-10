@@ -32,9 +32,13 @@ import {
   latestSummary,
   uncoveredPoints,
   nextConsolidation,
-  paragraphLocations,
+  normalizeStaticPages,
+  staticPagesByChapter,
+  staticLocations,
   formatLocation,
   pointRef,
+  pointFirstLocation,
+  locationHint,
   reasonWithPages,
   sortByMentions,
 } from '../lib/points.js';
@@ -65,6 +69,9 @@ const state = {
   versions: new Map(), // chapterId -> 页数据版本号，用来判断分段缓存是否过期
   segCache: new Map(), // chapterId -> { version, result }
   position: { chapterId: null, visiblePageIds: [] },
+  // 阅读器的全书页码表（内容脚本从阅读器里读到的），整理过：{ count, byChapter }，byChapter 是 Map(章节 id -> 这一章的项)。
+  // 没有读到时是 null，这时要点和段落不显示页码。换书时清空。
+  staticPages: null,
   lastChapter: null, // 最近一次上报页所属的章节
   prevChapter: null, // 位置从这一章切到了别的章：上一次所在的章，章末判断要用
   prevChapterAtEnd: false, // 离开 prevChapter 时，可见页里有没有它已知的最后一页（从目录跳走时没有）
@@ -210,6 +217,7 @@ function resetBookData() {
   state.versions = new Map();
   state.segCache = new Map();
   state.position = { chapterId: null, visiblePageIds: [] };
+  state.staticPages = null;
   state.lastChapter = null;
   state.prevChapter = null;
   state.prevChapterAtEnd = false;
@@ -225,6 +233,12 @@ function applyBook(book) {
   if (!book || !book.key) return;
   if (!state.book || state.book.key !== book.key) resetBookData();
   state.book = book;
+}
+
+// 记下内容脚本转来的阅读器页码表。内容来自页面，先整理（丢掉不合法的项），整理后一项都不剩就当没有表。
+function setStaticPages(raw) {
+  const pages = normalizeStaticPages(raw);
+  state.staticPages = pages.length ? { count: pages.length, byChapter: staticPagesByChapter(pages) } : null;
 }
 
 function mergePages(pages) {
@@ -271,27 +285,50 @@ function startsOf(session, seg) {
   return starts;
 }
 
-// 段落 id -> 位置 { page, para }（章内第几页、这一页上第几段），没有位置返回 null。给显示出处用。
-// 先用当前分段算（带上分析结果，模型认出的小标题不占段号），它反映的是现在能看到的版面，
-// 包括分析之后才认出来的小标题；段落所在的页已经不在内存里（侧边栏重开之后）时，
-// 退回分析结果里记下的 page、para，结果是持久化的。每章每次渲染只建一次，不要每个要点建一次。
+// 段落 id -> 位置 { page, para }（阅读器的全书页码、这一页上第几段），没有位置返回 null。给显示出处用。
+// 页码来自阅读器的页码表（state.staticPages），按段落的起始偏移查，和窗口大小、字号无关；
+// 没有读到页码表，或者表里没有这一章时，所有段落都没有位置。
+// 参与计算的段落：当前分段里的正文段落（模型认出的小标题不计数，段首没加载全的计数但自己没有位置），
+// 加上分析结果里有、但已经不在当前分段里的段落（侧边栏重开之后前面的页不在内存里，靠结果里记下的 start、end 补上，
+// 否则页内第几段会少数前面的段落；重开后第一个加载的页顶上那段，在分段里是段首没加载全的后半截，
+// 和结果里记着的那个段落重复，staticLocations 会去掉）。分段里的小标题（kind 为 heading）不放进去。
+// session.chapterId 就是这一章的章节 id（emptySession、loadSession 都按章节 id 建立，存储的 key 也由它生成）。
+// 每章每次渲染只建一次，不要每个要点建一次。
 function locatorFor(session, seg) {
-  const live = seg ? paragraphLocations(seg.paragraphs, session.results) : new Map();
-  return (id) => {
-    if (live.has(id)) return live.get(id);
-    const r = Object.hasOwn(session.results, id) ? session.results[id] : null;
-    if (r && Number.isFinite(r.page) && Number.isFinite(r.para)) return { page: r.page, para: r.para };
-    return null;
-  };
+  const chapterPages = state.staticPages ? state.staticPages.byChapter.get(session.chapterId) : null;
+  if (!chapterPages) return () => null;
+  const items = [];
+  const inSeg = new Set();
+  if (seg) {
+    for (const p of seg.paragraphs) {
+      inSeg.add(p.id);
+      if (p.kind !== 'text') continue;
+      items.push({ id: p.id, start: p.start, end: p.end, heading: isHeadingResult(session, p), partial: p.partialStart === true });
+    }
+  }
+  for (const [id, r] of Object.entries(session.results)) {
+    if (inSeg.has(id) || !r || !Number.isFinite(r.start)) continue;
+    items.push({ id, start: r.start, end: r.end, heading: r.label === 'heading', partial: false });
+  }
+  items.sort((a, b) => a.start - b.start);
+  const locs = staticLocations(chapterPages, items);
+  return (id) => locs.get(id) || null;
 }
 
-// 给一章的要点算出处文字。返回一个函数：把 [{ point, ids }] 变成 [{ point, ids, ref }]，ref 是 'p5-2 等 3 处' 这样的文字或 null。
-// 出处按这一章自己的位置和起始偏移算，页码是章内页码，所以"本屏 + 上屏"跨两章时，每个要点要用它所属那一章的函数。
+// 给一章的要点算出处文字。返回一个函数：把 [{ point, ids }] 变成 [{ point, ids, ref, refHint }]，
+// ref 是 'p212-2 等 3 处' 这样的文字或 null，refHint 是第一处位置的说明（悬停提示用），没有位置时是空字符串。
+// 出处按这一章自己的页码表项和起始偏移算，所以"本屏 + 上屏"跨两章时，每个要点要用它所属那一章的函数。
 // starts：调用方已经算好的 startsOf(session, seg)，不传时这里自己算。
 function refAdder(session, seg, starts = startsOf(session, seg)) {
   const locOf = locatorFor(session, seg);
   const startOf = (id) => (starts.has(id) ? starts.get(id) : null);
-  return (points) => points.map((kp) => ({ point: kp.point, ids: kp.ids, ref: pointRef(kp.ids, locOf, startOf) }));
+  return (points) =>
+    points.map((kp) => ({
+      point: kp.point,
+      ids: kp.ids,
+      ref: pointRef(kp.ids, locOf, startOf),
+      refHint: locationHint(pointFirstLocation(kp.ids, locOf, startOf)),
+    }));
 }
 
 // ---------- 看过的段落 ----------
@@ -566,6 +603,8 @@ async function requestSnapshot() {
     state.contentOk = true;
     state.hint = '';
     applyBook(snap.book);
+    // 快照里没有页码表时保留已有的：内容脚本收到表之后就会发消息过来，快照的回复可能比那条消息早，不能拿旧的覆盖新的
+    if (snap.staticPages != null) setStaticPages(snap.staticPages);
     // 先设位置再合并页：setPosition 比较的是"上一次所在章节"，合并页会改写 lastChapter
     if (snap.position && snap.position.chapterId) setPosition(snap.position);
     const touched = mergePages(snap.pages);
@@ -608,6 +647,10 @@ function onRuntimeMessage(msg, sender) {
   } else if (msg.type === MSG.POSITION) {
     applyBook(msg.book);
     setPosition({ chapterId: msg.chapterId, visiblePageIds: msg.visiblePageIds });
+    scheduleRender();
+  } else if (msg.type === MSG.STATIC_PAGES) {
+    applyBook(msg.book); // 先对书：换了书会清掉旧书的页码表，再记新书的
+    setStaticPages(msg.pages);
     scheduleRender();
   }
 }
@@ -909,7 +952,8 @@ function paragraphsView(ch) {
       result && result.skippable && result.reason
         ? h('div', { class: 'reason', text: `跳过理由：${reasonWithPages(result.reason, locOf, isKnownId)}` })
         : null,
-      // 开头是章内页码和页内第几段，如 p5-2；没有位置（段首没加载全等）时只显示片段。原始段落 id 放在 title 里，悬停可见，调试用。
+      // 开头是阅读器的全书页码和页内第几段，如 p212-2；没有位置（没读到页码表、段首没加载全等）时只显示片段。
+      // 原始段落 id 放在 title 里，悬停可见，调试用。
       h('div', { class: 'snippet', title: p.id, text: loc ? `${formatLocation(loc)} · ${snippet}` : snippet }),
     );
     if (label) card.style.borderLeftColor = label.color;
@@ -947,9 +991,10 @@ function scopeSwitch(scope) {
   );
 }
 
-// 一条要点。entry 是 refAdder 算出来的 { point, ids, ref }，ref 是出处文字（如 p5-2 等 3 处），没有时不显示。
+// 一条要点。entry 是 refAdder 算出来的 { point, ids, ref, refHint }，ref 是出处文字（如 p212-2 等 3 处），没有时不显示；
+// refHint 是第一处位置的说明，悬停在出处上时显示，没有位置时没有。
 function pointItem(entry) {
-  return h('li', null, entry.point, entry.ref ? h('span', { class: 'pid', text: entry.ref }) : null);
+  return h('li', null, entry.point, entry.ref ? h('span', { class: 'pid', text: entry.ref, title: entry.refHint || null }) : null);
 }
 
 // 要点列表：按提及次数（ids 去重后的个数）从多到少排，次数相同的保持原来的先后。
@@ -1009,7 +1054,7 @@ function screenPointsNodes(scope) {
     const session = analyzer.peek(ch);
     if (!session) continue;
     if (paras.some((p) => session.results[p.id])) analyzed = true;
-    // 出处在收集时就按这一章自己的位置算好：页码是章内页码，横跨两章时不能混用
+    // 出处在收集时就按这一章自己的页码表项算好：页内第几段是按章数的，横跨两章时不能混用
     const starts = startsOf(session, seg);
     const withRefs = refAdder(session, seg, starts);
     points.push(...withRefs(pointsForParagraphs(session.keyPoints, new Set(paras.map((p) => p.id)), starts)));
@@ -1089,6 +1134,13 @@ function debugView(ch) {
       h('span', { text: 'url' }),
       h('span', { text: book ? book.url : '' }),
     ),
+  );
+  // 阅读器的全书页码表：N 应该和阅读器页脚的总页数一致
+  out.push(
+    h('div', {
+      class: 'msg',
+      text: state.staticPages ? `页码表：${state.staticPages.count} 页` : '没有读到阅读器的页码表，要点和段落不显示页码',
+    }),
   );
 
   const seg = ch ? segmentOf(ch) : null;

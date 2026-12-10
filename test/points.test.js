@@ -14,6 +14,8 @@ import {
   staticLocations,
   formatLocation,
   pointRef,
+  pointFirstLocation,
+  locationHint,
   reasonWithPages,
   sortByMentions,
   termKey,
@@ -342,6 +344,32 @@ test('staticLocations：段首没加载全的段落计数但自己没有位置',
   assert.deepEqual(crossing.get('p700'), { page: 8, para: 2 });
 });
 
+test('staticLocations：段首没加载全的段落起点落在另一个段落里时，是那个段落的后半截，不重复计数', () => {
+  const ch = [sp(CH3, 7, 0, 499), sp(CH3, 8, 500, -1)];
+  // 侧边栏重开：第 7 页的段落按分析结果里的起点和终点补进来（p300 跨到第 8 页），
+  // 新分段里第 8 页顶部的那一截成了独立的、段首没加载全的段落 p500
+  const locs = staticLocations(ch, [
+    sPara(100, 300),
+    sPara(300, 650),
+    sPara(500, 650, { partial: true }),
+    sPara(650, 800),
+    sPara(800, 900),
+  ]);
+  assert.deepEqual(locs.get('p300'), { page: 7, para: 2 });
+  assert.equal(locs.has('p500'), false);
+  // 第 8 页：延续下来的 p300 占第 1 位，p650 是第 2 段，p800 是第 3 段
+  assert.deepEqual(locs.get('p650'), { page: 8, para: 2 });
+  assert.deepEqual(locs.get('p800'), { page: 8, para: 3 });
+  // 没有别的段落盖住它时，段首没加载全的段落仍然计数
+  const alone = staticLocations(ch, [sPara(500, 650, { partial: true }), sPara(650, 800)]);
+  assert.deepEqual(alone.get('p650'), { page: 8, para: 2 });
+  // 别的段落终点未知时判断不了，保守地仍然计数；起点正好相同、或在终点上的不算落在范围里
+  const unknown = staticLocations(ch, [sPara(300, undefined), sPara(500, 650, { partial: true }), sPara(650, 800)]);
+  assert.deepEqual(unknown.get('p650'), { page: 8, para: 2 });
+  const touching = staticLocations(ch, [sPara(300, 500), sPara(500, 650, { partial: true }), sPara(650, 800)]);
+  assert.deepEqual(touching.get('p650'), { page: 8, para: 2 });
+});
+
 test('staticLocations：start 不是有限数或查不到页的段落被跳过，不影响别的段落的序号', () => {
   const ch = [sp(CH3, 1, 0, 99), sp(CH3, 2, 100, 199)]; // 最后一页的 endOffset 不是 -1，200 以后查不到页
   const locs = staticLocations(ch, [
@@ -564,6 +592,30 @@ test('pointRef：没有位置时，多处提及显示"N 处"，只有一处或�
   // locOf 缺失、locOf 返回无效位置，都按没有位置处理
   assert.equal(pointRef(['pa', 'pb'], undefined, undefined), '2 处');
   assert.equal(pointRef(['pa', 'pb'], () => ({ page: NaN, para: 1 }), none), '2 处');
+});
+
+test('pointFirstLocation：和 pointRef 取同一处，没有位置时返回 null', () => {
+  const locs = { pa: { page: 7, para: 1 }, pb: { page: 212, para: 2 }, pc: { page: 9, para: 4 } };
+  const starts = { pa: 700, pb: 500, pc: 900 };
+  const locOf = (id) => locs[id] ?? null;
+  const startOf = (id) => starts[id] ?? null;
+  // ids 不是书序时按起始偏移取最靠前的
+  assert.deepEqual(pointFirstLocation(['pc', 'pa', 'pb'], locOf, startOf), { page: 212, para: 2 });
+  assert.deepEqual(pointFirstLocation(['pb', 'pb'], locOf, startOf), { page: 212, para: 2 });
+  // 最靠前的段落没有位置时，取排在它后面第一个有位置的
+  assert.deepEqual(pointFirstLocation(['pa', 'px', 'pc'], (id) => (id === 'px' ? null : locOf(id)), (id) => (id === 'px' ? 1 : startOf(id))), { page: 7, para: 1 });
+  // 都没有位置、没有 ids、参数缺失
+  assert.equal(pointFirstLocation(['pa', 'pb'], () => null, startOf), null);
+  assert.equal(pointFirstLocation([], locOf, startOf), null);
+  assert.equal(pointFirstLocation(null, locOf, startOf), null);
+  assert.equal(pointFirstLocation(['pa'], undefined, undefined), null);
+  assert.equal(pointFirstLocation(['pa'], () => ({ page: NaN, para: 1 }), startOf), null);
+});
+
+test('locationHint：全书第几页的第几段，可以输进页脚的页码处跳转；位置无效时返回空字符串', () => {
+  assert.equal(locationHint({ page: 212, para: 2 }), '全书第 212 页的第 2 段，可在阅读器页脚的页码处输入 212 跳转');
+  assert.equal(locationHint({ page: 1, para: 1 }), '全书第 1 页的第 1 段，可在阅读器页脚的页码处输入 1 跳转');
+  for (const bad of [null, undefined, {}, { page: 5 }, { page: NaN, para: 1 }, 'p5-2']) assert.equal(locationHint(bad), '', String(bad));
 });
 
 test('reasonWithPages：理由里这一章的段落 id 换成页码，有位置的换成 p页码-段号，没有位置但是这一章的换成"前文"，不是这一章的 id 原样保留', () => {

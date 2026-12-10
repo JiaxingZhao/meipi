@@ -164,6 +164,7 @@ export function staticPageIndex(chapterPages, offset) {
 //     start、end 是章内偏移，end 是段落最后一个字之后的位置；heading 为 true 的是标题；
 //     partial 为 true 的是段首没加载全的段落。
 //   标题不计数也没有位置；段首没加载全的段落计数（它确实出现在那一页上），但自己没有位置；
+//   但如果它的起点落在另一个段落的范围里，它只是那个段落的后半截，不再重复计数；
 //   start 不是有限数、或者查不到页的段落跳过。
 //   para 的数法：先看有没有从前面的页延续到这一页的段落，有的话它占这一页的第 1 位，
 //   然后这一页上起始偏移落在本页的段落按 start 从小到大排在后面。
@@ -179,17 +180,23 @@ export function staticLocations(chapterPages, paragraphs) {
     rows.push({ p, first });
   }
   rows.sort((a, b) => a.p.start - b.p.start);
+  // 段首没加载全的段落，如果起点落在另一个段落的范围里，它只是那个段落的后半截，已经被那个段落计过数，不再单独计数。
+  // 侧边栏重开之后就是这种情况：前面已经分析过的段落按原来的起点记在分析结果里，
+  // 而新的分段里，它在第一个加载的页上的那一截成了一个独立的、段首没加载全的段落。
+  const isFragment = (p) =>
+    p.partial === true && rows.some((r) => r.p !== p && Number.isFinite(r.p.end) && r.p.start < p.start && p.start < r.p.end);
+  const kept = rows.filter((r) => !isFragment(r.p));
 
   // 有段落从前面的页延续过来的页（chapterPages 的下标）
   const continued = new Set();
-  for (const { p, first } of rows) {
+  for (const { p, first } of kept) {
     if (!Number.isFinite(p.end) || p.end <= p.start) continue;
     const last = staticPageIndex(chapterPages, p.end - 1);
     for (let k = first + 1; k <= last; k++) continued.add(k);
   }
 
   const counted = new Map(); // 页下标 -> 这一页上已经数过的新开始的段落数
-  for (const { p, first } of rows) {
+  for (const { p, first } of kept) {
     const n = (counted.get(first) || 0) + 1;
     counted.set(first, n);
     if (p.partial === true) continue;
@@ -237,23 +244,46 @@ export function formatLocation(loc) {
 //   有位置：只有一处提及时是 p5-2，多处时是 p5-2 等 3 处（3 是去重后的段落数）。
 //   没有位置：多处提及时只显示 3 处，只有一处时返回 null。
 export function pointRef(ids, locOf, startOf) {
+  const order = mentionOrder(ids, startOf);
+  if (order.length === 0) return null;
+  const text = formatLocation(firstLocated(order, locOf));
+  const n = order.length;
+  if (text) return n > 1 ? `${text} 等 ${n} 处` : text;
+  return n > 1 ? `${n} 处` : null;
+}
+
+// 要点的 ids 去重，按 startOf 排成书序，返回 id 数组；起始偏移未知的排在后面，保持原来的先后。
+function mentionOrder(ids, startOf) {
   const unique = [...new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && id) : [])];
-  if (unique.length === 0) return null;
   const startFn = typeof startOf === 'function' ? startOf : () => null;
-  const locFn = typeof locOf === 'function' ? locOf : () => null;
   const rows = unique.map((id, index) => {
     const s = startFn(id);
     return { id, index, start: Number.isFinite(s) ? s : Infinity };
   });
   rows.sort((a, b) => (a.start === b.start ? a.index - b.index : a.start < b.start ? -1 : 1));
-  let text = '';
-  for (const r of rows) {
-    text = formatLocation(locFn(r.id));
-    if (text) break;
+  return rows.map((r) => r.id);
+}
+
+// 按顺序找第一个有位置的段落，返回它的位置 { page, para }，都没有返回 null。
+function firstLocated(order, locOf) {
+  const locFn = typeof locOf === 'function' ? locOf : () => null;
+  for (const id of order) {
+    const loc = locFn(id);
+    if (formatLocation(loc)) return loc;
   }
-  const n = unique.length;
-  if (text) return n > 1 ? `${text} 等 ${n} 处` : text;
-  return n > 1 ? `${n} 处` : null;
+  return null;
+}
+
+// 要点"第一次提及"的位置 { page, para }：和 pointRef 取的是同一处，没有位置时返回 null。参数同 pointRef。
+export function pointFirstLocation(ids, locOf, startOf) {
+  return firstLocated(mentionOrder(ids, startOf), locOf);
+}
+
+// 位置的说明文字，给出处文字做悬停提示用，如"全书第 212 页的第 2 段，可在阅读器页脚的页码处输入 212 跳转"。
+// 位置无效时返回空字符串。
+export function locationHint(loc) {
+  if (!formatLocation(loc)) return '';
+  return `全书第 ${loc.page} 页的第 ${loc.para} 段，可在阅读器页脚的页码处输入 ${loc.page} 跳转`;
 }
 
 // 跳过理由里的段落 id（如"重复 p8426 的观点"）读者看不懂，显示前换成全书页码。纯函数，不改存储里的原始理由。
