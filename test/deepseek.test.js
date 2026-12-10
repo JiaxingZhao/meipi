@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chatJson, testConnection, ApiError } from '../src/lib/deepseek.js';
+import { DEFAULT_SETTINGS } from '../src/lib/config.js';
 
 function okBody(content = '{"ok":true}', extra = {}) {
   return {
@@ -38,6 +39,15 @@ const base = {
   maxTokens: 6000,
   temperature: 0.3,
 };
+
+test('temperature 默认值是 0，请求体里写的是 0（不会因为 0 是假值而被丢掉或换成别的值）', async () => {
+  assert.equal(DEFAULT_SETTINGS.temperature, 0);
+  const fetchImpl = mockFetch(res(200, okBody()));
+  await chatJson({ ...base, temperature: DEFAULT_SETTINGS.temperature, fetchImpl });
+  const { body } = fetchImpl.calls[0];
+  assert.ok(Object.hasOwn(body, 'temperature'));
+  assert.strictEqual(body.temperature, 0);
+});
 
 test('请求体：模型、thinking 关闭、json_object、max_tokens、temperature、stream', async () => {
   const fetchImpl = mockFetch(res(200, okBody()));

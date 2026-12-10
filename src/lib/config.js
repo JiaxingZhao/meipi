@@ -177,7 +177,9 @@ export const DEFAULT_SETTINGS = {
   apiKey: '',
   baseUrl: DEFAULT_BASE_URL,
   model: DEFAULT_MODEL,
-  temperature: 0.3,
+  // 分类和挑句子要稳定，不需要多样性：同一段文字多次分析应当得到同样的标注。只影响新装或还没保存过设置的情况，
+  // 设置里已经保存过 temperature 的不变。
+  temperature: 0,
   maxBatchChars: 4000,
   autoAnalyze: true,
   highlight: true,
