@@ -807,3 +807,87 @@ v0.4 只看 `document.visibilityState`，切标签页和最小化已经会暂停
 ### 14.7 README
 
 验证步骤补一条：切到别的应用、锁屏、合盖后，Console 里应该看到暂停和恢复的日志；目录里 background.js 的说明、新增 attention.js。
+
+## 15. v0.8：划线按重要度分级，比例由插件控制，核心句换颜色
+
+背景：用户反馈这本书几乎整页都被划线（约 95%），设计目标是五分之一。原因有两个：一是比例只写在提示词里，插件不检查，模型实际不遵守；二是模型在回答"这句属于哪一类"，这本书几乎每句都算观点、方法或事实。
+
+### 15.1 已确认的改法
+
+1. 模型给每个值得划线的句子标重要度，分 1、2、3 级。
+2. 插件按重要度从高往低选句子，直到划线字数达到目标比例（默认 20%，用户可调）。比例在画线时计算，调整比例不用重新分析。
+3. 3 级（一节里的核心句，比如定义、结论、主旨）不加粗，改用单独的颜色。
+
+### 15.2 提示词（PROMPT_VERSION 改为 5）
+
+v4 还没有在用户的浏览器里用过，但为了安全仍然升到 5。
+
+- key 的格式：claim、method、fact 仍然是纯编号数组；另加两个编号数组 top 和 minor，如 `{"claim":[1,4],"method":[3],"fact":[],"top":[1],"minor":[3]}`。top 放 3 级，minor 放 1 级，两个都不在的按 2 级。不用二元组：二元组会让每个划线句的输出变长，而输出占成本的大头。
+- 重要度定义写进 SYSTEM_PROMPT：3（top）是这一节的核心句，给核心概念下定义、全节的结论或主旨，一节通常只有 1 到 2 句，很多段落一句都没有；2（默认）是这一段的要点句，只读它就能知道这段说了什么；1（minor）是有用但次要，可划可不划。
+- top 和 minor 里的编号必须同时出现在 claim、method、fact 之一里（方案之外增加的一句）：校验时只在 top 或 minor 里出现的编号会被忽略，不说清楚的话，模型最重要的句子可能因为漏标类型而消失。
+- 删掉"全章划线的字数大约占正文的五分之一"，比例改由插件控制。保留选择性约束：铺垫、过渡、例子的经过、重复的话不划，一段通常只划一两句，宁少勿多。模型多给的句子插件会截掉，但输出照样计费，所以不鼓励模型多给。
+- 其他规则不变：skippable 为 true 的段落不划，同一编号只能出现在一类里。
+
+### 15.3 校验（validate.js）
+
+`toMarks` 返回 `[{ n, type, level }]`：类型数组的处理保持现状（编号范围、去重、类型优先级 claim > method > fact、纯数组按 claim）；level 是编号在 top 里为 3，在 minor 里为 1，否则为 2；同时在 top 和 minor 里时按 3。top、minor 里出现但不在任何类型数组里的编号直接忽略；top、minor 不是数组或缺失时当空数组。纯数组格式的 key 全部是 2 级。
+
+### 15.4 分析器（analyzer.js）
+
+- spans 改为 `[start, end, type, level]`。
+- 每个结果加 `batch` 字段：同一次成功请求写入的段落 batch 相同。用 session 里递增的计数器 `session.batchSeq`，新建时为 0，normalizeSession 里补默认值，并且不小于已有结果里最大的 batch。请求被截断后拆成两半重试时，两半各算一批；失败的请求不占批号，缺失后重试的段落进入新的一批。
+- compactResults 带上 batch（旧结果没有 batch 就不写这个字段）和带 level 的 spans。
+- `keySentences` 返回 `[{ type, level, text }]`，span 缺第四项或不是 1、2、3 时按 2 级。
+- `summarizeResults` 增加 `byLevel: { 1, 2, 3 }`；原有的 `ratio`、`keyChars`、`chars` 保持，含义是候选划线占比（模型给出的全部划线句的字数除以正文字数）。实际划线占比由侧边栏用选句函数另算。
+
+### 15.5 选句（新的 classic script：src/content/mark-select.js）
+
+写法照 line-style.js：IIFE，设置 `globalThis.DraMarkSelect`，不碰 DOM 和 chrome，测试用 node:vm 读入。content.js 和侧边栏共用，所以正文和卡片里的划线句始终一致。manifest 的 content_scripts 里紧跟 line-style.js，侧边栏页面在 module 脚本之前加载。
+
+导出：`DEFAULT_RATIO`（0.2）、`RATIO_OPTIONS`（设置里下拉框的选项）、`resolveRatio`、`selectSpans(results, ratio)`、`measureSpans(results, selected)`（其中 `RATIO_OPTIONS`、`resolveRatio`、`measureSpans` 是方案之外增加的，为了让内容脚本和侧边栏用同一套比例规则，并让占比的算法可以单测）。
+
+`selectSpans(results, ratio)`：results 是 compactResults 的结构 `{ 段落id: { start, end, label, skippable, batch, spans } }`，返回 `{ 段落id: 保留的 spans 数组 }`，每个有效的段落 id 都有一项，保留的 spans 保持原来的先后顺序。规则：
+
+- 按 batch 分组，每组单独算；没有 batch 字段的结果各自成组。
+- 预算 = 比例 x 这一组所有段落的 (end - start)。单位用字节，spans 也是字节 offset，中文为主时字节比例约等于字数比例。可跳过的段落也算进分母，但它们没有候选。
+- 所有候选（含 3 级）都受预算约束，比例是硬上限。例外：每组排序第一的候选总是保留，即使超出预算，保证每一批至少有一句划线；它占用的长度同样从预算里扣掉。
+- 候选依次排序：重要度从高到低；所在段落的 label（core 最先，然后 evidence，然后 example，其余最后）；句子长度从短到长；起始位置从前到后。依次放进去：放得下就保留，放不下就跳过，继续看后面更短的。放得下的比较带 1e-9 的容差，免得浮点误差丢掉刚好放得下的句子。
+- 畸形的 span（不是数组、起止不是有限数、长度不为正）忽略；level 缺失或不是 1、2、3 按 2 级。
+- ratio 不是有限数，或者不在 (0, 1] 内时，按默认 0.2 处理。
+
+为什么按批而不是按整章：整章算的话，后面的批次分析完会改变前面页上已经画好的线，正在读的这一页的划线会变。批次分析完就不再变，所以按批选出的结果是稳定的。
+
+`measureSpans(results, selected)` 返回 `{ spanBytes, totalBytes, ratio }`：保留的划线句字节数合计、所有段落（含可跳过的）字节数合计、两者之比。
+
+### 15.6 配色和画线
+
+- line-style.js：每套方案加 `top: { rgb, opacity }`，和 `types` 并列（不放进 types，因为 types 的键就是三类划线类型；也不叫 core，段落标签里已经有 core）。三套都先用紫色 `128,64,192`，不透明度 0.9。`typeStyle(schemeId, type, level)` 增加 level 参数：level 为 3 时 rgb 和 opacity 取 top 的（不再乘方案的基础不透明度和 opacityScale），线型和线宽仍按类型。不加粗。
+- content.js：画线前用 `DraMarkSelect.selectSpans` 选出要画的 spans（同一个结果对象和比例只算一次，用 WeakMap 缓存），按 span 的 level 取样式。设置里读 `markRatio`，变化时与 lineScheme 一样清空已画记录全部重画；比例同时记在 over 层的 `data-ratio` 上，重画的判断同时比较 `data-bg`、`data-scheme` 和 `data-ratio`，因为 init 里第一次扫描早于设置读回来，那时画的是默认比例。没有找到 DraMarkSelect 时不画线（和没有 DraLineStyle 时一样），其余功能照常。
+- legend.js：图例加第四项"重点"，线样用 top 的颜色加实线（`{ type: 'claim', name: '重点', level: 3 }`，claim 在三套方案里都是实线）。LEGEND_ITEMS 与 config.js 的对照测试改为：前三项仍对照 MARK_TYPES，"重点"单独检查。
+- 侧边栏：`markSpan(type, text, level)`，level 3 用 top 颜色；工具栏图例加"重点"；段落卡片里的划线句只显示 selectSpans 选中的（把 `{ ...result, spans: 选中的 }` 传给 keySentences）。
+
+### 15.7 比例设置
+
+- `DEFAULT_SETTINGS.markRatio = 0.2`。
+- 设置 tab 加下拉框"划线比例"，选项 10%、15%、20%、25%、30%、40%；改动后立即 saveSettings，不走"保存"按钮；设置里的值不在选项里时按 20% 显示。
+- 调试 tab 的统计显示：候选划线占比（按字数，模型给出的全部候选）、实际划线占比（按当前比例选句之后，用 measureSpans 按字节算，并写出设定比例）、各级候选数量。两个占比的单位不同：字数和字节在中文为主时比例接近但不相等；实际占比用字节，是因为选句的预算也是字节，这样才和设定值可比。
+
+### 15.8 测试
+
+- mark-select（新增 test/mark-select.test.js）：3 级优先进入但同样受预算约束；每组排序第一的候选超预算也保留；预算内按顺序选，放不下就跳过并继续看更短的；label 和长度、位置的先后（label 顺序同时对照 config.js 的 LABEL_IDS）；按批分组、两批互不影响；没有 batch 的各自成组；ratio 非法时按 0.2；没有 spans、结果为空、可跳过段落、畸形 span；保留的 spans 保持原来的顺序；不修改输入；measureSpans；文件里没有 import 和 export；DEFAULT_RATIO 与 DEFAULT_SETTINGS.markRatio 一致。
+- line-style：三套方案都有 top；level 3 时 typeStyle 用 top 的颜色，线型和线宽不变；level 不是 3 时与不传一样。
+- validate、analyzer、prompt：按新格式更新并加新用例（top、minor、两者都有、越界、只在 top 里没有类型、旧格式；batch 的分配；keySentences 的 level；summarizeResults 的 byLevel；PROMPT_VERSION 为 5）。
+- manifest：content_scripts 的顺序含 mark-select.js 且在 content.js 之前；侧边栏页面在 module 脚本之前加载 line-style.js 和 mark-select.js。
+- 侧边栏和内容脚本没有单测（依赖 DOM 和 chrome API），开发时用假 DOM、假 chrome 做过冒烟：比例变化后重画、data-ratio、3 级用紫色、非法比例按 0.2；侧边栏的卡片、图例、调试统计、设置下拉框和立即保存。
+
+### 15.9 已知局限和要在浏览器里验证的点
+
+- 重点句的紫色在白、米黄、护眼绿、夜间等阅读背景上的对比度，以及和观点的红色能不能分开，没有在浏览器里看过。
+- 图例从三项变成四项，更宽，和阅读速度文字放不下同一行的情况会比以前多。
+- 模型实际给出的 3 级句子多不多，看调试页的各级候选数量；偏多时 3 级句子会占满预算，把别的句子挤掉。
+- 按批选句稳定的前提是一批写入之后不再变。段落 end 因为后来加载了更多页而变长时（syncRanges），这一批的预算分母会稍微变大，选句结果可能略有变化。
+- 每批排序第一的候选总是保留，批次很小（一两段）而核心句很长时，这一批的实际占比会明显高于设定值。
+
+### 15.10 README
+
+补上划线比例设置、重点句（3 级）的颜色、选句按批的规则；目录补上 mark-select.js；存储里补上 markRatio 和 result key 的新字段；验证步骤补上：调比例后正文划线立刻变多或变少，调试页的实际占比接近设定值；已知待验证项补上紫色的对比度、3 级句子的数量、图例变宽。
