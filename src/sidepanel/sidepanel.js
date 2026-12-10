@@ -768,7 +768,7 @@ function paragraphsView(ch) {
     h('div', { class: 'legend' }, [...MARK_TYPE_IDS.map((id) => markSpan(id, MARK_TYPES[id].name)), markSpan('claim', TOP_NAME, 3)]),
   );
 
-  // 卡片里的划线句只显示按划线比例选中的，和正文上画出来的一致；候选全部显示的话，会比正文多出一大半
+  // 卡片里的划线句只显示按划线比例选中的，和正文上画出来的一致；候选全部显示的话，会比正文上画出来的多
   const selected = MS.selectSpans(session.results, currentRatio());
   const cards = [];
   for (const p of seg.paragraphs) {
@@ -1176,7 +1176,7 @@ function settingsView() {
     h('datalist', { id: 'model-options' }, MODEL_OPTIONS.map((m) => h('option', { value: m }))),
     field('temperature', inputs.temperature),
     field('每批字数上限', inputs.maxBatchChars),
-    field('划线比例', ratioSel, '正文划线字数不超过正文的这个比例，按批选出，重要度高的优先；改动立即生效，不需要重新分析。'),
+    field('划线比例', ratioSel, '正文划线字数大致不超过正文的这个比例，按批选出，重要度高的优先；改动立即生效，不需要重新分析。'),
     h('div', { class: 'btn-row' }, saveBtn, testBtn),
     msg,
   ];
