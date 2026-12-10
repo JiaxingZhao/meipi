@@ -7,6 +7,10 @@ import {
   screenScope,
   paragraphsOnPages,
   pointsForParagraphs,
+  paragraphLocations,
+  formatLocation,
+  pointRef,
+  sortByMentions,
   termKey,
   termsInText,
   chapterEnded,
@@ -15,6 +19,8 @@ import {
   uncoveredPoints,
   nextConsolidation,
 } from '../src/lib/points.js';
+import { segmentChapter } from '../src/lib/segment.js';
+import { makePage, chars } from './helpers.js';
 
 const CH3 = 'Section0003.xhtml';
 const CH4 = 'Section0004.xhtml';
@@ -154,6 +160,167 @@ test('pointsForParagraphs：没有位置信息的要点排在最后，位置相�
   assert.deepEqual(pointsForParagraphs(kps, new Set(), starts), []);
   // starts 缺失时不报错，保持原来的先后
   assert.deepEqual(pointsForParagraphs(kps, new Set(['pa', 'pb']), undefined).map((k) => k.point), ['同位置一', '同位置二']);
+});
+
+// 造一个段落：只带 paragraphLocations 用到的字段
+const para = (id, pageIds, firstPageIndex, extra = {}) => ({ id, kind: 'text', pageIds, firstPageIndex, partialStart: false, ...extra });
+
+test('paragraphLocations：page 是 firstPageIndex + 1，para 是在起始页上排第几', () => {
+  const P0 = pg(CH3, 0);
+  const P1 = pg(CH3, 500);
+  const paragraphs = [
+    para('p0', [P0], 0),
+    para('p100', [P0], 0),
+    para('p300', [P0, P1], 0), // 跨页：从第 1 页开始，延续到第 2 页
+    para('p600', [P1], 1),
+    para('p700', [P1], 1),
+  ];
+  const locs = paragraphLocations(paragraphs);
+  assert.deepEqual(locs.get('p0'), { page: 1, para: 1 });
+  assert.deepEqual(locs.get('p100'), { page: 1, para: 2 });
+  assert.deepEqual(locs.get('p300'), { page: 1, para: 3 }); // 取起始页上的位置
+  // 第 2 页顶部是上一页延续下来的 p300，它占第 1 位，这一页新开始的第一个段落是第 2 段
+  assert.deepEqual(locs.get('p600'), { page: 2, para: 2 });
+  assert.deepEqual(locs.get('p700'), { page: 2, para: 3 });
+  assert.equal(locs.size, 5);
+});
+
+test('paragraphLocations：标题不计数也没有位置，段首没加载全的段落没有位置但仍然计数', () => {
+  const P0 = pg(CH3, 0);
+  const P1 = pg(CH3, 500);
+  const paragraphs = [
+    // 第一个加载的页：顶部是上一页延续下来的、段首没加载全的段落
+    para('p10', [P0], 4, { partialStart: true }),
+    { id: 'p50', kind: 'heading', pageIds: [P0], firstPageIndex: 4, partialStart: false },
+    para('p80', [P0, P1], 4),
+    para('p400', [P1], 5),
+  ];
+  const locs = paragraphLocations(paragraphs);
+  assert.equal(locs.has('p10'), false);
+  assert.equal(locs.has('p50'), false);
+  // p10 占第 1 位，标题不占，所以 p80 是第 2 段
+  assert.deepEqual(locs.get('p80'), { page: 5, para: 2 });
+  // 第 6 页顶部是延续下来的 p80，p400 是第 2 段
+  assert.deepEqual(locs.get('p400'), { page: 6, para: 2 });
+});
+
+test('paragraphLocations：firstPageIndex 不是有限数字的段落没有位置；输入不合法时返回空 Map', () => {
+  const P0 = pg(CH3, 0);
+  const locs = paragraphLocations([para('pa', [P0], null), para('pb', [P0], undefined), para('pc', [P0], NaN), para('pd', [P0], 0)]);
+  assert.deepEqual([...locs.keys()], ['pd']);
+  // 没有位置的段落仍然占页内的序号
+  assert.deepEqual(locs.get('pd'), { page: 1, para: 4 });
+  for (const bad of [null, undefined, 'x', 5, {}]) {
+    const m = paragraphLocations(bad);
+    assert.ok(m instanceof Map);
+    assert.equal(m.size, 0);
+  }
+  // 坏条目被跳过，不报错
+  assert.equal(paragraphLocations([null, 'x', { id: 'p1', kind: 'text' }, para('p2', [], 0)]).size, 0);
+});
+
+test('paragraphLocations：用 segmentChapter 的真实输出，段落页码和页内序号与版面一致', () => {
+  // 版式：每行 10 个字，首行缩进 2 个字。第 1 页两个段落，第二个段落跨到第 2 页，第 2 页再开始两个段落。
+  const p1 = makePage({
+    beginOffset: 0,
+    pageIndex: 0,
+    lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(10, 3) }],
+  });
+  const p2 = makePage({
+    beginOffset: p1.endOffset,
+    pageIndex: 1,
+    lines: [{ text: chars(10, 4) }, { text: chars(4, 5) }, { text: chars(8, 6), x: 80 }, { text: chars(4, 7) }, { text: chars(8, 8), x: 80 }],
+  });
+  const { paragraphs } = segmentChapter([p1, p2]);
+  assert.equal(paragraphs.length, 4);
+  const locs = paragraphLocations(paragraphs);
+  const got = paragraphs.map((p) => formatLocation(locs.get(p.id)));
+  // 第 2 页顶部是延续的段落（占第 1 位），后面新开始的两个段落是第 2、第 3 段
+  assert.deepEqual(got, ['p1-1', 'p1-2', 'p2-2', 'p2-3']);
+});
+
+test('formatLocation：p页码-段号，位置无效时返回空字符串', () => {
+  assert.equal(formatLocation({ page: 5, para: 2 }), 'p5-2');
+  assert.equal(formatLocation({ page: 162, para: 1 }), 'p162-1');
+  for (const bad of [null, undefined, {}, { page: 5 }, { para: 2 }, { page: NaN, para: 1 }, { page: 1, para: Infinity }, 'p5-2']) {
+    assert.equal(formatLocation(bad), '', String(bad));
+  }
+});
+
+test('pointRef：取书序最靠前的有位置的段落，多处提及加"等 N 处"', () => {
+  const locs = new Map([
+    ['pa', { page: 7, para: 1 }],
+    ['pb', { page: 5, para: 2 }],
+    ['pc', { page: 9, para: 4 }],
+  ]);
+  const starts = new Map([
+    ['pa', 700],
+    ['pb', 500],
+    ['pc', 900],
+  ]);
+  const locOf = (id) => locs.get(id) ?? null;
+  const startOf = (id) => starts.get(id) ?? null;
+  assert.equal(pointRef(['pb'], locOf, startOf), 'p5-2');
+  // ids 的顺序不是书序时，按起始偏移取最靠前的
+  assert.equal(pointRef(['pc', 'pa', 'pb'], locOf, startOf), 'p5-2 等 3 处');
+  assert.equal(pointRef(['pa', 'pc'], locOf, startOf), 'p7-1 等 2 处');
+  // 重复的 id 只算一处
+  assert.equal(pointRef(['pb', 'pb', 'pb'], locOf, startOf), 'p5-2');
+  assert.equal(pointRef(['pc', 'pa', 'pa'], locOf, startOf), 'p7-1 等 2 处');
+});
+
+test('pointRef：最靠前的段落没有位置时，取排在它后面第一个有位置的；n 仍然是全部处数', () => {
+  const locOf = (id) => (id === 'pb' ? { page: 3, para: 5 } : null);
+  const startOf = (id) => ({ pa: 100, pb: 200, pc: 300 })[id] ?? null;
+  assert.equal(pointRef(['pc', 'pb', 'pa'], locOf, startOf), 'p3-5 等 3 处');
+});
+
+test('pointRef：起始偏移未知的排在后面并保持原来的先后', () => {
+  const locs = { pa: { page: 8, para: 1 }, pb: { page: 2, para: 1 }, pc: { page: 3, para: 1 } };
+  const locOf = (id) => locs[id] ?? null;
+  // 只有 pa 知道偏移，它排第一，即使它的页码比另外两个大
+  assert.equal(pointRef(['pb', 'pc', 'pa'], locOf, (id) => (id === 'pa' ? 10 : null)), 'p8-1 等 3 处');
+  // 都不知道偏移：保持 ids 原来的先后
+  assert.equal(pointRef(['pc', 'pb'], locOf, () => null), 'p3-1 等 2 处');
+  // startOf 缺失时同样如此
+  assert.equal(pointRef(['pc', 'pb'], locOf), 'p3-1 等 2 处');
+});
+
+test('pointRef：没有位置时，多处提及显示"N 处"，只有一处或没有 ids 时返回 null', () => {
+  const none = () => null;
+  assert.equal(pointRef(['pa', 'pb', 'pc'], none, none), '3 处');
+  assert.equal(pointRef(['pa', 'pa', 'pb'], none, none), '2 处');
+  assert.equal(pointRef(['pa'], none, none), null);
+  assert.equal(pointRef([], none, none), null);
+  for (const bad of [null, undefined, 'pa', 5, {}]) assert.equal(pointRef(bad, none, none), null, String(bad));
+  // locOf 缺失、locOf 返回无效位置，都按没有位置处理
+  assert.equal(pointRef(['pa', 'pb'], undefined, undefined), '2 处');
+  assert.equal(pointRef(['pa', 'pb'], () => ({ page: NaN, para: 1 }), none), '2 处');
+});
+
+test('sortByMentions：按提及次数从多到少，次数相同保持原来的先后，不修改输入', () => {
+  const points = [
+    { point: 'a', ids: ['p1'] },
+    { point: 'b', ids: ['p1', 'p2', 'p3'] },
+    { point: 'c', ids: ['p1'] },
+    { point: 'd', ids: ['p1', 'p2'] },
+    { point: 'e', ids: ['p5', 'p5'] }, // 去重后只有一处
+    { point: 'f', ids: ['p1', 'p2', 'p3'] },
+  ];
+  const snapshot = structuredClone(points);
+  const got = sortByMentions(points);
+  assert.deepEqual(got.map((k) => k.point), ['b', 'f', 'd', 'a', 'c', 'e']);
+  assert.notEqual(got, points);
+  assert.deepEqual(points, snapshot);
+  // 元素本身不是拷贝
+  assert.equal(got[0], points[1]);
+});
+
+test('sortByMentions：ids 不是数组的按 0 算，排在最后；输入不是数组时返回空数组', () => {
+  const points = [{ point: 'x' }, { point: 'y', ids: ['p1'] }, { point: 'z', ids: 'p1' }, null];
+  assert.deepEqual(sortByMentions(points).map((k) => (k ? k.point : k)), ['y', 'x', 'z', null]);
+  for (const bad of [null, undefined, 'x', 5, {}]) assert.deepEqual(sortByMentions(bad), []);
+  assert.deepEqual(sortByMentions([]), []);
 });
 
 test('termKey：去掉末尾的全角或半角括号，ASCII 字母转小写，其他不动', () => {

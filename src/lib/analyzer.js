@@ -24,7 +24,7 @@
 // 存储里的旧数据在下次 persist 时被覆盖。
 
 import { ANALYZE, DEFAULT_SETTINGS, LABEL_IDS, MARK_TYPE_IDS, resultKey, sessionKey, termsKey } from './config.js';
-import { latestSummary, termKey, termsInText } from './points.js';
+import { latestSummary, paragraphLocations, termKey, termsInText } from './points.js';
 import {
   MERGE_PROMPT,
   PROMPT_VERSION,
@@ -594,14 +594,19 @@ export function createAnalyzer({
     // 同一次成功请求写入的段落同属一批。请求被截断后拆成两半重试时，两半各是一次成功请求，各算一批。
     session.batchSeq += 1;
     const batch = session.batchSeq;
+    const locations = paragraphLocations(ctx.paragraphs); // 每次 processBatch 只算一次
     for (const id of okIds) {
       const p = byId.get(id);
       const r = v.results[id];
       // marks 是 [{ n, type, level }]，按 n 升序。spans：每个 mark 对应单元的 [start, end, type, level]（start、end 是字节 offset）。
       // chars 和 keyChars 按同一种方式计字（码点数），后者是划线单元的字数合计，前者是整段正文的字数。
+      // page、para 是这个段落在章内的位置：第几页（从 1 开始）、这一页上第几段（从 1 开始），来自 points.js 的 paragraphLocations，
+      // 分析当时的分段结果里能算出位置时才写。结果会持久化，侧边栏重开之后前面的页已经不在内存里，靠它们仍能显示页码。
+      // 旧结果没有这两个字段，侧边栏会退回用当前分段算。
       const units = unitsOf(p);
       const spans = r.marks.map(({ n, type, level }) => [units[n - 1].start, units[n - 1].end, type, level]);
       const keyChars = r.marks.reduce((sum, { n }) => sum + Array.from(units[n - 1].text).length, 0);
+      const loc = locations.get(id);
       session.results[id] = {
         start: p.start,
         end: p.end,
@@ -614,6 +619,7 @@ export function createAnalyzer({
         spans,
         chars: Array.from(p.text).length,
         keyChars,
+        ...(loc ? { page: loc.page, para: loc.para } : {}),
       };
     }
     markFailed(session, v.missing);

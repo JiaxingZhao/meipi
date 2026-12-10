@@ -101,6 +101,71 @@ export function pointsForParagraphs(keyPoints, idSet, starts) {
   return rows.map((r) => r.kp);
 }
 
+// ---------- 要点的出处：章内页码和页内第几段 ----------
+// 段落 id 是给程序用的，读者看不懂，所以显示给读者的出处是"章内第几页 - 这一页上第几段"，如 p5-2。
+// 阅读器没有全书页码，这里的页码是章内页码（pageIndex 从 0 开始，显示时加 1）。
+
+// 返回 Map(段落 id -> { page, para })，page 是章内页码（从 1 开始），para 是这一页上的第几段（从 1 开始）。
+//   只有正文段落（kind 为 'text'）、段首已经加载全（partialStart 为 false）、
+//   firstPageIndex 是有限数字的段落才有位置；标题段落和段首没加载全的段落没有。
+//   para 的数法：看这个段落起始页（pageIds[0]）上出现的所有正文段落，按书序数它排第几。
+//   从上一页延续下来的段落占这一页的第 1 位（不管它的段首有没有加载全），这一页新开始的第一个段落是第 2 段，
+//   和读者看着这一页从上往下数的结果一致；标题不计数。
+//   paragraphs 必须是书序（segment.js 的输出就是）。输入不是数组时返回空 Map。
+export function paragraphLocations(paragraphs) {
+  const out = new Map();
+  if (!Array.isArray(paragraphs)) return out;
+  const perPage = new Map(); // 页 id -> 到目前为止出现在这一页上的正文段落数
+  for (const p of paragraphs) {
+    if (!p || p.kind !== 'text' || !Array.isArray(p.pageIds) || p.pageIds.length === 0) continue;
+    for (const id of new Set(p.pageIds)) perPage.set(id, (perPage.get(id) || 0) + 1);
+    if (p.partialStart === true || !Number.isFinite(p.firstPageIndex)) continue;
+    out.set(p.id, { page: p.firstPageIndex + 1, para: perPage.get(p.pageIds[0]) });
+  }
+  return out;
+}
+
+// 位置的显示文字，如 p5-2。位置无效时返回空字符串。
+export function formatLocation(loc) {
+  if (!loc || !Number.isFinite(loc.page) || !Number.isFinite(loc.para)) return '';
+  return `p${loc.page}-${loc.para}`;
+}
+
+// 一个要点后面显示的出处文字，没有可显示的内容时返回 null。
+//   ids：要点出自的段落 id，去重后按 startOf 排序，取最靠前的、有位置的那个作为"第一次提及"。
+//   locOf(id)：段落 id -> { page, para }，没有位置返回 null。
+//   startOf(id)：段落 id -> 起始偏移（数字），未知返回 null；未知的排在后面，保持原来的先后。
+//   有位置：只有一处提及时是 p5-2，多处时是 p5-2 等 3 处（3 是去重后的段落数）。
+//   没有位置：多处提及时只显示 3 处，只有一处时返回 null。
+export function pointRef(ids, locOf, startOf) {
+  const unique = [...new Set(Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && id) : [])];
+  if (unique.length === 0) return null;
+  const startFn = typeof startOf === 'function' ? startOf : () => null;
+  const locFn = typeof locOf === 'function' ? locOf : () => null;
+  const rows = unique.map((id, index) => {
+    const s = startFn(id);
+    return { id, index, start: Number.isFinite(s) ? s : Infinity };
+  });
+  rows.sort((a, b) => (a.start === b.start ? a.index - b.index : a.start < b.start ? -1 : 1));
+  let text = '';
+  for (const r of rows) {
+    text = formatLocation(locFn(r.id));
+    if (text) break;
+  }
+  const n = unique.length;
+  if (text) return n > 1 ? `${text} 等 ${n} 处` : text;
+  return n > 1 ? `${n} 处` : null;
+}
+
+// 要点按提及次数（去重后的 ids 个数）从多到少排，次数相同的保持原来的先后。返回新数组，不修改输入。
+// ids 不是数组的要点按 0 次算。
+export function sortByMentions(points) {
+  const count = (kp) => (kp && Array.isArray(kp.ids) ? new Set(kp.ids).size : 0);
+  const rows = (Array.isArray(points) ? points : []).map((kp, index) => ({ kp, index, n: count(kp) }));
+  rows.sort((a, b) => b.n - a.n || a.index - b.index);
+  return rows.map((r) => r.kp);
+}
+
 // ---------- 术语 ----------
 
 // 末尾的括号部分（全角或半角），如"贝叶斯定理（Bayes' theorem）"里的括号。

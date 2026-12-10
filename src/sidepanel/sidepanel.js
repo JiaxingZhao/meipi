@@ -32,6 +32,10 @@ import {
   latestSummary,
   uncoveredPoints,
   nextConsolidation,
+  paragraphLocations,
+  formatLocation,
+  pointRef,
+  sortByMentions,
 } from '../lib/points.js';
 
 // 划线配色方案：src/content/line-style.js 是 classic script，由 sidepanel.html 在本脚本之前加载，挂在 globalThis 上。
@@ -264,6 +268,27 @@ function startsOf(session, seg) {
   for (const [id, r] of Object.entries(session.results)) if (r && Number.isFinite(r.start)) starts.set(id, r.start);
   if (seg) for (const p of seg.paragraphs) if (p.kind === 'text') starts.set(p.id, p.start);
   return starts;
+}
+
+// 段落 id -> 位置 { page, para }（章内第几页、这一页上第几段），没有位置返回 null。给显示出处用。
+// 先用分析结果里记下的 page、para：结果是持久化的，侧边栏重开之后前面的页已经不在内存里，靠它们仍能显示页码。
+// 没有（旧结果，或者还没分析）时用当前分段算。每章每次渲染只建一次，不要每个要点建一次。
+function locatorFor(session, seg) {
+  const fallback = seg ? paragraphLocations(seg.paragraphs) : new Map();
+  return (id) => {
+    const r = Object.hasOwn(session.results, id) ? session.results[id] : null;
+    if (r && Number.isFinite(r.page) && Number.isFinite(r.para)) return { page: r.page, para: r.para };
+    return fallback.get(id) ?? null;
+  };
+}
+
+// 给一章的要点算出处文字。返回一个函数：把 [{ point, ids }] 变成 [{ point, ids, ref }]，ref 是 'p5-2 等 3 处' 这样的文字或 null。
+// 出处按这一章自己的位置和起始偏移算，页码是章内页码，所以"本屏 + 上屏"跨两章时，每个要点要用它所属那一章的函数。
+// starts：调用方已经算好的 startsOf(session, seg)，不传时这里自己算。
+function refAdder(session, seg, starts = startsOf(session, seg)) {
+  const locOf = locatorFor(session, seg);
+  const startOf = (id) => (starts.has(id) ? starts.get(id) : null);
+  return (points) => points.map((kp) => ({ point: kp.point, ids: kp.ids, ref: pointRef(kp.ids, locOf, startOf) }));
 }
 
 // ---------- 看过的段落 ----------
@@ -829,6 +854,7 @@ function paragraphsView(ch) {
 
   // 卡片里的划线句只显示按划线比例选中的，和正文上画出来的一致；候选全部显示的话，会比正文上画出来的多
   const selected = MS.selectSpans(session.results, currentRatio());
+  const locOf = locatorFor(session, seg); // 每次渲染只建一次
   const cards = [];
   for (const p of seg.paragraphs) {
     const onVisiblePage = p.pageIds.some((id) => visible.has(id));
@@ -843,6 +869,7 @@ function paragraphsView(ch) {
     const result = status === 'done' ? session.results[p.id] : null;
     const label = result ? LABELS[result.label] : null;
     const snippet = p.text.length > 24 ? p.text.slice(0, 24) + '…' : p.text;
+    const loc = locOf(p.id);
     const row = h('div', { class: 'row' });
     if (label) row.append(h('span', { class: 'chip', bg: label.color, text: label.name }));
     if (result && result.skippable) row.append(h('span', { class: 'chip skip', text: '可跳过' }));
@@ -862,7 +889,8 @@ function paragraphsView(ch) {
       result && result.summary ? h('div', { class: 'summary', text: result.summary }) : null,
       keys.length ? h('div', { class: 'keyline' }, keyLineNodes(keys)) : null,
       result && result.skippable && result.reason ? h('div', { class: 'reason', text: `跳过理由：${result.reason}` }) : null,
-      h('div', { class: 'snippet', text: `${p.id} · ${snippet}` }),
+      // 开头是章内页码和页内第几段，如 p5-2；没有位置（段首没加载全等）时只显示片段。原始段落 id 放在 title 里，悬停可见，调试用。
+      h('div', { class: 'snippet', title: p.id, text: loc ? `${formatLocation(loc)} · ${snippet}` : snippet }),
     );
     if (label) card.style.borderLeftColor = label.color;
     cards.push(card);
@@ -899,12 +927,14 @@ function scopeSwitch(scope) {
   );
 }
 
-function pointItem(kp) {
-  return h('li', null, kp.point, kp.ids && kp.ids.length ? h('span', { class: 'pid', text: kp.ids.join(' ') }) : null);
+// 一条要点。entry 是 refAdder 算出来的 { point, ids, ref }，ref 是出处文字（如 p5-2 等 3 处），没有时不显示。
+function pointItem(entry) {
+  return h('li', null, entry.point, entry.ref ? h('span', { class: 'pid', text: entry.ref }) : null);
 }
 
-function pointList(points) {
-  return h('ul', { class: 'list' }, points.map(pointItem));
+// 要点列表：按提及次数（ids 去重后的个数）从多到少排，次数相同的保持原来的先后。
+function pointList(entries) {
+  return h('ul', { class: 'list' }, sortByMentions(entries).map(pointItem));
 }
 
 function termsSection(texts) {
@@ -957,7 +987,10 @@ function screenPointsNodes(scope) {
     const session = analyzer.peek(ch);
     if (!session) continue;
     if (paras.some((p) => session.results[p.id])) analyzed = true;
-    points.push(...pointsForParagraphs(session.keyPoints, new Set(paras.map((p) => p.id)), startsOf(session, seg)));
+    // 出处在收集时就按这一章自己的位置算好：页码是章内页码，横跨两章时不能混用
+    const starts = startsOf(session, seg);
+    const withRefs = refAdder(session, seg, starts);
+    points.push(...withRefs(pointsForParagraphs(session.keyPoints, new Set(paras.map((p) => p.id)), starts)));
   }
   return [
     h('h3', { text: '要点' }),
@@ -979,6 +1012,7 @@ function chapterPointsNodes(ch) {
   const seen = seenPointsOf(session, seg, entry);
   const summary = latestSummary(session);
   const uncovered = uncoveredPoints(seen, summary);
+  const withRefs = refAdder(session, seg); // 这一章只建一次，下面几个列表共用
 
   const out = [];
   if (summary) {
@@ -986,14 +1020,14 @@ function chapterPointsNodes(ch) {
       h('h3', { text: summary.kind === 'checklist' ? (summary.chapterEnd ? '本章整理' : '本章整理（手动生成）') : '到目前为止' }),
     );
     if (summary.overview) out.push(h('div', { text: summary.overview }));
-    out.push(pointList(summary.points));
+    out.push(pointList(withRefs(summary.points)));
     // 之后记下的：有整理时默认折叠，条数写在标题里；没有整理时下面直接展开
-    if (uncovered.length > 0) out.push(foldBlock(`之后记下的（${uncovered.length} 条）`, 'uncoveredOpen', pointList(uncovered)));
+    if (uncovered.length > 0) out.push(foldBlock(`之后记下的（${uncovered.length} 条）`, 'uncoveredOpen', pointList(withRefs(uncovered))));
   } else {
     out.push(h('h3', { text: '要点' }));
-    out.push(uncovered.length ? pointList(uncovered) : h('div', { class: 'empty', text: '还没有要点' }));
+    out.push(uncovered.length ? pointList(withRefs(uncovered)) : h('div', { class: 'empty', text: '还没有要点' }));
   }
-  if (seen.length > 0) out.push(foldBlock(`阅读中记下的全部（${seen.length} 条）`, 'allPointsOpen', pointList(seen)));
+  if (seen.length > 0) out.push(foldBlock(`阅读中记下的全部（${seen.length} 条）`, 'allPointsOpen', pointList(withRefs(seen))));
 
   const texts = seg ? seg.paragraphs.filter((p) => p.kind === 'text' && entry.ids.has(p.id)).map((p) => p.text) : [];
   out.push(...termsSection(texts));
