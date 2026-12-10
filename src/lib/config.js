@@ -17,9 +17,9 @@
 export const STORAGE_PREFIX = 'dra:v1:';
 export const SETTINGS_KEY = STORAGE_PREFIX + 'settings';
 
-// 一本书的阅读速度记录，值是 { samples, screens, pct }：
-// samples 是最近若干屏的每屏秒数，screens 和 pct 是累计的屏数和百分比增量（用来算每 1% 多少屏）。
-// 只给 pace.js 读写，侧边栏不用。
+// 一本书的阅读速度记录，值是 { v: 2, samples: [[秒数, 页数], ...] }：
+// samples 是最近若干屏的样本，每个样本是一屏的停留秒数和这一屏前进的页脚页码数，最旧的在前。
+// v 不是 2 的旧格式读出来按空处理。只给 pace.js 读写，侧边栏不用。
 export function paceKey(bookKey) {
   return `${STORAGE_PREFIX}pace:${bookKey}`;
 }
@@ -154,14 +154,14 @@ export const HIGHLIGHT = {
 };
 
 // 阅读速度和剩余时间的阈值，参考副本（pace-core.js 里有一份，以那份为准）。
-// 页 = 一屏，也就是翻一次页看到的内容；双页并排时两个页块合起来算 1 页。
+// 显示的"分钟/页"里的页指一屏，也就是翻一次页看到的内容；统计的页数是阅读器页脚的全书页码。
 export const PACE = {
-  minSecPerScreen: 3, // 每屏秒数小于它，视为快速翻过，不计入速度样本
-  maxSecPerScreen: 600, // 每屏秒数大于它，视为中途离开，不计入速度样本
-  maxSamples: 30, // 速度样本只保留最近这么多个
+  maxSecPerScreen: 600, // 一屏的有效时长超过它，视为中途离开，这一屏不计
+  maxPageStep: 10, // 一次前进的页码超过它，视为跳读，这一屏不计
+  windowPages: 60, // 速度按最近这么多页（页脚页码）统计
+  maxSamples: 300, // 样本最多保留这么多个
   minSamples: 3, // 样本少于它时不显示速度
-  maxPctStep: 3, // 百分比一次增加超过它，或者变小，算跳读
-  minPct: 2, // 累计的百分比增量少于它时不显示剩余时间
+  minPages: 10, // 窗口里的页数少于它时不显示剩余时间
 };
 
 // 要点页的范围：本屏、本屏 + 上屏、本章。name 是界面上的中文名，存在设置的 pointsScope 里，未知值按默认处理。

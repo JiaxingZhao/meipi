@@ -21,44 +21,36 @@ const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9,
 // 假时钟加追踪器。tick(秒) 让时间前进。
 function setup(saved) {
   let t = 1_000_000;
-  let n = 0;
   return {
     tracker: createPaceTracker({ now: () => t, saved }),
     tick: (sec) => {
       t += sec * 1000;
     },
-    next: () => `P${n++}`, // 一个从没出现过的页块 id
   };
 }
 
-// 看一屏：view 之后停留 sec 秒。这一屏要到下一次 view 时才结算。
-function show(env, ids, pct, sec = 0) {
-  env.tracker.view(Array.isArray(ids) ? ids : [ids], pct);
+// 看一屏：报告位置 page（总页数 total），之后停留 sec 秒。这一屏要到下一次页码变化时才结算。
+function show(env, page, sec = 0, total = 353) {
+  env.tracker.view({ page, total });
   env.tick(sec);
 }
 
-// 依次看若干个全新的单页屏，每屏停留 durations 里的秒数，最后再翻一屏（时长 0）把最后一屏结算掉。
-function feed(env, durations, pct = null) {
-  for (const d of durations) show(env, env.next(), pct, d);
-  show(env, env.next(), pct, 0);
-}
-
 const samplesOf = (env) => plain(env.tracker.saved().samples);
-const totalsOf = (env) => {
-  const s = env.tracker.saved();
-  return [s.screens, s.pct];
-};
+
+// 存储里的样本，n 个 [秒数, 页数]
+const savedOf = (samples) => ({ v: 2, samples });
+const repeat = (n, item) => Array.from({ length: n }, () => [...item]);
 
 // ---------- 常量和加载方式 ----------
 
 test('PACE 的默认阈值，config.js 里的参考副本与它一致', () => {
   assert.deepEqual(plain(PACE), {
-    minSecPerScreen: 3,
     maxSecPerScreen: 600,
-    maxSamples: 30,
+    maxPageStep: 10,
+    windowPages: 60,
+    maxSamples: 300,
     minSamples: 3,
-    maxPctStep: 3,
-    minPct: 2,
+    minPages: 10,
   });
   assert.deepEqual(CONFIG_PACE, plain(PACE));
 });
@@ -75,50 +67,203 @@ test('paceKey：以存储前缀开头，后面是书 key', () => {
   assert.equal(paceKey('/ebook/reader'), 'dra:v1:pace:/ebook/reader');
 });
 
-// ---------- 阅读速度 ----------
+// ---------- 样本：前进记一个 [秒数, 页数] ----------
 
-test('少于 3 个样本时速度为 null，满 3 个后取中位数（偶数个取中间两个的平均）', () => {
+test('前进：结算上一屏，样本是 [停留秒数, 前进的页数]；当前这一屏还没结算', () => {
+  const env = setup();
+  show(env, 10, 20);
+  show(env, 11, 30);
+  show(env, 13, 40); // 双栏：前进 2 页
+  assert.deepEqual(samplesOf(env), [
+    [20, 1],
+    [30, 2],
+  ]);
+});
+
+test('同一页码的重复报告（重新分页、页脚晚到）：不结算、不多算一屏，时长接着累计', () => {
+  const env = setup();
+  show(env, 10, 10);
+  show(env, 10, 10);
+  show(env, 10, 10);
+  assert.deepEqual(samplesOf(env), []);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[30, 1]]);
+});
+
+test('往回翻不记样本，从新位置重新计一屏', () => {
+  const env = setup();
+  show(env, 10, 5);
+  show(env, 8, 5); // 往回翻：10 那屏不记
+  show(env, 9, 7); // 8 那屏的 5 秒，前进 1 页
+  show(env, 10, 0);
+  assert.deepEqual(samplesOf(env), [
+    [5, 1],
+    [7, 1],
+  ]);
+});
+
+test('跳读：一次前进超过 10 页不记，刚好 10 页记', () => {
+  const env = setup();
+  show(env, 10, 5);
+  show(env, 20, 5); // 前进 10 页
+  show(env, 31, 5); // 前进 11 页：跳读
+  show(env, 32, 0);
+  assert.deepEqual(samplesOf(env), [
+    [5, 10],
+    [5, 1],
+  ]);
+});
+
+test('总页数变了的那一屏不记；页码没变、只有总页数变了也算新的一屏', () => {
+  const env = setup();
+  show(env, 10, 5, 353);
+  show(env, 11, 5, 400); // 总页数变了
+  show(env, 12, 0, 400);
+  assert.deepEqual(samplesOf(env), [[5, 1]]);
+
+  const same = setup();
+  show(same, 10, 5, 353);
+  show(same, 10, 5, 400); // 页码没变，总页数变了：不记，新的一屏从这里开始计
+  show(same, 11, 0, 400);
+  assert.deepEqual(samplesOf(same), [[5, 1]]);
+});
+
+test('一屏的时长超过 600 秒视为中途离开，不记；刚好 600 秒记', () => {
+  const env = setup();
+  show(env, 10, 601);
+  show(env, 11, 600);
+  show(env, 12, 0);
+  assert.deepEqual(samplesOf(env), [[600, 1]]);
+});
+
+test('快速翻过也记：不到 1 秒照样是样本；不到 0.05 秒记成 0.1，存储里的样本必须是正数', () => {
+  const env = setup();
+  show(env, 10, 0.5);
+  show(env, 11, 0.04);
+  show(env, 12, 0);
+  assert.deepEqual(samplesOf(env), [
+    [0.5, 1],
+    [0.1, 1],
+  ]);
+  // 存储里读回来不会被当成不合格的样本丢掉
+  assert.deepEqual(plain(setup(env.tracker.saved()).tracker.saved()), plain(env.tracker.saved()));
+});
+
+test('没有计到时间（0 秒）的屏不记样本', () => {
+  const env = setup();
+  show(env, 10, 0);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), []);
+});
+
+test('样本的秒数保留 1 位小数', () => {
+  const env = setup();
+  show(env, 10, 12.34);
+  show(env, 11, 12.36);
+  show(env, 12, 0);
+  assert.deepEqual(samplesOf(env), [
+    [12.3, 1],
+    [12.4, 1],
+  ]);
+});
+
+test('读不到位置（null）或位置不合格时什么都不做，当前这一屏接着计时', () => {
+  const env = setup();
+  show(env, 10, 5);
+  for (const bad of [null, undefined, {}, 'x', 5, { page: 0, total: 353 }, { page: 1.5, total: 353 }, { page: 354, total: 353 }, { page: '11', total: 353 }, { page: 11, total: 0 }]) {
+    env.tracker.view(bad);
+    env.tick(1);
+  }
+  show(env, 11, 0); // 10 那屏一直在计时：5 秒加 10 次各 1 秒
+  assert.deepEqual(samplesOf(env), [[15, 1]]);
+  // 一开始就读不到：没有当前位置，也没有样本
+  const blind = setup();
+  blind.tracker.view(null);
+  assert.deepEqual(plain(blind.tracker.summary()), {
+    minPerScreen: null,
+    remainingHours: null,
+    done: false,
+    secs: 0,
+    pages: 0,
+    n: 0,
+  });
+});
+
+test('样本窗口按页数裁剪：去掉最旧的之后页数合计仍然不少于 60 就去掉', () => {
+  // 每屏 1 页：窗口里留 60 个
+  const one = setup();
+  for (let i = 0; i < 70; i++) show(one, 10 + i, 10);
+  show(one, 80, 0);
+  assert.equal(samplesOf(one).length, 60);
+  assert.equal(one.tracker.summary().pages, 60);
+
+  // 每屏 2 页：窗口里留 30 个
   const two = setup();
-  feed(two, [60, 120]);
-  assert.equal(two.tracker.summary(50).minPerScreen, null);
+  for (let i = 0; i < 40; i++) show(two, 10 + 2 * i, 10);
+  show(two, 90, 0);
+  assert.equal(samplesOf(two).length, 30);
+  assert.equal(two.tracker.summary().pages, 60);
 
-  const three = setup();
-  feed(three, [60, 120, 90]);
-  assert.equal(three.tracker.summary(50).minPerScreen, 90 / 60);
-
-  const four = setup();
-  feed(four, [60, 120, 90, 30]);
-  assert.equal(four.tracker.summary(50).minPerScreen, 75 / 60);
+  // 每屏 7 页（页数不能整除 60）：去掉最旧的之后不足 60 就不去掉，窗口里是 61 页
+  const seven = setup();
+  for (let i = 0; i < 15; i++) show(seven, 10 + 7 * i, 10);
+  show(seven, 115, 0);
+  assert.equal(samplesOf(seven).length, 9);
+  assert.equal(seven.tracker.summary().pages, 63);
 });
 
-test('样本只保留最近 30 个', () => {
-  const env = setup();
-  feed(env, Array.from({ length: 40 }, (_, i) => 10 + i)); // 10..49 秒
-  assert.deepEqual(samplesOf(env), Array.from({ length: 30 }, (_, i) => 20 + i)); // 只剩 20..49
-  near(env.tracker.summary(50).minPerScreen, 34.5 / 60);
+test('样本最多 300 个：超过的从旧的那头去掉；窗口里至少留一个样本', () => {
+  const stored = Array.from({ length: 400 }, (_, i) => [i + 1, 0.01]);
+  const env = setup(savedOf(stored));
+  assert.equal(samplesOf(env).length, 300);
+  assert.deepEqual(samplesOf(env)[0], [101, 0.01]);
+  show(env, 10, 5);
+  show(env, 11, 0);
+  const after = samplesOf(env);
+  assert.equal(after.length, 300);
+  assert.deepEqual(after[0], [102, 0.01]);
+  assert.deepEqual(after.at(-1), [5, 1]);
+
+  // 一个样本就超过窗口：留着，不能裁成空
+  const big = setup(savedOf([[100, 80]]));
+  assert.deepEqual(samplesOf(big), [[100, 80]]);
 });
 
-test('小于 3 秒、大于 600 秒的屏不计入速度样本；刚好 3 秒和 600 秒计入', () => {
-  const env = setup();
-  feed(env, [2, 60, 601, 60, 60, 3, 600, 2.9]);
-  assert.deepEqual(samplesOf(env), [60, 60, 60, 3, 600]);
+test('读入存储数据时同样按窗口裁剪', () => {
+  // 页数合计 75，去掉最旧的 5 页后仍有 70，去掉；再去掉 40 页后只剩 30，不去掉
+  const env = setup(
+    savedOf([
+      [10, 5],
+      [10, 40],
+      [10, 30],
+    ]),
+  );
+  assert.deepEqual(samplesOf(env), [
+    [10, 40],
+    [10, 30],
+  ]);
 });
+
+// ---------- 计时：隐藏、回溯 ----------
 
 test('隐藏期间的时间不计入', () => {
   const env = setup();
-  show(env, 'a', null, 10);
+  show(env, 10, 10);
   env.tracker.setHidden(true);
   env.tick(500); // 切到别的标签页
   env.tracker.setHidden(false);
   env.tick(20);
-  show(env, 'b', null, 15);
-  show(env, 'c', null, 0);
-  assert.deepEqual(samplesOf(env), [30, 15]);
+  show(env, 11, 15);
+  show(env, 12, 0);
+  assert.deepEqual(samplesOf(env), [
+    [30, 1],
+    [15, 1],
+  ]);
 });
 
 test('重复设置同一个可见性没有效果', () => {
   const env = setup();
-  show(env, 'a', null, 10);
+  show(env, 10, 10);
   env.tracker.setHidden(true);
   env.tracker.setHidden(true);
   env.tick(100);
@@ -126,425 +271,338 @@ test('重复设置同一个可见性没有效果', () => {
   env.tick(5);
   env.tracker.setHidden(false); // 重复的 false 不能把计时起点重置到现在
   env.tick(5);
-  show(env, 'b', null, 0);
-  assert.deepEqual(samplesOf(env), [20]);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[20, 1]]);
 });
 
 test('标签页隐藏时翻到的新屏，要等恢复可见后才开始计时', () => {
   const env = setup();
   env.tracker.setHidden(true);
-  show(env, 'a', null, 100);
+  show(env, 10, 100);
   env.tracker.setHidden(false);
   env.tick(15);
-  show(env, 'b', null, 5); // a 只有恢复可见后的 15 秒
-  show(env, 'c', null, 0);
-  assert.deepEqual(samplesOf(env), [15, 5]);
+  show(env, 11, 5); // 10 那屏只有恢复可见后的 15 秒
+  show(env, 12, 0);
+  assert.deepEqual(samplesOf(env), [
+    [15, 1],
+    [5, 1],
+  ]);
+});
+
+test('一直隐藏的屏没有计到时间，不记样本', () => {
+  const env = setup();
+  env.tracker.setHidden(true);
+  show(env, 10, 100);
+  show(env, 11, 100);
+  show(env, 12, 0);
+  assert.deepEqual(samplesOf(env), []);
 });
 
 test('setHidden(true, at)：暂停在过去的时间点，之后那段不计入', () => {
   const env = setup();
   const t0 = 1_000_000;
-  show(env, 'a', null, 0);
+  show(env, 10, 0);
   env.tick(100); // 心跳停了：电脑休眠，现在才发现
   env.tracker.setHidden(true, t0 + 10_000); // 回溯到最后一次心跳
   env.tracker.setHidden(false); // 从现在恢复
   env.tick(7);
-  show(env, 'b', null, 0);
-  assert.deepEqual(samplesOf(env), [17]); // 休眠前 10 秒加恢复后 7 秒
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[17, 1]]); // 休眠前 10 秒加恢复后 7 秒
 });
 
 test('setHidden(false, at)：从 at 开始计', () => {
   const env = setup();
   const t0 = 1_000_000;
   env.tracker.setHidden(true);
-  show(env, 'a', null, 50); // 暂停期间翻到新屏，不计时
+  show(env, 10, 50); // 暂停期间翻到新屏，不计时
   env.tracker.setHidden(false, t0 + 30_000); // 恢复发生在过去的 30 秒时（此时时钟已到 50 秒）
   env.tick(5); // 时钟 55 秒
-  show(env, 'b', null, 0);
-  assert.deepEqual(samplesOf(env), [25]); // 从 30 秒算到 55 秒
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[25, 1]]); // 从 30 秒算到 55 秒
 });
 
 test('at 早于这一屏的开始时间时，加 0，不出现负数', () => {
   const env = setup();
   const t0 = 1_000_000;
   env.tick(20);
-  show(env, 'a', null, 10); // 这一屏从 t0 + 20 秒开始
+  show(env, 10, 10); // 这一屏从 t0 + 20 秒开始
   env.tracker.setHidden(true, t0 + 5_000); // 比这一屏的开始还早
   env.tracker.setHidden(false, t0 + 40_000);
   env.tick(4); // 时钟 t0 + 34 秒，比恢复点早，累计按 0 处理
-  show(env, 'b', null, 0);
-  assert.deepEqual(samplesOf(env), []); // 累计 0 秒（不是负数），低于 3 秒的下限，不进样本
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), []); // 累计 0 秒（不是负数），没有计到时间，不进样本
 });
 
 test('at 缺省或不是有限数字时用当前时间', () => {
   const env = setup();
-  show(env, 'a', null, 10);
+  show(env, 10, 10);
   env.tracker.setHidden(true, undefined);
   env.tick(100);
   env.tracker.setHidden(false, NaN);
   env.tick(5);
-  show(env, 'b', null, 0);
-  assert.deepEqual(samplesOf(env), [15]);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[15, 1]]);
 });
 
 test('同一个值重复设置时，带不带 at 都没有效果', () => {
   const env = setup();
   const t0 = 1_000_000;
-  show(env, 'a', null, 10);
+  show(env, 10, 10);
   env.tracker.setHidden(false, t0 + 8_000); // 已经是计时状态，不能把起点挪到 at
   env.tick(5);
-  show(env, 'b', null, 0);
-  assert.deepEqual(samplesOf(env), [15]);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[15, 1]]);
 });
 
-// ---------- 页（屏）的口径 ----------
+// ---------- 速度：平均值 ----------
 
-test('双页并排的一屏只算 1 屏，也只产生 1 个速度样本', () => {
-  const env = setup();
-  show(env, ['a', 'b'], 10, 20);
-  show(env, ['c', 'd'], 11, 20);
-  show(env, ['e', 'f'], 11, 20);
-  show(env, ['g', 'h'], 12, 20);
-  assert.deepEqual(samplesOf(env), [20, 20, 20]); // ab、cd、ef 各一个
-  assert.deepEqual(totalsOf(env), [2, 1]); // cd、ef 两屏对应一次 +1，不是 4
+test('少于 3 个样本时速度为 null，满 3 个后是样本秒数的平均值（偶数个也一样）', () => {
+  const two = setup();
+  show(two, 10, 60);
+  show(two, 11, 120);
+  show(two, 12, 0);
+  assert.equal(two.tracker.summary().minPerScreen, null);
+
+  const three = setup();
+  show(three, 10, 60);
+  show(three, 11, 120);
+  show(three, 12, 90);
+  show(three, 13, 0);
+  assert.equal(three.tracker.summary().minPerScreen, 90 / 60);
+
+  const four = setup();
+  show(four, 10, 60);
+  show(four, 11, 120);
+  show(four, 12, 90);
+  show(four, 13, 30);
+  show(four, 14, 0);
+  assert.equal(four.tracker.summary().minPerScreen, 75 / 60);
 });
 
-test('页块集合的顺序不同、内容相同，算同一屏，不拆成两屏', () => {
-  const env = setup();
-  show(env, ['a', 'b'], null, 10);
-  show(env, ['b', 'a'], null, 10);
-  show(env, 'c', null, 0);
-  assert.deepEqual(samplesOf(env), [20]);
+test('速度是平均值，不是中位数：一个很长的样本会把它拉高', () => {
+  const env = setup(savedOf([[10, 1], [10, 1], [10, 1], [10, 1], [110, 1]]));
+  const s = env.tracker.summary();
+  near(s.minPerScreen, 30 / 60); // 中位数会是 10 秒，即 1/6 分钟
+  assert.equal(s.secs, 150);
+  assert.equal(s.pages, 5);
+  assert.equal(s.n, 5);
 });
 
-test('回看的屏（页块都已出现过）不计入速度样本；屏里只要有一个新页块就算新屏', () => {
-  const env = setup();
-  show(env, ['a', 'b'], null, 20); // 新
-  show(env, ['b', 'c'], null, 20); // c 是新的，所以是新屏
-  show(env, ['a', 'b'], null, 20); // 回看
-  show(env, ['b', 'c'], null, 20); // 回看
-  show(env, ['c', 'd'], null, 20); // d 是新的
-  show(env, 'e', null, 0);
-  assert.deepEqual(samplesOf(env), [20, 20, 20]);
-});
-
-test('view 传空数组或不是数组时什么都不做', () => {
-  const env = setup();
-  env.tracker.view([], 10);
-  env.tracker.view(null, 10);
-  env.tracker.view(undefined, 10);
-  assert.deepEqual(plain(env.tracker.saved()), { samples: [], screens: 0, pct: 0 });
-  // 没有留下半截状态：之后的第一屏仍然正常计时
-  show(env, 'a', 10, 30);
-  show(env, 'b', 10, 0);
-  assert.deepEqual(samplesOf(env), [30]);
-});
-
-// ---------- 每 1% 对应多少屏 ----------
-
-// 每 1% 是 3 屏的场景。屏 s3、s5 的时长在速度样本范围之外，但仍然计入屏数。
-function readThreePerPct(env) {
-  show(env, 's1', 10, 60);
-  show(env, 's2', 10, 60);
-  show(env, 's3', 11, 2); // 第一次跳变，只定起点
-  show(env, 's4', 11, 60);
-  show(env, 's5', 11, 601);
-  show(env, 's6', 12, 60); // 第二次跳变：s3、s4、s5 共 3 屏对应 +1
-  show(env, 's7', 12, 60);
-  show(env, 's8', 12, 60);
-  show(env, 's9', 13, 0); // 第三次跳变：s6、s7、s8 共 3 屏对应 +1
-}
-
-test('加载后的第一次跳变只定起点，不计数；之后每次跳变把这一段的屏数和增量计入', () => {
-  const env = setup();
-  show(env, 's1', 10, 60);
-  show(env, 's2', 10, 60);
-  assert.deepEqual(totalsOf(env), [0, 0]);
-  show(env, 's3', 11, 2);
-  assert.deepEqual(totalsOf(env), [0, 0]); // s1、s2 在起点之前，不计
-  show(env, 's4', 11, 60);
-  show(env, 's5', 11, 601);
-  show(env, 's6', 12, 60);
-  assert.deepEqual(totalsOf(env), [3, 1]);
-  show(env, 's7', 12, 60);
-  show(env, 's8', 12, 60);
-  show(env, 's9', 13, 0);
-  assert.deepEqual(totalsOf(env), [6, 2]);
-});
-
-test('时长在速度样本范围之外的屏，照样计入每 1% 的屏数', () => {
-  const env = setup();
-  readThreePerPct(env);
-  // 样本里没有 s3（2 秒）和 s5（601 秒），但它们在屏数里：每 1% 是 3 屏，不是 2 屏
-  assert.deepEqual(samplesOf(env), [60, 60, 60, 60, 60, 60]);
-  assert.deepEqual(totalsOf(env), [6, 2]);
-});
-
-test('剩余时间 = (100 - 百分比) x 每 1% 屏数 x 每屏分钟数 / 60', () => {
-  const env = setup();
-  readThreePerPct(env);
-  const s = env.tracker.summary(13);
-  assert.equal(s.minPerScreen, 1);
-  near(s.remainingHours, (87 * 3 * 1) / 60);
-});
-
-test('累计的百分比增量少于 2 时，有速度也不显示剩余时间', () => {
-  const env = setup();
-  show(env, 's1', 10, 60);
-  show(env, 's2', 10, 60);
-  show(env, 's3', 11, 60);
-  show(env, 's4', 11, 60);
-  show(env, 's5', 11, 60);
-  show(env, 's6', 12, 60); // 累计 +1
-  assert.deepEqual(totalsOf(env), [3, 1]);
-  const s = env.tracker.summary(12);
-  assert.equal(s.minPerScreen, 1);
-  assert.equal(s.remainingHours, null);
-});
-
-test('跳读：一次增加超过 3 或者变小，起点作废，要等下一次跳变重新定起点', () => {
-  const env = setup();
-  show(env, 's1', 10, 10);
-  show(env, 's2', 11, 10); // 起点
-  show(env, 's3', 11, 10);
-  show(env, 's4', 12, 10); // 计入
-  assert.deepEqual(totalsOf(env), [2, 1]);
-
-  show(env, 's5', 16, 10); // +4，跳读
-  show(env, 's6', 16, 10);
-  assert.deepEqual(totalsOf(env), [2, 1]);
-  show(env, 's7', 17, 10); // 重新定起点，不计数
-  assert.deepEqual(totalsOf(env), [2, 1]);
-  show(env, 's8', 17, 10);
-  show(env, 's9', 18, 10); // s7、s8 两屏对应 +1
-  assert.deepEqual(totalsOf(env), [4, 2]);
-
-  show(env, 's10', 15, 10); // 变小，跳读
-  assert.deepEqual(totalsOf(env), [4, 2]);
-  show(env, 's11', 16, 10); // 重新定起点
-  show(env, 's12', 16, 10);
-  show(env, 's13', 17, 10); // s11、s12 两屏对应 +1
-  assert.deepEqual(totalsOf(env), [6, 3]);
-
-  show(env, 's14', 20, 10); // 刚好 +3 不算跳读：s13 一屏对应 +3
-  assert.deepEqual(totalsOf(env), [7, 6]);
-});
-
-test('回看的屏不计入屏数', () => {
-  const env = setup();
-  show(env, 'r1', 10, 10);
-  show(env, 'r2', 11, 20); // 起点
-  show(env, 'r3', 11, 30);
-  show(env, 'r2', 11, 40); // 回看
-  show(env, 'r3', 11, 50); // 回看
-  show(env, 'r4', 12, 0); // r2、r3 两个新屏对应 +1，回看的两屏不算
-  assert.deepEqual(samplesOf(env), [10, 20, 30]);
-  assert.deepEqual(totalsOf(env), [2, 1]);
-});
-
-test('在读过的内容里往前翻、百分比涨了：这一段没有新屏，不计入', () => {
-  const env = setup();
-  show(env, 't1', 10, 10);
-  show(env, 't2', 11, 10);
-  show(env, 't3', 11, 10);
-  show(env, 't4', 12, 10);
-  assert.deepEqual(totalsOf(env), [2, 1]);
-  show(env, 't1', 10, 10); // 往回翻，百分比变小，起点作废
-  show(env, 't2', 11, 10); // 重新定起点
-  show(env, 't3', 11, 10);
-  show(env, 't4', 12, 10); // +1，但这一段全是读过的屏
-  show(env, 't5', 12, 0);
-  assert.deepEqual(totalsOf(env), [2, 1]);
-});
-
-test('读不到百分比（null）时不改变百分比状态', () => {
-  const env = setup();
-  show(env, 's1', 10, 10);
-  show(env, 's2', null, 10); // 读不到：不当作跳读，上一次的 10 保留
-  show(env, 's3', 11, 10); // 相对 10 的 +1：定起点
-  show(env, 's4', 11, 10);
-  show(env, 's5', 12, 10); // s3、s4 两屏对应 +1
-  assert.deepEqual(totalsOf(env), [2, 1]);
-  // 一直读不到时，不产生任何屏数统计，但速度样本照常
-  const blind = setup();
-  feed(blind, [30, 30, 30], null);
-  assert.deepEqual(totalsOf(blind), [0, 0]);
-  assert.equal(blind.tracker.summary(null).minPerScreen, 0.5);
-  assert.equal(blind.tracker.summary(null).remainingHours, null);
-});
-
-test('同一集合重复上报：不拆屏，但百分比照常处理', () => {
-  const env = setup();
-  show(env, 'a', 10, 10);
-  show(env, 'a', 10, 10); // 重复，不是翻页
-  show(env, 'b', 11, 10); // 起点
-  assert.deepEqual(samplesOf(env), [20]);
-  show(env, 'b', 11, 10); // 重复
-  show(env, 'c', 12, 0);
-  assert.deepEqual(samplesOf(env), [20, 20]);
-  assert.deepEqual(totalsOf(env), [1, 1]); // 只有 b 一屏，没有被重复上报算成两屏
+test('速度按样本个数平均（一屏），剩余时间按页脚页码平均：双栏每屏前进 2 页时两者相差一倍', () => {
+  const env = setup(savedOf([[60, 2], [60, 2], [60, 2], [60, 2], [60, 2]]));
+  show(env, 100, 0); // 当前位置 100 / 353
+  const s = env.tracker.summary();
+  near(s.minPerScreen, 1); // 每屏 60 秒
+  near(s.remainingHours, (253 * 30) / 3600); // 每页 30 秒
 });
 
 // ---------- 剩余时间 ----------
 
-test('剩余时间的计算：来自存储的累计数据', () => {
-  const env = setup({ samples: [120, 120, 120], screens: 30, pct: 10 });
-  const s = env.tracker.summary(40);
-  assert.equal(s.minPerScreen, 2);
-  near(s.remainingHours, (60 * 3 * 2) / 60); // 6 小时
+test('剩余时间 = (总页数 - 当前页码) x (窗口里总秒数 / 总页数) / 3600', () => {
+  const env = setup(savedOf(repeat(10, [60, 1])));
+  show(env, 100, 0);
+  const s = env.tracker.summary();
+  assert.equal(s.minPerScreen, 1);
+  near(s.remainingHours, (253 * 60) / 3600);
+  // 翻页之后用新的位置
+  show(env, 101, 0);
+  near(env.tracker.summary().remainingHours, (252 * 60) / 3600 / 1);
 });
 
-test('剩余时间为 null 的情况：读不到百分比、增量不够、屏数为 0、没有速度', () => {
-  const ok = { samples: [60, 60, 60], screens: 5, pct: 2 };
-  near(setup(ok).tracker.summary(50).remainingHours, (50 * 2.5 * 1) / 60);
-  assert.equal(setup(ok).tracker.summary(null).remainingHours, null);
-  assert.equal(setup(ok).tracker.summary(undefined).remainingHours, null);
-  assert.equal(setup({ ...ok, pct: 1 }).tracker.summary(50).remainingHours, null);
-  assert.equal(setup({ ...ok, screens: 0 }).tracker.summary(50).remainingHours, null);
-  const noSpeed = setup({ samples: [60, 60], screens: 5, pct: 2 }).tracker.summary(50);
-  assert.equal(noSpeed.minPerScreen, null);
-  assert.equal(noSpeed.remainingHours, null);
+test('窗口里的页数少于 10 时不显示剩余时间，刚好 10 页就显示', () => {
+  const nine = setup(savedOf(repeat(9, [60, 1])));
+  show(nine, 100, 0);
+  assert.equal(nine.tracker.summary().minPerScreen, 1);
+  assert.equal(nine.tracker.summary().remainingHours, null);
+
+  const ten = setup(savedOf(repeat(10, [60, 1])));
+  show(ten, 100, 0);
+  assert.notEqual(ten.tracker.summary().remainingHours, null);
 });
 
-test('百分比大于等于 100 时剩余时间是 0，不会出现负数', () => {
-  const env = setup({ samples: [60, 60, 60], screens: 5, pct: 2 });
-  assert.equal(env.tracker.summary(100).remainingHours, 0);
-  assert.equal(env.tracker.summary(120).remainingHours, 0);
+test('还没有读到位置时没有剩余时间；读不到页脚之后用最后一次读到的位置', () => {
+  const env = setup(savedOf(repeat(10, [60, 1])));
+  assert.equal(env.tracker.summary().remainingHours, null);
+  show(env, 100, 0);
+  env.tracker.view(null);
+  near(env.tracker.summary().remainingHours, (253 * 60) / 3600);
+});
+
+test('读到最后一页：done 为 true，剩余时间是 0，不会出现负数', () => {
+  const env = setup(savedOf(repeat(10, [60, 1])));
+  assert.equal(env.tracker.summary().done, false); // 没有位置
+  show(env, 352, 0);
+  assert.equal(env.tracker.summary().done, false);
+  near(env.tracker.summary().remainingHours, 60 / 3600);
+  show(env, 353, 0);
+  assert.equal(env.tracker.summary().done, true);
+  assert.equal(env.tracker.summary().remainingHours, 0);
 });
 
 // ---------- 持久化 ----------
 
 test('saved() 与 createPaceTracker({ saved }) 往返一致，速度和剩余时间也一致', () => {
   const a = setup();
-  readThreePerPct(a);
+  for (let i = 0; i < 12; i++) show(a, 10 + i, 30 + i);
+  show(a, 22, 0);
   const saved1 = plain(a.tracker.saved());
-  assert.deepEqual(saved1, { samples: [60, 60, 60, 60, 60, 60], screens: 6, pct: 2 });
+  assert.equal(saved1.v, 2);
+  assert.equal(saved1.samples.length, 12);
 
   const b = setup(saved1);
   assert.deepEqual(plain(b.tracker.saved()), saved1);
-  assert.equal(b.tracker.summary(13).minPerScreen, a.tracker.summary(13).minPerScreen);
-  assert.equal(b.tracker.summary(13).remainingHours, a.tracker.summary(13).remainingHours);
+  show(a, 100, 0);
+  show(b, 100, 0);
+  assert.equal(b.tracker.summary().minPerScreen, a.tracker.summary().minPerScreen);
+  assert.equal(b.tracker.summary().remainingHours, a.tracker.summary().remainingHours);
 });
 
 test('读入存储数据后继续累计，不改动传入的对象；saved() 返回副本', () => {
-  const stored = { samples: [60, 60, 60], screens: 6, pct: 2 };
+  const stored = savedOf([[60, 1], [60, 1], [60, 1]]);
   const env = setup(stored);
-  feed(env, [30, 30]);
-  assert.deepEqual(stored, { samples: [60, 60, 60], screens: 6, pct: 2 });
-  assert.deepEqual(samplesOf(env), [60, 60, 60, 30, 30]);
+  show(env, 10, 30);
+  show(env, 11, 30);
+  show(env, 12, 0);
+  assert.deepEqual(stored, savedOf([[60, 1], [60, 1], [60, 1]]));
+  assert.deepEqual(samplesOf(env), [[60, 1], [60, 1], [60, 1], [30, 1], [30, 1]]);
 
   const out = env.tracker.saved();
-  out.samples.push(999);
-  out.screens = 999;
-  out.pct = 999;
-  assert.deepEqual(plain(env.tracker.saved()), { samples: [60, 60, 60, 30, 30], screens: 6, pct: 2 });
+  out.samples.push([999, 9]);
+  out.samples[0][0] = 999;
+  out.v = 999;
+  assert.deepEqual(plain(env.tracker.saved()), savedOf([[60, 1], [60, 1], [60, 1], [30, 1], [30, 1]]));
 });
 
-test('读入的存储数据：样本超过上限时保留最近的，格式不对的字段按空处理', () => {
-  const many = Array.from({ length: 40 }, (_, i) => 10 + i);
-  assert.deepEqual(samplesOf(setup({ samples: many, screens: 1, pct: 1 })), many.slice(-30));
-
-  const empty = { samples: [], screens: 0, pct: 0 };
-  for (const bad of [undefined, null, 5, 'x', [], {}, { samples: 'a', screens: 'b', pct: NaN }]) {
+test('旧格式（没有 v、v 不是 2、{ samples, screens, pct }）整个作废，按空处理', () => {
+  const empty = savedOf([]);
+  const olds = [
+    { samples: [60, 60, 60], screens: 6, pct: 2 },
+    { samples: [[60, 1], [60, 1], [60, 1]] },
+    { v: 1, samples: [[60, 1], [60, 1], [60, 1]] },
+    { v: '2', samples: [[60, 1]] },
+    { v: 3, samples: [[60, 1]] },
+  ];
+  for (const old of olds) assert.deepEqual(plain(setup(old).tracker.saved()), empty, JSON.stringify(old));
+  for (const bad of [undefined, null, 5, 'x', [], {}, { v: 2 }, { v: 2, samples: 'a' }]) {
     assert.deepEqual(plain(setup(bad).tracker.saved()), empty, String(JSON.stringify(bad)));
   }
-  const mixed = { samples: [0, -1, NaN, '3', null, 70, Infinity], screens: -5, pct: Infinity };
-  assert.deepEqual(plain(setup(mixed).tracker.saved()), { samples: [70], screens: 0, pct: 0 });
+});
+
+test('读入的存储数据：不合格的样本丢掉，合格的留下', () => {
+  const mixed = savedOf([[0, 1], [1, 0], [-1, 2], [NaN, 1], [1, Infinity], ['3', 1], [1], [1, 2, 3], null, 'ab', {}, [60, 2], [30.5, 1.5]]);
+  assert.deepEqual(samplesOf(setup(mixed)), [
+    [60, 2],
+    [30.5, 1.5],
+  ]);
 });
 
 test('不传参数也能创建，默认用 Date.now', () => {
   const tracker = createPaceTracker();
-  tracker.view(['a'], 10);
-  tracker.view(['b'], 10);
-  assert.equal(tracker.summary(10).minPerScreen, null);
-  assert.equal(plain(tracker.saved()).samples.length, 0); // 两次 view 间隔几乎为 0，不到 3 秒，不计入
+  tracker.view({ page: 10, total: 353 });
+  tracker.view({ page: 11, total: 353 });
+  assert.equal(tracker.summary().minPerScreen, null);
+  assert.ok(plain(tracker.saved()).samples.length <= 1); // 两次 view 间隔几乎为 0
 });
 
 // ---------- 显示文字 ----------
 
 test('formatPace：速度和剩余时间都有（小时，1 位小数，整数不显示 ".0"）', () => {
   assert.equal(
-    formatPace({ minPerScreen: 1.8, remainingHours: 6.5 }, 37),
+    formatPace({ minPerScreen: 1.8, remainingHours: 6.5 }),
     '，目前阅读速度为 1.8 分钟/页，预计还需要 6.5 小时可以阅读完本书。',
   );
   // 四舍五入到 1 位小数
   assert.equal(
-    formatPace({ minPerScreen: 1.84, remainingHours: 6.56 }, 37),
+    formatPace({ minPerScreen: 1.84, remainingHours: 6.56 }),
     '，目前阅读速度为 1.8 分钟/页，预计还需要 6.6 小时可以阅读完本书。',
   );
   assert.equal(
-    formatPace({ minPerScreen: 1.86, remainingHours: 12 }, 10),
+    formatPace({ minPerScreen: 1.86, remainingHours: 12 }),
     '，目前阅读速度为 1.9 分钟/页，预计还需要 12 小时可以阅读完本书。',
   );
 });
 
 test('formatPace：速度是整数时不显示小数点，只有非整数才显示 1 位小数', () => {
-  assert.equal(formatPace({ minPerScreen: 2, remainingHours: null }, 37), '，目前阅读速度为 2 分钟/页，剩余时间还在统计。');
+  assert.equal(formatPace({ minPerScreen: 2, remainingHours: null }), '，目前阅读速度为 2 分钟/页，剩余时间还在统计。');
   // 1.96 四舍五入到 1 位是 2.0，同样不显示小数点
-  assert.equal(formatPace({ minPerScreen: 1.96, remainingHours: null }, 37), '，目前阅读速度为 2 分钟/页，剩余时间还在统计。');
-  assert.equal(formatPace({ minPerScreen: 1.84, remainingHours: null }, 37), '，目前阅读速度为 1.8 分钟/页，剩余时间还在统计。');
+  assert.equal(formatPace({ minPerScreen: 1.96, remainingHours: null }), '，目前阅读速度为 2 分钟/页，剩余时间还在统计。');
+  assert.equal(formatPace({ minPerScreen: 1.84, remainingHours: null }), '，目前阅读速度为 1.8 分钟/页，剩余时间还在统计。');
   // 只有速度那半句时同样适用
-  assert.equal(formatPace({ minPerScreen: 2, remainingHours: 0 }, 100), '，目前阅读速度为 2 分钟/页。');
+  assert.equal(formatPace({ minPerScreen: 2, remainingHours: 0, done: true }), '，目前阅读速度为 2 分钟/页。');
   // 剩余小时数 1.96 四舍五入到 2.0，显示 2 小时
-  assert.equal(formatPace({ minPerScreen: 2, remainingHours: 1.96 }, 37), '，目前阅读速度为 2 分钟/页，预计还需要 2 小时可以阅读完本书。');
+  assert.equal(formatPace({ minPerScreen: 2, remainingHours: 1.96 }), '，目前阅读速度为 2 分钟/页，预计还需要 2 小时可以阅读完本书。');
 });
 
 test('formatPace：剩余不足 1 小时按分钟显示，分钟取整', () => {
-  assert.equal(
-    formatPace({ minPerScreen: 1.8, remainingHours: 40 / 60 }, 95),
-    '，目前阅读速度为 1.8 分钟/页，预计还需要 40 分钟可以阅读完本书。',
-  );
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.508 }, 95), '，目前阅读速度为 1.8 分钟/页，预计还需要 30 分钟可以阅读完本书。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 40 / 60 }), '，目前阅读速度为 1.8 分钟/页，预计还需要 40 分钟可以阅读完本书。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.508 }), '，目前阅读速度为 1.8 分钟/页，预计还需要 30 分钟可以阅读完本书。');
   // 刚好 1 小时按小时显示
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 1 }, 95), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 小时可以阅读完本书。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 1 }), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 小时可以阅读完本书。');
   // 四舍五入到 60 分钟时改按小时显示，不出现"60 分钟"
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.995 }, 95), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 小时可以阅读完本书。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.995 }), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 小时可以阅读完本书。');
   // 不足半分钟也不显示"0 分钟"
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.001 }, 99), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 分钟可以阅读完本书。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.001 }), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 分钟可以阅读完本书。');
 });
 
 test('formatPace：只有速度时，剩余时间还在统计', () => {
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: null }, 37), '，目前阅读速度为 1.8 分钟/页，剩余时间还在统计。');
-  // 读不到百分比时同样如此
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: null }, null), '，目前阅读速度为 1.8 分钟/页，剩余时间还在统计。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: null }), '，目前阅读速度为 1.8 分钟/页，剩余时间还在统计。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: null, done: false }), '，目前阅读速度为 1.8 分钟/页，剩余时间还在统计。');
 });
 
 test('formatPace：速度和剩余时间都没有，只说阅读速度还在统计', () => {
-  assert.equal(formatPace({ minPerScreen: null, remainingHours: null }, 37), '，阅读速度还在统计。');
-  assert.equal(formatPace(null, 37), '，阅读速度还在统计。');
-  assert.equal(formatPace(undefined, null), '，阅读速度还在统计。');
+  assert.equal(formatPace({ minPerScreen: null, remainingHours: null }), '，阅读速度还在统计。');
+  assert.equal(formatPace(null), '，阅读速度还在统计。');
+  assert.equal(formatPace(undefined), '，阅读速度还在统计。');
+  assert.equal(formatPace({}), '，阅读速度还在统计。');
 });
 
-test('formatPace：百分比大于等于 100 时只显示速度那半句', () => {
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0 }, 100), '，目前阅读速度为 1.8 分钟/页。');
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 3 }, 100.5), '，目前阅读速度为 1.8 分钟/页。');
-  // 99.9 还没读完
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.01 }, 99.9), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 分钟可以阅读完本书。');
+test('formatPace：读到最后一页（done）时只显示速度那半句，剩余时间有没有都一样', () => {
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0, done: true }), '，目前阅读速度为 1.8 分钟/页。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 3, done: true }), '，目前阅读速度为 1.8 分钟/页。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: null, done: true }), '，目前阅读速度为 1.8 分钟/页。');
   // 读完了但没有速度
-  assert.equal(formatPace({ minPerScreen: null, remainingHours: null }, 100), '，阅读速度还在统计。');
+  assert.equal(formatPace({ minPerScreen: null, remainingHours: null, done: true }), '，阅读速度还在统计。');
 });
 
 test('formatPace：所有文字都以"，"开头，直接接在"当前阅读至37%"后面', () => {
   const cases = [
-    [{ minPerScreen: 1.8, remainingHours: 6.5 }, 37],
-    [{ minPerScreen: 1.8, remainingHours: 0.2 }, 37],
-    [{ minPerScreen: 1.8, remainingHours: null }, 37],
-    [{ minPerScreen: null, remainingHours: null }, 37],
-    [{ minPerScreen: 1.8, remainingHours: 0 }, 100],
-    [null, null],
+    { minPerScreen: 1.8, remainingHours: 6.5 },
+    { minPerScreen: 1.8, remainingHours: 0.2 },
+    { minPerScreen: 1.8, remainingHours: null },
+    { minPerScreen: null, remainingHours: null },
+    { minPerScreen: 1.8, remainingHours: 0, done: true },
+    null,
   ];
-  for (const [summary, pct] of cases) assert.ok(formatPace(summary, pct).startsWith('，'));
+  for (const summary of cases) assert.ok(formatPace(summary).startsWith('，'));
 });
 
-// ---------- pace.js：计时条件（页面可见、窗口焦点、锁屏、休眠）----------
+test('追踪器的 summary 直接交给 formatPace：读完前后的文字', () => {
+  const env = setup(savedOf(repeat(10, [60, 1])));
+  show(env, 100, 0);
+  assert.equal(formatPace(env.tracker.summary()), '，目前阅读速度为 1 分钟/页，预计还需要 4.2 小时可以阅读完本书。');
+  show(env, 353, 0);
+  assert.equal(formatPace(env.tracker.summary()), '，目前阅读速度为 1 分钟/页。');
+});
+
+// ---------- pace.js：位置、计时条件（页面可见、窗口焦点、锁屏、休眠）----------
 // pace.js 是 classic script，依赖 document、window、chrome。这里用一个假环境加载它：
 // 假时钟和假定时器（advance 让时间前进并触发到期的定时器，jump 让时钟前进但不触发定时器，模拟电脑休眠），
-// 假的 chrome（记录监听、存储写入和发出的消息）。统计结果通过 pagehide 时写进存储的数据来读。
+// 假的 chrome（记录监听、存储写入和发出的消息），假的页脚元素（页码从页脚读，setFooter 改它），
+// 假的 MutationObserver（mutate 触发它的回调，模拟页脚晚于翻页通知才更新）。
+// 统计结果通过 pagehide 时写进存储的数据来读。
 
 const PACE_JS = readFileSync(new URL('../src/content/pace.js', import.meta.url), 'utf8');
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const BOOK = 'book';
 const STORE_KEY = `${STORAGE_PREFIX}pace:${BOOK}`;
+const FOOTER = '.iget-reader-footer-pages';
+const TOOLBAR = '.book-pages .page';
+
+// 页脚元素。texts 是数组时每个字符串是一个子元素（textContent 拼起来不带分隔，和真实页面一样），是字符串时没有子元素。
+function footerEl(texts) {
+  if (Array.isArray(texts)) return { textContent: texts.join(''), children: texts.map((t) => ({ textContent: t, children: [] })) };
+  return { textContent: texts, children: [] };
+}
 
 // visibility：初始的 document.visibilityState。ask：刚加载时发出询问后的处理，返回 Promise，默认报错（后台没有回应）。
 function startPage({ visibility = 'visible', ask = () => Promise.reject(new Error('Receiving end does not exist')) } = {}) {
@@ -554,6 +612,8 @@ function startPage({ visibility = 'visible', ask = () => Promise.reject(new Erro
   const logs = [];
   const writes = [];
   const sent = [];
+  const elements = new Map(); // 选择器 -> 页脚元素
+  const observers = [];
   const doc = { visibilityState: visibility, body: {}, listeners: {} };
   const win = { listeners: {} };
   const messageListeners = [];
@@ -565,7 +625,10 @@ function startPage({ visibility = 'visible', ask = () => Promise.reject(new Erro
       if (target.listeners[type] === fn) delete target.listeners[type];
     },
   });
-  Object.assign(doc, listenOn(doc), { createTreeWalker: () => ({ nextNode: () => null }) });
+  Object.assign(doc, listenOn(doc), {
+    createTreeWalker: () => ({ nextNode: () => null }),
+    querySelector: (selector) => elements.get(selector) || null,
+  });
   Object.assign(win, listenOn(win));
 
   const chrome = {
@@ -600,6 +663,9 @@ function startPage({ visibility = 'visible', ask = () => Promise.reject(new Erro
     chrome,
     NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     MutationObserver: class {
+      constructor(callback) {
+        observers.push(callback);
+      }
       observe() {}
       disconnect() {}
     },
@@ -622,7 +688,12 @@ function startPage({ visibility = 'visible', ask = () => Promise.reject(new Erro
   runInNewContext(source, sb, { filename: 'pace-core.js' });
   runInNewContext(PACE_JS, sb, { filename: 'pace.js' });
 
-  return {
+  const setElement = (selector, texts) => {
+    if (texts === null) elements.delete(selector);
+    else elements.set(selector, footerEl(texts));
+  };
+
+  const page = {
     sb,
     logs,
     sent,
@@ -656,33 +727,157 @@ function startPage({ visibility = 'visible', ask = () => Promise.reject(new Erro
         throw new Error('不应该调用 sendResponse');
       });
     },
-    position(ids) {
+    // 页脚和工具栏的页码。texts 为 null 时元素不存在。
+    setFooter: (texts) => setElement(FOOTER, texts),
+    setToolbar: (texts) => setElement(TOOLBAR, texts),
+    // content.js 通知翻页了（页块 id 不重要，页码从页脚读）。
+    position(ids = ['p']) {
       sb.DraPaceSink.onPosition(BOOK, ids);
     },
-    // 读最近一次写进存储的速度样本：触发 pagehide 把没写的数据写出来。
-    samples() {
+    // 翻到第 n 页：页脚先更新，再通知。
+    turn(n, total = 353) {
+      page.setFooter([`${n} / ${total}`]);
+      page.position([`p${n}`]);
+    },
+    // DOM 发生变动（观察器的回调），之后 200 毫秒去抖到点才重新读页脚。
+    mutate() {
+      for (const cb of observers) cb([{ target: { nodeType: 1, closest: () => null }, type: 'characterData', removedNodes: [], addedNodes: [] }]);
+    },
+    // 读最近一次写进存储的数据：触发 pagehide 把没写的数据写出来。
+    saved() {
       if (win.listeners.pagehide) win.listeners.pagehide();
       const last = writes.at(-1);
-      return last ? last[STORE_KEY].samples : null;
+      return last ? last[STORE_KEY] : null;
+    },
+    samples() {
+      const saved = page.saved();
+      return saved ? saved.samples : null;
     },
   };
+  return page;
 }
 
-// 打开一本书的第一屏，等存储读完、追踪器建好。
-async function openBook(page) {
-  page.position(['p0']);
+// 打开一本书，停在第 n 页，等存储读完、追踪器建好。
+async function openBook(page, n = 10) {
+  page.turn(n);
   await flush();
 }
 
 const hasHeartbeat = (page) => [...page.timers.values()].some((t) => t.every === 5000);
 
-test('pace.js 基线：一直在计时，翻页时上一屏的时长是一个样本；心跳不改变结果', async () => {
+test('pace.js 基线：一直在计时，翻页时上一屏的时长和前进的页数是一个样本；心跳不改变结果', async () => {
   const page = startPage();
   await openBook(page);
   page.advance(20_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [20]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[20, 1]]);
+  assert.equal(page.saved().v, 2);
   assert.deepEqual(page.logs, []);
+});
+
+test('pace.js 同一页码的位置通知（重新分页）：不结算、不多算一屏，时长接着累计', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.position(['q1']); // 开关侧边栏后页块 id 全换了，页脚的页码没变
+  page.advance(10_000);
+  page.position(['q2', 'q3']);
+  page.advance(5_000);
+  assert.deepEqual(page.samples(), []); // 一屏都没有结算过
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[25, 1]]);
+});
+
+test('pace.js 页脚晚于位置通知才更新：DOM 变动后补报，不用等下一次通知，也不需要找到"当前阅读至"', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(20_000);
+  page.position(['p1']); // 页脚还是 10
+  page.advance(5_000);
+  page.setFooter(['11 / 353']);
+  page.mutate();
+  page.advance(200); // 去抖到点，重新读页脚
+  assert.deepEqual(page.samples(), [[25.2, 1]]);
+});
+
+test('pace.js 页脚读不到时不记，当前这一屏接着计时；读得到之后再结算', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.setFooter(null);
+  page.position(['p1']);
+  page.advance(10_000);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[20, 1]]);
+});
+
+// 打开书时页脚是 before，10 秒后变成 after，返回这时存储里的样本。
+// 双方都是 { footer, toolbar }，footer 和 toolbar 是 setFooter、setToolbar 的参数（null 表示没有这个元素）。
+async function flipSamples(before, after) {
+  const page = startPage();
+  page.setFooter(before.footer ?? null);
+  page.setToolbar(before.toolbar ?? null);
+  page.position(['p0']);
+  await flush();
+  page.advance(10_000);
+  page.setFooter(after.footer ?? null);
+  page.setToolbar(after.toolbar ?? null);
+  page.position(['p1']);
+  return page.samples();
+}
+
+test('readPos：单个页码', async () => {
+  assert.deepEqual(await flipSamples({ footer: ['10 / 353'] }, { footer: ['13 / 353'] }), [[10, 3]]);
+});
+
+test('readPos：双栏有两个页码，取较大的那个（只有右栏的页码变了也算前进）', async () => {
+  assert.deepEqual(await flipSamples({ footer: ['209 / 353', '211 / 353'] }, { footer: ['209 / 353', '212 / 353'] }), [[10, 1]]);
+  assert.deepEqual(await flipSamples({ footer: ['209 / 353', '211 / 353'] }, { footer: ['213 / 353', '215 / 353'] }), [[10, 4]]);
+});
+
+test('readPos：两个页码的 textContent 拼在一起没有分隔时，每个子元素单独读，总页数不会粘成 353211', async () => {
+  const before = { footer: ['209 / 353', '211 / 353'] };
+  assert.equal(footerEl(before.footer).textContent, '209 / 353211 / 353');
+  assert.deepEqual(await flipSamples(before, { footer: ['211 / 353', '213 / 353'] }), [[10, 2]]);
+});
+
+test('readPos：页脚元素没有子元素时，在它自己的文字里找所有页码', async () => {
+  assert.deepEqual(await flipSamples({ footer: '209 / 353 211 / 353' }, { footer: '209 / 353 212 / 353' }), [[10, 1]]);
+  assert.deepEqual(await flipSamples({ footer: '209/353' }, { footer: '  210  /  353  ' }), [[10, 1]]);
+});
+
+test('readPos：读不到页脚时用工具栏里的页码；两处都有时只看页脚', async () => {
+  assert.deepEqual(await flipSamples({ toolbar: '209 / 353' }, { toolbar: '210 / 353' }), [[10, 1]]);
+  // 页脚存在时工具栏的变化不算：页脚前进 3 页，工具栏没动
+  assert.deepEqual(await flipSamples({ footer: ['100 / 353'], toolbar: '5 / 353' }, { footer: ['103 / 353'], toolbar: '5 / 353' }), [[10, 3]]);
+  // 只有工具栏在变、页脚没变：不算前进
+  assert.deepEqual(await flipSamples({ footer: ['100 / 353'], toolbar: '5 / 353' }, { footer: ['100 / 353'], toolbar: '9 / 353' }), []);
+});
+
+test('readPos：读不到的各种情况（总页数不一致、页码大于总页数、不是正整数、没有数字、没有元素）都当作没有位置', async () => {
+  const unreadable = [
+    { footer: ['209 / 353', '211 / 400'] },
+    { footer: ['354 / 353'] },
+    { footer: ['0 / 353'] },
+    { footer: ['5 / 0'] },
+    { footer: ['99999999999999999999 / 353'] },
+    { footer: ['第 5 页'] },
+    { footer: '' },
+    { footer: null },
+    { footer: null, toolbar: '没有页码' },
+  ];
+  for (const x of unreadable) {
+    const page = startPage();
+    page.setFooter(x.footer ?? null);
+    page.setToolbar(x.toolbar ?? null);
+    page.position(['p0']);
+    await flush();
+    page.advance(10_000); // 读不到的这 10 秒不属于任何一屏
+    page.turn(211);
+    page.advance(5_000);
+    page.turn(212);
+    assert.deepEqual(page.samples(), [[5, 1]], JSON.stringify(x));
+  }
 });
 
 test('pace.js 窗口失去焦点：暂停，心跳停掉；恢复后继续，恢复后第一次心跳不会被误判成休眠', async () => {
@@ -696,8 +891,8 @@ test('pace.js 窗口失去焦点：暂停，心跳停掉；恢复后继续，恢
   page.push(true, false);
   assert.ok(hasHeartbeat(page));
   page.advance(5_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [15]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[15, 1]]);
   assert.deepEqual(page.logs, ['[dra] 计时暂停：窗口失去焦点', '[dra] 计时恢复']);
 });
 
@@ -709,8 +904,8 @@ test('pace.js 锁屏：暂停；解锁后恢复', async () => {
   page.advance(600_000);
   page.push(true, false);
   page.advance(7_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [17]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[17, 1]]);
   assert.deepEqual(page.logs, ['[dra] 计时暂停：屏幕已锁定', '[dra] 计时恢复']);
 });
 
@@ -727,8 +922,8 @@ test('pace.js 页面不可见：暂停；几个原因叠加时，全部消失才
   page.advance(60_000);
   page.push(true, false);
   page.advance(5_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [15]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[15, 1]]);
   assert.deepEqual(page.logs, ['[dra] 计时暂停：页面不可见', '[dra] 计时恢复']);
 });
 
@@ -742,20 +937,20 @@ test('pace.js 一开始就不可见：不起心跳，变成可见后才起', asy
   assert.deepEqual(page.logs, ['[dra] 计时恢复']);
   assert.ok(hasHeartbeat(page));
   page.advance(8_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [8]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[8, 1]]);
 });
 
 test('pace.js 追踪器还没建好时就暂停了：建好后从恢复才开始计', async () => {
   const page = startPage();
-  page.position(['p0']); // 存储还没读回来
+  page.turn(10); // 存储还没读回来
   page.push(false, false);
   await flush();
   page.advance(100_000);
   page.push(true, false);
   page.advance(8_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [8]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[8, 1]]);
 });
 
 test('pace.js 休眠：心跳隔了很久，这段不计，打日志', async () => {
@@ -764,8 +959,8 @@ test('pace.js 休眠：心跳隔了很久，这段不计，打日志', async () 
   page.advance(10_000); // 心跳在 5 秒和 10 秒
   page.jump(3600_000); // 合盖一小时，定时器没有触发
   page.advance(5_000); // 醒来后第一次心跳
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [15]); // 休眠前 10 秒，加醒来后的 5 秒
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[15, 1]]); // 休眠前 10 秒，加醒来后的 5 秒
   assert.deepEqual(page.logs, ['[dra] 检测到休眠 3600 秒，这段不计']);
 });
 
@@ -774,8 +969,8 @@ test('pace.js 休眠醒来后，先到的是翻页：翻页前先扣掉休眠的
   await openBook(page);
   page.advance(10_000);
   page.jump(3600_000);
-  page.position(['p1']); // 心跳还没来得及触发
-  assert.deepEqual(page.samples(), [10]);
+  page.turn(11); // 心跳还没来得及触发
+  assert.deepEqual(page.samples(), [[10, 1]]);
   assert.deepEqual(page.logs, ['[dra] 检测到休眠 3600 秒，这段不计']);
 });
 
@@ -788,8 +983,8 @@ test('pace.js 休眠醒来后，先到的是后台的锁屏消息：先扣掉休
   page.advance(100_000);
   page.push(true, false);
   page.advance(5_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [15]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[15, 1]]);
   assert.deepEqual(page.logs, ['[dra] 检测到休眠 3600 秒，这段不计', '[dra] 计时暂停：屏幕已锁定', '[dra] 计时恢复']);
 });
 
@@ -803,8 +998,8 @@ test('pace.js 休眠醒来后，先到的是可见性变化：同样先扣掉休
   page.doc.visibilityState = 'visible';
   page.doc.listeners.visibilitychange();
   page.advance(5_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [15]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[15, 1]]);
   assert.equal(page.logs.filter((l) => l.includes('休眠')).length, 1);
 });
 
@@ -814,8 +1009,8 @@ test('pace.js 间隔不超过 30 秒不算休眠', async () => {
   page.advance(10_000);
   page.jump(25_000); // 页面卡了 25 秒
   page.advance(5_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [40]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[40, 1]]);
   assert.deepEqual(page.logs, []);
 });
 
@@ -841,8 +1036,8 @@ test('pace.js 不可信的消息一律忽略：来源不对、字段不是布尔
   ];
   for (const [msg, sender] of bad) assert.equal(listener(msg, sender, noReply), false);
   page.advance(10_000);
-  page.position(['p1']);
-  assert.deepEqual(page.samples(), [10]);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[10, 1]]);
   assert.deepEqual(page.logs, []);
 });
 
@@ -870,8 +1065,8 @@ test('pace.js 询问问不到或回复格式不对：保持默认（有焦点、
     await flush();
     await openBook(page);
     page.advance(10_000);
-    page.position(['p1']);
-    assert.deepEqual(page.samples(), [10]);
+    page.turn(11);
+    assert.deepEqual(page.samples(), [[10, 1]]);
     assert.deepEqual(page.logs, []);
   }
 });
@@ -906,7 +1101,7 @@ test('pace.js 暂停时 stop()：心跳本来就停着，不会留下定时器',
   await openBook(page);
   page.push(false, false);
   page.chrome.runtime.id = undefined;
-  page.position(['p1']); // alive() 为假，走 stop()
+  page.turn(11); // alive() 为假，走 stop()
   assert.equal(page.messageListeners.length, 0);
   assert.equal(page.timers.size, 0);
 });

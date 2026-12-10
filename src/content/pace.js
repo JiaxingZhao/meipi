@@ -1,9 +1,11 @@
 // 内容脚本（classic script，整个文件包在 IIFE 里）。
 // 职责：在阅读器左下角"当前阅读至37%"后面接一段阅读速度和剩余时间的文字，并把统计记录存进 chrome.storage.local；
 // 同时负责同一行右侧的划线图例（图例的几何和 DOM 在 legend.js 的 DraLegend，什么时候显示、什么时候重新定位由这里决定）。
-// 当前位置由 content.js 调用 globalThis.DraPaceSink.onPosition(bookKey, visiblePageIds) 提供
-// （可见页和书 key 的判定只有 content.js 那一份，这里不再自己算）；计算在 pace-core.js 的 DraPace 里。
-// 本文件只管 DOM 和存储，不调用任何接口，不依赖侧边栏是否打开。
+// 进度来源是阅读器页脚的全书页码（"209 / 353"，双栏时有两个，取较大的那个），不是"当前阅读至x%"：
+// 那个百分比和页码对不上，改窗口宽度后还会跳。页码由本文件直接从页脚读（readPos），
+// 翻页时机由 content.js 调用 globalThis.DraPaceSink.onPosition(bookKey, visiblePageIds) 通知
+// （书 key 的判定只有 content.js 那一份，这里不再自己算；可见页只用来定位图例），页脚晚于它更新时，由 DOM 变动触发的 render 补上。
+// 计算在 pace-core.js 的 DraPace 里。本文件只管 DOM 和存储，不调用任何接口，不依赖侧边栏是否打开。
 //
 // 计时条件：页面可见（document.visibilityState）、阅读页所在的 Chrome 窗口是焦点窗口、屏幕没有锁定，三者同时成立才计时。
 // 后两个只有后台脚本（background.js）能知道：它监听窗口焦点和锁屏事件，发 dra:attention 消息过来；
@@ -36,7 +38,9 @@
   const MAX_KEY_LEN = 200; // 书 key 的长度上限，超过的位置一律忽略
   const SPAN_CLASS = 'dra-pace'; // content.js 的 MutationObserver 也按这个类名忽略自己的变动
   const MARKER = '当前阅读至';
-  const PCT_RE = /当前阅读至\s*(\d+(?:\.\d+)?)\s*%/;
+  const PCT_RE = /当前阅读至\s*(\d+(?:\.\d+)?)\s*%/; // 只用来认出宿主元素，不读它的数字
+  const FOOTER_SELECTORS = ['.iget-reader-footer-pages', '.book-pages .page']; // 页脚的全书页码，前一个没有时才找后一个
+  const POS_RE = /(\d+)\s*\/\s*(\d+)/g; // "209 / 353"
   const MAX_LEVELS = 3; // 找宿主时，从文本节点的父元素算起最多看这么多层
   const DEBOUNCE_MS = 200; // DOM 变动后重新显示的去抖间隔
   const SAVE_INTERVAL_MS = 5000; // 两次写存储的最短间隔
@@ -50,9 +54,8 @@
   let bookKey = null; // 当前书
   let tracker = null; // 当前书的追踪器；这本书的存储记录还没读回来之前为 null
   let loadSeq = 0; // 每次换书加一，用来丢弃已经过期的读取结果
-  let pendingIds = null; // 记录还在读取时收到的最新一次可见页
-  let lastIds = null; // 最近一次交给追踪器的可见页
-  let lastPct = null; // 最近一次交给追踪器的百分比
+  let pendingFeed = false; // 记录还在读取时收到过位置通知，读回来之后补一次
+  let lastPos = null; // 最近一次交给追踪器的位置 { page, total }，读不到时为 null
   // 计时条件的三个来源。focused 和 locked 在收到后台的消息之前用默认值：有焦点、没锁屏。
   let visible = document.visibilityState === 'visible';
   let focused = true;
@@ -135,15 +138,39 @@
     return host;
   }
 
-  // 直接读阅读器那行字里的数字，不自己算。读不到返回 null。
-  function parsePct(el) {
-    const m = PCT_RE.exec(el.textContent);
-    return m ? parseFloat(m[1]) : null;
+  // 从页脚读全书页码，读不到返回 null。
+  // 页脚里有一个或两个页码（双栏时是左右两栏结束处的页码，如"209 / 353"和"211 / 353"），page 取其中最大的，total 取斜杠后面的总页数。
+  // 两个页码是各自独立的子元素，textContent 拼起来可能没有分隔，成了"209 / 353211 / 353"，
+  // 整段去匹配会把 353211 当成总页数，所以有子元素时每个子元素单独匹配。
+  // 没有匹配、数字不是正整数、几个页码的总页数不一致、页码大于总页数，都当作读不到。
+  function readPos() {
+    let el = null;
+    for (const selector of FOOTER_SELECTORS) {
+      el = document.querySelector(selector);
+      if (el) break;
+    }
+    if (!el) return null;
+    const texts = el.children && el.children.length > 0 ? Array.from(el.children, (c) => c.textContent) : [el.textContent];
+    let page = 0;
+    let total = 0;
+    let found = false;
+    for (const text of texts) {
+      for (const m of String(text).matchAll(POS_RE)) {
+        const p = Number(m[1]);
+        const t = Number(m[2]);
+        if (!Number.isSafeInteger(p) || !Number.isSafeInteger(t) || p <= 0 || t <= 0 || p > t) return null;
+        if (found && t !== total) return null;
+        found = true;
+        total = t;
+        page = Math.max(page, p);
+      }
+    }
+    return found ? { page, total } : null;
   }
 
-  function readPct() {
-    const h = getHost();
-    return h ? parsePct(h) : null;
+  function samePos(a, b) {
+    if (a === null || b === null) return a === b;
+    return a.page === b.page && a.total === b.total;
   }
 
   // ---------- 显示 ----------
@@ -183,22 +210,16 @@
       updateLegend(false); // 图例不依赖速度统计
       return;
     }
+    // 阅读器可能在翻页之后才更新页脚的页码，晚于 content.js 上报位置。页码变了就补报给追踪器。
+    // 这一步放在找宿主之前：找不到"当前阅读至"只影响显示，不能让统计漏掉翻页。
+    syncPos();
     const h = getHost();
     if (!h) {
       removeSpan();
       if (legend) legend.remove(); // 没有宿主就没有图例，不必再去找一遍宿主
       return;
     }
-    const pct = parsePct(h);
-    // 阅读器可能在翻页之后才更新百分比，晚于 content.js 上报位置。百分比变了就补报给追踪器；
-    // 可见页集合没变时追踪器只处理百分比，不会当成又翻了一页。
-    if (lastIds && pct !== null && pct !== lastPct) {
-      lastPct = pct;
-      tracker.view(lastIds, pct);
-      dirty = true;
-      scheduleSave();
-    }
-    const text = core.formatPace(tracker.summary(pct), pct);
+    const text = core.formatPace(tracker.summary());
     ensureSpan(h);
     if (span.textContent !== text) span.textContent = text;
     updateLegend(false);
@@ -292,23 +313,26 @@
 
   // ---------- 位置和换书 ----------
 
-  function feed(ids) {
-    const pct = readPct();
-    tracker.view(ids, pct);
-    lastIds = ids.slice();
-    lastPct = pct;
+  // 读页脚的位置，和上次交给追踪器的不同就补报一次（读不到也是一种变化）。
+  // 位置没变（重新分页、翻页通知先于页脚更新）时什么都不做，追踪器里当前这一屏接着计时。
+  // 追踪器可能因此结算上一屏，所以先扣掉可能的休眠。
+  function syncPos() {
+    const pos = readPos();
+    if (samePos(pos, lastPos)) return;
+    checkGap();
+    lastPos = pos;
+    tracker.view(pos);
     dirty = true;
     scheduleSave();
   }
 
-  // 换书：先保存旧书，再加载新书。新书的记录读回来之前 tracker 为 null，期间收到的位置只留最新一次，读回来后补上。
+  // 换书：先保存旧书，再加载新书。新书的记录读回来之前 tracker 为 null，期间收到过位置通知的话，读回来后补一次。
   function switchBook(key) {
     flushSave();
     bookKey = key;
     tracker = null;
-    pendingIds = null;
-    lastIds = null;
-    lastPct = null;
+    pendingFeed = false;
+    lastPos = null;
     dirty = false;
     removeSpan(); // 新书的记录读回来之前，不能留着上一本书的文字
     const seq = ++loadSeq;
@@ -317,10 +341,9 @@
       tracker = core.createPaceTracker({ now: Date.now, saved });
       tracker.setHidden(!active);
       lastSaveAt = Date.now(); // 刚读回来的数据不用马上写回去
-      if (pendingIds) {
-        const ids = pendingIds;
-        pendingIds = null;
-        feed(ids);
+      if (pendingFeed) {
+        pendingFeed = false;
+        syncPos();
       }
       render();
     });
@@ -346,11 +369,11 @@
       updateLegend(true);
     }, SETTLE_MS);
     if (!tracker) {
-      pendingIds = ids.slice();
+      pendingFeed = true;
       updateLegend(false);
       return;
     }
-    feed(ids);
+    syncPos();
     render();
   }
 
