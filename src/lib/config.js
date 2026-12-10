@@ -27,6 +27,12 @@ export function termsKey(bookKey) {
   return `${STORAGE_PREFIX}terms:${bookKey}`;
 }
 
+// 一章里读者已经看过的段落 id（字符串数组）。每次位置更新时由侧边栏并入，是阅读记录，不是分析结果，
+// 所以"清除本章缓存"不清它。"本章"要点页只显示看过的段落里的要点，阅读器预加载但还没读到的不显示。
+export function seenKey(bookKey, chapterId) {
+  return `${STORAGE_PREFIX}seen:${bookKey}:${chapterId}`;
+}
+
 export function sessionKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}session:${bookKey}:${chapterId}`;
 }
@@ -74,6 +80,8 @@ export const ANALYZE = {
   emptyRetries: 1, // content 为空时的重试次数
   maxTerms: 2000, // 一本书的术语缓存最多这么多条，超出时丢弃最旧的
   maxKnownTerms: 50, // 每批的 user 消息里最多列这么多个已解释过的术语
+  mergeThreshold: 8, // 一章里看过的、还没整理的要点攒到这么多条，自动整理一次"到目前为止"
+  checklistMinPoints: 3, // 读到章末时，这一章看过的要点超过这么多条才自动整理全章
 };
 
 // 校验时的截断长度（字符数）。
@@ -124,6 +132,14 @@ export const PACE = {
   minPct: 2, // 累计的百分比增量少于它时不显示剩余时间
 };
 
+// 要点页的范围：本屏、本屏 + 上屏、本章。name 是界面上的中文名，存在设置的 pointsScope 里，未知值按默认处理。
+export const POINTS_SCOPES = {
+  screen: { name: '本屏' },
+  screen2: { name: '本屏 + 上屏' },
+  chapter: { name: '本章' },
+};
+export const POINTS_SCOPE_IDS = Object.keys(POINTS_SCOPES);
+
 export const DEFAULT_BASE_URL = 'https://api.deepseek.com';
 export const DEFAULT_MODEL = 'deepseek-flash';
 export const MODEL_OPTIONS = ['deepseek-flash', 'deepseek-v4-pro'];
@@ -138,4 +154,5 @@ export const DEFAULT_SETTINGS = {
   highlight: true,
   lineScheme: 'red', // 划线配色方案，取值见 src/content/line-style.js 的 SCHEME_IDS
   legend: true, // 是否在阅读页上显示划线图例（只有 highlight 也开着时才显示）
+  pointsScope: 'screen2', // 要点页的范围，取值见上面的 POINTS_SCOPES
 };

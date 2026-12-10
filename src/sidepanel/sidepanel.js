@@ -3,16 +3,43 @@
 // 分析结果写进 chrome.storage.local，内容脚本自己读取并画高亮，两边不互相发消息。
 // 所有来自书里的文字都用 textContent 渲染，不使用 innerHTML。
 
-import { MSG, SETTINGS_KEY, DEFAULT_SETTINGS, LABELS, MARK_TYPES, MARK_TYPE_IDS, MODEL_OPTIONS } from '../lib/config.js';
+import {
+  MSG,
+  SETTINGS_KEY,
+  DEFAULT_SETTINGS,
+  ANALYZE,
+  LABELS,
+  MARK_TYPES,
+  MARK_TYPE_IDS,
+  MODEL_OPTIONS,
+  POINTS_SCOPES,
+  POINTS_SCOPE_IDS,
+  seenKey,
+} from '../lib/config.js';
 import { segmentChapter } from '../lib/segment.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
+import {
+  pageOrder,
+  compareChapters,
+  screenScope,
+  paragraphsOnPages,
+  pointsForParagraphs,
+  termsInText,
+  chapterEnded,
+  latestSummary,
+  uncoveredPoints,
+  nextConsolidation,
+} from '../lib/points.js';
 
 // 划线配色方案：src/content/line-style.js 是 classic script，由 sidepanel.html 在本脚本之前加载，挂在 globalThis 上。
 const LS = globalThis.DraLineStyle;
 
 const ANALYZE_DEBOUNCE_MS = 500;
 const RENDER_DEBOUNCE_MS = 60;
+const SEEN_SAVE_DEBOUNCE_MS = 1000; // 看过的段落写回存储的去抖
+const SEEN_MARK_DEBOUNCE_MS = 150; // 页数据到达后补记看过的段落的去抖（页数据是一页一条消息，不能每条都重新分段）
+const CONSOLIDATE_DEBOUNCE_MS = 1000; // 自动整理的检查去抖
 
 // 非高峰时段价格，美元 / 每百万 token。高峰时段翻倍，这里只做粗略估算。
 const PRICE = { miss: 0.15, hit: 0.003, out: 0.6 };
@@ -27,12 +54,26 @@ const state = {
   segCache: new Map(), // chapterId -> { version, result }
   position: { chapterId: null, visiblePageIds: [] },
   lastChapter: null, // 最近一次上报页所属的章节
+  prevChapter: null, // 位置从这一章切到了别的章：上一次所在的章，章末判断要用
   settings: { ...DEFAULT_SETTINGS },
   analyzers: new Map(), // bookKey -> analyzer
   analyzeTimers: new Map(), // chapterId -> 防抖定时器
   errors: new Map(), // chapterId -> 最近一次分析的错误信息
   loadingSessions: new Set(),
+  // 看过的段落：seenKey -> { key, ids: Set(段落id), loaded, loading, noWrite, dirty }。
+  // 用 seenKey（含书 key）做键，换书不用清，段落 id 在不同章之间会重复，所以一章一份。
+  seen: new Map(),
+  seenTimer: null,
+  seenMarkTimer: null,
+  consolidateTimer: null,
+  termsRequested: new Set(), // 已经请求过读取术语缓存的 bookKey
+  // 自动整理的状态，键是 lockKey(bookKey, chapterId)：
+  consolidating: new Set(), // 正在整理的章（中途整理、章末整理和手动生成清单共用，同一章同时只跑一个）
+  mergeFailedAt: new Map(), // 中途整理失败时没覆盖的要点数，数量增加后才再试
+  endFailed: new Set(), // 章末整理失败过，不自动重试，等用户手动点按钮
   ui: {
+    uncoveredOpen: false, // "之后记下的"折叠块是否展开（render 会重建 DOM，展开状态要记在这里）
+    allPointsOpen: false, // "阅读中记下的全部"折叠块是否展开
     tab: 'paragraphs',
     onlyCurrent: false,
     scrollToVisible: false,
@@ -153,6 +194,7 @@ function resetBookData() {
   state.segCache = new Map();
   state.position = { chapterId: null, visiblePageIds: [] };
   state.lastChapter = null;
+  state.prevChapter = null;
   state.errors = new Map();
   state.loadingSessions = new Set();
   for (const t of state.analyzeTimers.values()) clearTimeout(t);
@@ -194,6 +236,222 @@ function segmentOf(chapterId) {
   return result;
 }
 
+// 已加载的页，按章整理成 Map(chapterId -> 页 id 数组)，给 points.js 的函数用。
+function pagesByChapterMap() {
+  const out = new Map();
+  for (const [ch, pages] of state.pages) out.set(ch, [...pages.keys()]);
+  return out;
+}
+
+// 段落 id -> 起始偏移，给要点按位置排序用。段落 id 是 'p' + 章内偏移，所以只在同一章里有意义。
+function startsOf(session, seg) {
+  const starts = new Map();
+  for (const [id, r] of Object.entries(session.results)) if (r && Number.isFinite(r.start)) starts.set(id, r.start);
+  if (seg) for (const p of seg.paragraphs) if (p.kind === 'text') starts.set(p.id, p.start);
+  return starts;
+}
+
+// ---------- 看过的段落 ----------
+// 每次位置更新，把当前可见页上的段落并进它所在那一章的"已看过"集合（可见页可能分属两章，各记各的）。
+// 要点页的"本章"范围和自动整理只看已经看过的段落里的要点，阅读器预加载、还没读到的不算。
+// 已知局限：段落如果从一个还没加载的页开始，加载后它的 id（起始偏移）会变，所以页边界附近可能漏掉个别段落。
+
+function seenEntry(bookKey, chapterId) {
+  const key = seenKey(bookKey, chapterId);
+  let entry = state.seen.get(key);
+  if (!entry) {
+    entry = { key, ids: new Set(), loaded: false, loading: null, noWrite: false, dirty: false };
+    state.seen.set(key, entry);
+  }
+  return entry;
+}
+
+// 把存储里的看过的段落读回来并进内存集合，只读一次。读取失败时当作已读，但不再往存储里写，免得盖掉原来的记录。
+function loadSeen(entry) {
+  if (entry.loaded) return Promise.resolve(entry);
+  if (!entry.loading) {
+    entry.loading = storage
+      .get(entry.key)
+      .then((stored) => {
+        if (Array.isArray(stored)) for (const id of stored) if (typeof id === 'string') entry.ids.add(id);
+      })
+      .catch((err) => {
+        console.error('[dra] 读取看过的段落失败', err);
+        entry.noWrite = true;
+      })
+      .then(() => {
+        entry.loaded = true;
+        entry.loading = null;
+      });
+  }
+  return entry.loading.then(() => entry);
+}
+
+// 当前章的看过的段落还没读回内存时，异步读一次，读回后重新渲染。
+function ensureSeen(entry) {
+  if (entry.loaded || entry.loading) return;
+  loadSeen(entry).then(() => scheduleRender());
+}
+
+function scheduleSeenSave() {
+  clearTimeout(state.seenTimer);
+  state.seenTimer = setTimeout(() => {
+    state.seenTimer = null;
+    flushSeen().catch((err) => console.error('[dra] 保存看过的段落出错', err));
+  }, SEEN_SAVE_DEBOUNCE_MS);
+}
+
+async function flushSeen() {
+  for (const entry of state.seen.values()) {
+    if (!entry.dirty) continue;
+    await loadSeen(entry); // 没读回来之前不写，免得盖掉存储里已有的记录
+    if (!entry.dirty) continue;
+    entry.dirty = false;
+    if (!entry.noWrite) await storage.set(entry.key, [...entry.ids]);
+  }
+}
+
+// 页 id 列表里涉及的章节（按出现顺序，去重）。
+function chaptersOfPages(pageIds) {
+  const out = [];
+  for (const id of pageIds) {
+    const o = pageOrder(id);
+    if (o && !out.includes(o.section)) out.push(o.section);
+  }
+  return out;
+}
+
+function markSeen() {
+  const book = state.book;
+  if (!book) return;
+  const visible = state.position.visiblePageIds;
+  for (const ch of chaptersOfPages(visible)) {
+    const seg = segmentOf(ch);
+    if (!seg) continue;
+    const pageSet = new Set(visible.filter((id) => {
+      const o = pageOrder(id);
+      return o && o.section === ch;
+    }));
+    const entry = seenEntry(book.key, ch);
+    let added = false;
+    for (const p of paragraphsOnPages(seg.paragraphs, pageSet)) {
+      if (p.kind !== 'text' || entry.ids.has(p.id)) continue;
+      entry.ids.add(p.id);
+      added = true;
+    }
+    if (added) {
+      entry.dirty = true;
+      scheduleSeenSave();
+    }
+  }
+}
+
+// 页数据到达之后补记一次看过的段落：位置消息可能比页数据先到，那时分不出段落。
+function markSeenSoon() {
+  clearTimeout(state.seenMarkTimer);
+  state.seenMarkTimer = setTimeout(() => {
+    state.seenMarkTimer = null;
+    markSeen();
+  }, SEEN_MARK_DEBOUNCE_MS);
+}
+
+// 这一章看过的段落里的要点，按段落顺序。
+function seenPointsOf(session, seg, entry) {
+  return pointsForParagraphs(session.keyPoints, entry.ids, startsOf(session, seg));
+}
+
+// ---------- 自动整理 ----------
+// 两种整理，都只在 canAuto() 为真时做，检查都放在 maybeConsolidate 里，由去抖的 scheduleConsolidate 调用：
+//   中途整理：当前章里看过的、还没整理的要点攒够 ANALYZE.mergeThreshold 条，整理一次"到目前为止"
+//   章末整理：读到章节结尾，且这一章看过的要点多于 ANALYZE.checklistMinPoints 条，整理全章一次（清单请求）
+// 触发条件的判断在 points.js 的 nextConsolidation 里。
+
+function lockKey(bookKey, chapterId) {
+  return `${bookKey}\n${chapterId}`;
+}
+
+// 只在两处调用：位置更新之后（setPosition）和 runAnalyze 完成之后。
+// 不要放进 render，也不要挂在 analyzer 的 onChange 上：每次 persist 和每次 inflight 变化都会触发 onChange。
+function scheduleConsolidate() {
+  if (!canAuto()) return;
+  clearTimeout(state.consolidateTimer);
+  state.consolidateTimer = setTimeout(() => {
+    state.consolidateTimer = null;
+    maybeConsolidate().catch((err) => console.error('[dra] 自动整理出错', err));
+  }, CONSOLIDATE_DEBOUNCE_MS);
+}
+
+async function maybeConsolidate() {
+  if (!canAuto()) return;
+  const book = state.book;
+  const current = currentChapter();
+  // 可见页涉及的章，加上上一次所在的章（翻进下一章之后要给上一章做章末整理）
+  const chapters = chaptersOfPages(state.position.visiblePageIds);
+  if (state.prevChapter && !chapters.includes(state.prevChapter)) chapters.push(state.prevChapter);
+  if (current && !chapters.includes(current)) chapters.push(current);
+  for (const ch of chapters) {
+    if (!state.book || state.book.key !== book.key) return; // 中途换书了
+    await consolidateChapter(book, ch, ch === current);
+  }
+}
+
+async function consolidateChapter(book, ch, isCurrent) {
+  const analyzer = analyzerFor(book);
+  const lock = lockKey(book.key, ch);
+  if (state.consolidating.has(lock)) return;
+  const session = await analyzer.getSession(ch);
+  const entry = await loadSeen(seenEntry(book.key, ch));
+  // 从这里到 consolidating.add 之间不能有 await：检查和占位要在同一个同步段里完成，同一章才不会同时跑两个整理
+  if (state.consolidating.has(lock) || !canAuto() || !state.book || state.book.key !== book.key) return;
+  const seg = segmentOf(ch);
+  if (!seg) return;
+
+  const seen = seenPointsOf(session, seg, entry);
+  const summary = latestSummary(session);
+  const uncovered = uncoveredPoints(seen, summary);
+  const action = nextConsolidation({
+    checklist: session.checklist,
+    ended: chapterEnded({
+      chapterId: ch,
+      visiblePageIds: state.position.visiblePageIds,
+      pagesByChapter: pagesByChapterMap(),
+      prevChapterId: state.prevChapter,
+    }),
+    isCurrent,
+    seenCount: seen.length,
+    uncoveredCount: uncovered.length,
+    endFailed: state.endFailed.has(lock),
+    mergeFailedAt: state.mergeFailedAt.has(lock) ? state.mergeFailedAt.get(lock) : null,
+    minPoints: ANALYZE.checklistMinPoints,
+    mergeThreshold: ANALYZE.mergeThreshold,
+  });
+  if (!action) return;
+
+  state.consolidating.add(lock);
+  scheduleRender();
+  try {
+    if (action === 'end') {
+      const r = await analyzer.generateChecklist(ch, seg.paragraphs, { chapterEnd: true, covered: seen.map((k) => k.point) });
+      if (!r.ok) {
+        state.endFailed.add(lock); // 失败后不自动重试，等用户手动点"生成本章清单"
+        console.warn('[dra] 章末整理失败：', r.error);
+      }
+    } else {
+      const r = await analyzer.mergePoints(ch, { previous: summary ? summary.points : [], added: uncovered });
+      if (r.ok) {
+        state.mergeFailedAt.delete(lock);
+      } else {
+        state.mergeFailedAt.set(lock, uncovered.length); // 没覆盖的要点增加之后才再试
+        console.warn('[dra] 中途整理失败：', r.error);
+      }
+    }
+  } finally {
+    state.consolidating.delete(lock);
+    scheduleRender();
+  }
+  scheduleConsolidate(); // 请求期间可能又攒了新的要点，或者翻到了章末
+}
+
 // ---------- 调度 ----------
 
 function canAuto() {
@@ -210,6 +468,7 @@ async function runAnalyze(chapterId, includeTrailing) {
   if (summary.error) state.errors.set(chapterId, summary.error);
   else state.errors.delete(chapterId);
   scheduleRender();
+  scheduleConsolidate(); // 分析出了新要点，可能攒够了
   return summary;
 }
 
@@ -229,14 +488,20 @@ function scheduleAnalyze(chapterIds) {
 
 function setPosition(pos) {
   const prev = currentChapter();
+  const prevPosChapter = state.position.chapterId; // 上一次位置所在的章，不受预加载的页影响
   const prevKey = state.position.visiblePageIds.join('|');
   state.position = { chapterId: pos.chapterId || null, visiblePageIds: pos.visiblePageIds || [] };
   if (state.position.visiblePageIds.join('|') !== prevKey) state.ui.scrollToVisible = true;
+  if (prevPosChapter && state.position.chapterId && prevPosChapter !== state.position.chapterId) {
+    state.prevChapter = prevPosChapter;
+  }
   const now = currentChapter();
   // 切换到新章节时，把上一章最后一段也分析掉
   if (prev && now && prev !== now && canAuto()) {
     runAnalyze(prev, true).catch((err) => console.error('[dra] 章节切换时分析出错', err));
   }
+  markSeen();
+  scheduleConsolidate();
 }
 
 async function requestSnapshot() {
@@ -254,6 +519,7 @@ async function requestSnapshot() {
     // 先设位置再合并页：setPosition 比较的是"上一次所在章节"，合并页会改写 lastChapter
     if (snap.position && snap.position.chapterId) setPosition(snap.position);
     const touched = mergePages(snap.pages);
+    markSeenSoon(); // setPosition 时页数据还没合并进来，这里补记一次
     scheduleAnalyze(touched);
   } catch (err) {
     // 拿不到快照：标签页换成了别的站点，或内容脚本没有加载。丢掉旧页面的数据，免得界面上还显示上一本书。
@@ -285,6 +551,8 @@ function onRuntimeMessage(msg, sender) {
     state.hint = '';
     applyBook(msg.book);
     const touched = mergePages(msg.pages);
+    // 位置消息可能比页数据先到：新到的页属于可见页所在的章时，补记一次看过的段落
+    if (chaptersOfPages(state.position.visiblePageIds).some((ch) => touched.has(ch))) markSeenSoon();
     scheduleAnalyze(touched);
     scheduleRender();
   } else if (msg.type === MSG.POSITION) {
@@ -327,9 +595,21 @@ function viewSession(chapterId) {
   return session || emptySession({ bookKey: state.book ? state.book.key : '', chapterId, bookTitle: '' });
 }
 
+// 整本书的术语缓存还没读进内存时，异步读一次，读回后重新渲染。
+function ensureTerms() {
+  const analyzer = currentAnalyzer();
+  if (!analyzer || state.termsRequested.has(analyzer.bookKey)) return;
+  state.termsRequested.add(analyzer.bookKey);
+  analyzer
+    .loadTerms()
+    .catch((err) => console.error('[dra] 读取术语缓存失败', err))
+    .finally(() => scheduleRender());
+}
+
 function render() {
   const ch = currentChapter();
   ensureSession(ch);
+  ensureTerms();
   renderHeader(ch);
   renderTabs();
   renderPanel(false);
@@ -360,9 +640,11 @@ function renderHeader(ch) {
   notice.replaceChildren(...notes.map((n) => h('div', { text: n })));
 
   const canRun = Boolean(seg && seg.paragraphs.length && hasKey() && !running && !state.ui.checklistBusy);
+  // 这一章正在自动整理时，手动生成清单要等它结束，同一章同时只跑一个整理
+  const consolidating = Boolean(state.book && ch && state.consolidating.has(lockKey(state.book.key, ch)));
   $('btn-analyze').disabled = !canRun;
-  $('btn-checklist').disabled = !canRun;
-  $('btn-checklist').textContent = state.ui.checklistBusy ? '生成中…' : '生成本章清单';
+  $('btn-checklist').disabled = !canRun || consolidating;
+  $('btn-checklist').textContent = state.ui.checklistBusy ? '生成中…' : consolidating ? '整理中…' : '生成本章清单';
   $('chk-auto').checked = Boolean(state.settings.autoAnalyze);
   $('chk-highlight').checked = Boolean(state.settings.highlight);
   $('chk-legend').checked = state.settings.legend !== false;
@@ -502,44 +784,135 @@ function paragraphsView(ch) {
   return [toolbar, ...cards];
 }
 
-function pointsView(ch) {
-  const session = viewSession(ch);
-  const out = [];
-  if (session.checklist) {
-    out.push(h('h3', { text: '本章清单' }));
-    if (session.checklist.overview) out.push(h('div', { text: session.checklist.overview }));
-    out.push(
-      h(
-        'ul',
-        { class: 'list' },
-        session.checklist.checklist.map((item) =>
-          h(
-            'li',
-            null,
-            item.point,
-            item.paragraphIds.length ? h('span', { class: 'pid', text: item.paragraphIds.join(' ') }) : null,
-          ),
-        ),
-      ),
-    );
+// 要点页的范围。设置里没有或未知的值按默认处理。
+function currentPointsScope() {
+  const v = state.settings.pointsScope;
+  return POINTS_SCOPE_IDS.includes(v) ? v : DEFAULT_SETTINGS.pointsScope;
+}
+
+function scopeSwitch(scope) {
+  return h(
+    'div',
+    { class: 'scope' },
+    POINTS_SCOPE_IDS.map((id) =>
+      h('button', {
+        type: 'button',
+        class: id === scope ? 'active' : null,
+        text: POINTS_SCOPES[id].name,
+        onclick: () => {
+          if (id === scope) return;
+          saveSettings({ pointsScope: id }).catch((e) => console.error('[dra] 保存设置出错', e));
+          renderPanel(true); // saveSettings 同步改了内存里的设置，直接重画
+        },
+      }),
+    ),
+  );
+}
+
+function pointItem(kp) {
+  return h('li', null, kp.point, kp.ids && kp.ids.length ? h('span', { class: 'pid', text: kp.ids.join(' ') }) : null);
+}
+
+function pointList(points) {
+  return h('ul', { class: 'list' }, points.map(pointItem));
+}
+
+function termsSection(texts) {
+  const analyzer = currentAnalyzer();
+  const terms = analyzer ? termsInText(analyzer.terms(), texts.join('\n')) : [];
+  return [
+    h('h3', { text: '术语' }),
+    terms.length
+      ? h('ul', { class: 'list' }, terms.map((t) => h('li', { class: 'term' }, h('b', { text: t.term }), `：${t.explain}`)))
+      : h('div', { class: 'empty', text: '这个范围里没有已解释的术语。' }),
+  ];
+}
+
+// 折叠块。open 状态记在 state.ui 里：render 每次都重建 DOM，不记的话用户展开后一刷新又收起来。
+function foldBlock(title, openKey, children) {
+  return h(
+    'details',
+    {
+      class: 'fold',
+      open: state.ui[openKey],
+      ontoggle: (e) => {
+        state.ui[openKey] = e.target.open;
+      },
+    },
+    h('summary', { text: title }),
+    children,
+  );
+}
+
+// 本屏、本屏 + 上屏：范围内每一章，取 ids 落在范围内段落的要点；横跨两章时先列前一章。
+function screenPointsNodes(scope) {
+  const analyzer = currentAnalyzer();
+  if (!analyzer) return [h('div', { class: 'empty', text: '还没有读到页面。' })];
+  const perChapter = new Map(); // chapterId -> 这一章里参与的页 id 集合
+  for (const id of screenScope(scope, state.position.visiblePageIds, pagesByChapterMap())) {
+    const o = pageOrder(id);
+    if (!o) continue;
+    if (!perChapter.has(o.section)) perChapter.set(o.section, new Set());
+    perChapter.get(o.section).add(id);
   }
-  out.push(h('h3', { text: '要点' }));
-  out.push(
-    session.keyPoints.length
-      ? h('ul', { class: 'list' }, session.keyPoints.map((k) => h('li', { text: k })))
-      : h('div', { class: 'empty', text: '还没有要点。' }),
-  );
-  out.push(h('h3', { text: '术语' }));
-  out.push(
-    session.terms.length
-      ? h(
-          'ul',
-          { class: 'list' },
-          session.terms.map((t) => h('li', { class: 'term' }, h('b', { text: t.term }), `：${t.explain}`)),
-        )
-      : h('div', { class: 'empty', text: '还没有术语。' }),
-  );
+  const points = [];
+  const texts = [];
+  let analyzed = false;
+  for (const ch of [...perChapter.keys()].sort(compareChapters)) {
+    ensureSession(ch);
+    const seg = segmentOf(ch);
+    if (!seg) continue;
+    const paras = paragraphsOnPages(seg.paragraphs, perChapter.get(ch)).filter((p) => p.kind === 'text');
+    for (const p of paras) texts.push(p.text);
+    const session = analyzer.peek(ch);
+    if (!session) continue;
+    if (paras.some((p) => session.results[p.id])) analyzed = true;
+    points.push(...pointsForParagraphs(session.keyPoints, new Set(paras.map((p) => p.id)), startsOf(session, seg)));
+  }
+  return [
+    h('h3', { text: '要点' }),
+    points.length
+      ? pointList(points)
+      : h('div', { class: 'empty', text: analyzed ? '这一屏还没有要点' : '还没分析到这里' }),
+    ...termsSection(texts),
+  ];
+}
+
+// 本章：最近一次整理，加上之后记下的要点，以及这一章看过的全部要点。
+function chapterPointsNodes(ch) {
+  if (!ch || !state.book) return [h('div', { class: 'empty', text: '还没有读到页面。' })];
+  ensureSession(ch);
+  const session = viewSession(ch);
+  const seg = segmentOf(ch);
+  const entry = seenEntry(state.book.key, ch);
+  ensureSeen(entry);
+  const seen = seenPointsOf(session, seg, entry);
+  const summary = latestSummary(session);
+  const uncovered = uncoveredPoints(seen, summary);
+
+  const out = [];
+  if (summary) {
+    out.push(
+      h('h3', { text: summary.kind === 'checklist' ? (summary.chapterEnd ? '本章整理' : '本章整理（手动生成）') : '到目前为止' }),
+    );
+    if (summary.overview) out.push(h('div', { text: summary.overview }));
+    out.push(pointList(summary.points));
+    // 之后记下的：有整理时默认折叠，条数写在标题里；没有整理时下面直接展开
+    if (uncovered.length > 0) out.push(foldBlock(`之后记下的（${uncovered.length} 条）`, 'uncoveredOpen', pointList(uncovered)));
+  } else {
+    out.push(h('h3', { text: '要点' }));
+    out.push(uncovered.length ? pointList(uncovered) : h('div', { class: 'empty', text: '还没有要点' }));
+  }
+  if (seen.length > 0) out.push(foldBlock(`阅读中记下的全部（${seen.length} 条）`, 'allPointsOpen', pointList(seen)));
+
+  const texts = seg ? seg.paragraphs.filter((p) => p.kind === 'text' && entry.ids.has(p.id)).map((p) => p.text) : [];
+  out.push(...termsSection(texts));
   return out;
+}
+
+function pointsView(ch) {
+  const scope = currentPointsScope();
+  return [scopeSwitch(scope), ...(scope === 'chapter' ? chapterPointsNodes(ch) : screenPointsNodes(scope))];
 }
 
 function table(headers, rows, rowClass) {
@@ -668,7 +1041,7 @@ function debugView(ch) {
           bad: !b.ok,
           cells: [
             fmtTime(b.at),
-            b.kind === 'checklist' ? '清单' : '批次',
+            b.kind === 'checklist' ? '清单' : b.kind === 'merge' ? '整理' : '批次',
             `${b.ms} ms`,
             b.paragraphs,
             b.chars,
@@ -786,6 +1159,8 @@ async function onClear() {
   state.ui.clearArmed = false;
   await analyzer.clearChapter(ch);
   state.errors.delete(ch);
+  state.mergeFailedAt.delete(lockKey(analyzer.bookKey, ch));
+  state.endFailed.delete(lockKey(analyzer.bookKey, ch));
   state.ui.checklistError = '';
   scheduleRender();
 }
@@ -801,16 +1176,30 @@ async function onChecklist() {
   const analyzer = currentAnalyzer();
   const seg = ch ? segmentOf(ch) : null;
   if (!ch || !analyzer || !seg) return;
+  const lock = lockKey(analyzer.bookKey, ch);
+  if (state.consolidating.has(lock)) return; // 这一章正在自动整理，按钮此时是禁用的
+  state.consolidating.add(lock);
   state.ui.checklistBusy = true;
   state.ui.checklistError = '';
   scheduleRender();
   try {
-    const r = await analyzer.generateChecklist(ch, seg.paragraphs);
-    if (r.ok) state.ui.tab = 'points';
-    else state.ui.checklistError = r.error;
+    // 手动生成的清单也要记下"覆盖了哪些要点"（生成时这一章看过的），否则这些要点会被当成还没整理，
+    // 马上又触发一次中途整理。chapterEnd 为 false：它不能挡住之后读到章末时的自动整理。
+    const session = await analyzer.getSession(ch);
+    const entry = await loadSeen(seenEntry(analyzer.bookKey, ch));
+    const covered = seenPointsOf(session, seg, entry).map((k) => k.point);
+    const r = await analyzer.generateChecklist(ch, seg.paragraphs, { chapterEnd: false, covered });
+    if (r.ok) {
+      // 清单只在"本章"范围里显示，切过去，免得生成完却看不到
+      state.ui.tab = 'points';
+      saveSettings({ pointsScope: 'chapter' }).catch((e) => console.error('[dra] 保存设置出错', e));
+    } else {
+      state.ui.checklistError = r.error;
+    }
   } catch (err) {
     state.ui.checklistError = String(err && err.message ? err.message : err);
   }
+  state.consolidating.delete(lock);
   state.ui.checklistBusy = false;
   renderTabs();
   renderPanel(true);
@@ -848,6 +1237,11 @@ function init() {
     if (tab === 'paragraphs') state.ui.scrollToVisible = true;
     renderTabs();
     renderPanel(true);
+  });
+
+  // 侧边栏关闭前尽量把还没写回的看过的段落写掉（异步写入不保证能完成，丢了只是少记几个段落）
+  window.addEventListener('pagehide', () => {
+    flushSeen().catch(() => {});
   });
 
   chrome.runtime.onMessage.addListener(onRuntimeMessage);

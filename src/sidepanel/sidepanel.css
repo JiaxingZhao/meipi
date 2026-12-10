@@ -255,6 +255,46 @@ h3 {
   font-size: 11px;
 }
 
+/* 要点页顶部的范围切换：三个并排的按钮，选中的那个高亮 */
+.scope {
+  display: flex;
+  margin-bottom: 4px;
+}
+
+.scope button {
+  flex: 1;
+  border-radius: 0;
+  margin-left: -1px;
+  padding: 3px 4px;
+}
+
+.scope button:first-child {
+  margin-left: 0;
+  border-radius: 4px 0 0 4px;
+}
+
+.scope button:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+.scope button.active {
+  border-color: #1a73e8;
+  background: #e8f0fe;
+  color: #1a73e8;
+  font-weight: 600;
+  position: relative;
+}
+
+/* 要点页里的折叠块（之后记下的、阅读中记下的全部） */
+details.fold {
+  margin: 8px 0 0;
+}
+
+details.fold > summary {
+  font-weight: 400;
+  color: #5f6368;
+}
+
 /* 要点 */
 ul.list {
   margin: 0;
