@@ -21,6 +21,12 @@ export function paceKey(bookKey) {
   return `${STORAGE_PREFIX}pace:${bookKey}`;
 }
 
+// 一本书的术语缓存，整本书一份。值是 { items: [{ term, explain, chapterId, at }] }，按加入的先后排列，
+// 超过 ANALYZE.maxTerms 时丢弃最旧的。analyzer 读写，侧边栏通过 analyzer.terms() 看。
+export function termsKey(bookKey) {
+  return `${STORAGE_PREFIX}terms:${bookKey}`;
+}
+
 export function sessionKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}session:${bookKey}:${chapterId}`;
 }
@@ -66,6 +72,8 @@ export const ANALYZE = {
   maxFailures: 2, // 单个段落失败达到这个次数后不再尝试
   maxBatchLogs: 50, // session 里只保留最近这么多条批次日志
   emptyRetries: 1, // content 为空时的重试次数
+  maxTerms: 2000, // 一本书的术语缓存最多这么多条，超出时丢弃最旧的
+  maxKnownTerms: 50, // 每批的 user 消息里最多列这么多个已解释过的术语
 };
 
 // 校验时的截断长度（字符数）。

@@ -1,14 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAnalyzer, planBatches, splitBatch, selectCandidates, emptySession, keySentences, summarizeResults } from '../src/lib/analyzer.js';
-import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE } from '../src/lib/prompt.js';
+import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE, MERGE_PROMPT, KNOWN_TERMS_HEAD, BATCH_TAIL } from '../src/lib/prompt.js';
 import { ApiError } from '../src/lib/deepseek.js';
-import { sessionKey, resultKey } from '../src/lib/config.js';
+import { sessionKey, resultKey, termsKey } from '../src/lib/config.js';
 
 const BOOK = 'book1';
 const CH = 'Section1.xhtml';
 const SKEY = sessionKey(BOOK, CH);
 const RKEY = resultKey(BOOK, CH);
+const TKEY = termsKey(BOOK);
 
 // 构造段落。start 取 index * 100 + base，文字固定 10 个字，方便用 maxBatchChars 控制每批段数。
 function para(i, extra = {}) {
@@ -504,7 +505,9 @@ test('keyPoints 与 terms 按批次累积并去重，文字相同的要点把 id
     { point: '要点 p0', ids: ['p0'] },
     { point: '要点 p200', ids: ['p200'] },
   ]);
-  assert.deepEqual(session.terms, [{ term: '术语', explain: '解释' }]);
+  // 术语不再写进 session，而是进整本书的缓存，同一个术语只记一次
+  assert.deepEqual(session.terms, []);
+  assert.deepEqual(storage.map.get(TKEY), { items: [{ term: '术语', explain: '解释', chapterId: CH, at: 1700000000000 }] });
 });
 
 test('要点的 ids：可以引用前面批次的段落，不认识的 id 去掉，过滤后为空时记在本批第一个段落上', async () => {
@@ -1011,4 +1014,361 @@ test('summarizeResults：没有带 chars 的结果时占比为 null，空输入�
   const odd = summarizeResults({ p0: { label: 'bogus', skippable: false, chars: 10, keyChars: 5 } });
   assert.equal(odd.analyzed, 1);
   assert.deepEqual(odd.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0 });
+});
+
+// ---------- 术语缓存（整本书一份） ----------
+
+// 一批段落，正文里带上指定的文字。
+function parasWith(...texts) {
+  return texts.map((text, i) => para(i, { text }));
+}
+
+function cachedTerm(term, chapterId = 'Section0.xhtml', at = 1) {
+  return { term, explain: '解释' + term, chapterId, at };
+}
+
+// 返回合法批次结果的 handler，terms 由参数给出
+function withTerms(terms) {
+  return ({ ids }) => ({
+    content: JSON.stringify({
+      paragraphs: ids.map((id) => ({ id, label: 'evidence', skippable: false, summary: 's', reason: '' })),
+      keyPoints: [],
+      terms,
+    }),
+  });
+}
+
+test('knownTerms 只含出现在本批正文里的缓存术语，括号术语按括号前的部分匹配，ASCII 不区分大小写', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, {
+    items: [
+      cachedTerm('贝叶斯定理（Bayes theorem）'),
+      cachedTerm('Gdp'),
+      cachedTerm('边际效用'), // 不在正文里
+    ],
+  });
+  const { analyzer, client } = setup({ storage });
+  await analyzer.analyzePending(CH, parasWith('先讲贝叶斯定理。', '再讲 GDP 的算法。'));
+
+  const last = client.calls[0].last;
+  assert.ok(last.includes(`${KNOWN_TERMS_HEAD}贝叶斯定理（Bayes theorem）、Gdp\n${BATCH_TAIL}`), last);
+  assert.ok(!last.includes('边际效用'));
+  // 系统提示词仍是固定常量，名单只在 user 消息里
+  assert.equal(client.calls[0].messages[0].content, SYSTEM_PROMPT);
+  assert.ok(!SYSTEM_PROMPT.includes('贝叶斯'));
+});
+
+test('正文里没有缓存术语时，user 消息里没有名单行', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, { items: [cachedTerm('边际效用')] });
+  const { analyzer, client } = setup({ storage });
+  await analyzer.analyzePending(CH, paras(2));
+  assert.ok(!client.calls[0].last.includes(KNOWN_TERMS_HEAD));
+  assert.ok(client.calls[0].last.endsWith('\n' + BATCH_TAIL));
+});
+
+test('knownTerms 最多 50 个', async () => {
+  const storage = mockStorage();
+  const items = Array.from({ length: 60 }, (_, i) => cachedTerm(`术语${String(i).padStart(2, '0')}`));
+  storage.map.set(TKEY, { items });
+  const { analyzer, client } = setup({ storage });
+  await analyzer.analyzePending(CH, parasWith(items.map((t) => t.term).join('，')));
+  const line = client.calls[0].last.split('\n').find((l) => l.startsWith(KNOWN_TERMS_HEAD));
+  const names = line.slice(KNOWN_TERMS_HEAD.length).split('、');
+  assert.equal(names.length, 50);
+  assert.equal(names[0], '术语00');
+});
+
+test('一个术语整本书只解释一次：新术语写进缓存，匹配键已有的不再加，后面批次的名单里有它', async () => {
+  const { analyzer, client, storage } = setup({
+    maxBatchChars: 20,
+    handler: ({ idx, ids }) =>
+      withTerms(
+        idx === 0
+          ? [
+              { term: '新术语', explain: '新解释' },
+              { term: '新术语（New term）', explain: '括号不同，匹配键相同，不再加' },
+              { term: 'ABC', explain: '大写' },
+              { term: 'abc', explain: '小写，匹配键相同' },
+            ]
+          : [{ term: '新术语', explain: '重复解释' }, { term: '第二批术语', explain: 'e' }],
+      )({ ids }),
+  });
+  // 两批：第一批正文里没有术语，第二批正文里出现了第一批解释过的"新术语"
+  await analyzer.analyzePending(CH, [...paras(2), para(2, { text: '这段用到新术语。' }), para(3)]);
+  assert.equal(client.calls.length, 2);
+  assert.ok(!client.calls[0].last.includes(KNOWN_TERMS_HEAD));
+  assert.ok(client.calls[1].last.includes(`${KNOWN_TERMS_HEAD}新术语\n`));
+
+  assert.deepEqual(storage.map.get(TKEY).items, [
+    { term: '新术语', explain: '新解释', chapterId: CH, at: 1700000000000 },
+    { term: 'ABC', explain: '大写', chapterId: CH, at: 1700000000000 },
+    { term: '第二批术语', explain: 'e', chapterId: CH, at: 1700000000000 },
+  ]);
+  assert.deepEqual(storage.map.get(SKEY).terms, []);
+  assert.deepEqual(analyzer.terms().map((t) => t.term), ['新术语', 'ABC', '第二批术语']);
+});
+
+test('术语缓存超过 2000 条时丢弃最旧的', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, { items: Array.from({ length: 2000 }, (_, i) => cachedTerm(`旧${i}`, 'Section0.xhtml', i)) });
+  const { analyzer } = setup({ storage, handler: withTerms([{ term: '新甲', explain: 'a' }, { term: '新乙', explain: 'b' }]) });
+  await analyzer.analyzePending(CH, paras(1));
+  const items = storage.map.get(TKEY).items;
+  assert.equal(items.length, 2000);
+  assert.equal(items[0].term, '旧2'); // 最旧的两条被丢掉
+  assert.deepEqual(items.slice(-2).map((t) => t.term), ['新甲', '新乙']);
+});
+
+test('术语缓存只从存储读一次，并发的两个章节流程共用同一份内存数据', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, { items: [cachedTerm('旧术语')] });
+  let reads = 0;
+  const get = storage.get.bind(storage);
+  storage.get = async (key) => {
+    if (key === TKEY) reads += 1;
+    return get(key);
+  };
+  const CH2 = 'Section2.xhtml';
+  const { analyzer } = setup({
+    storage,
+    handler: ({ messages }) => {
+      const user = messages[messages.length - 1].content;
+      const ids = [...user.matchAll(/^\[(p\d+)\]/gm)].map((m) => m[1]);
+      return withTerms([{ term: user.includes(CH2) ? '二章术语' : '一章术语', explain: 'e' }])({ ids });
+    },
+  });
+  const inCh2 = paras(1).map((p) => ({ ...p, chapterId: CH2 }));
+  await Promise.all([analyzer.analyzePending(CH, paras(1)), analyzer.analyzePending(CH2, inCh2)]);
+  assert.equal(reads, 1);
+  const items = storage.map.get(TKEY).items;
+  assert.deepEqual(items.map((t) => t.term).sort(), ['一章术语', '二章术语', '旧术语'].sort());
+  // 两个流程各自写回的都是整份缓存，不会互相覆盖
+  assert.equal(items.length, 3);
+});
+
+test('terms() 在读进内存之前是空数组，loadTerms() 之后是缓存内容；缓存里的坏条目被丢掉', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, { items: [cachedTerm('甲'), null, { term: '', explain: 'x' }, { term: '乙' }, 'x', { term: '丙', explain: 'c' }] });
+  const { analyzer } = setup({ storage });
+  assert.deepEqual(analyzer.terms(), []);
+  const loaded = await analyzer.loadTerms();
+  assert.deepEqual(loaded.map((t) => t.term), ['甲', '丙']);
+  assert.equal(analyzer.terms(), loaded);
+  assert.deepEqual(analyzer.terms()[1], { term: '丙', explain: 'c', chapterId: '', at: 0 });
+
+  const empty = setup();
+  assert.deepEqual(await empty.analyzer.loadTerms(), []);
+  for (const bad of [null, 5, 'x', {}, { items: 'x' }]) {
+    const b = mockStorage();
+    b.map.set(TKEY, bad);
+    assert.deepEqual(await setup({ storage: b }).analyzer.loadTerms(), [], String(bad));
+  }
+});
+
+test('清除本章缓存：缓存里这一章解释过的术语一并删掉，别的章的保留，重新分析时可以再解释一次', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, { items: [cachedTerm('别章术语', 'Section9.xhtml')] });
+  const { analyzer, client } = setup({ storage, handler: withTerms([{ term: '本章术语', explain: 'e' }]) });
+  await analyzer.analyzePending(CH, paras(1));
+  assert.deepEqual(storage.map.get(TKEY).items.map((t) => t.term), ['别章术语', '本章术语']);
+
+  await analyzer.clearChapter(CH);
+  assert.deepEqual(storage.map.get(TKEY).items.map((t) => t.term), ['别章术语']);
+  assert.deepEqual(analyzer.terms().map((t) => t.term), ['别章术语']);
+
+  // 重新分析：本章术语不在名单里，模型可以再解释一次
+  await analyzer.analyzePending(CH, parasWith('这里有本章术语。'));
+  assert.ok(!client.calls[1].last.includes(KNOWN_TERMS_HEAD));
+  assert.deepEqual(storage.map.get(TKEY).items.map((t) => t.term), ['别章术语', '本章术语']);
+});
+
+test('清除本章缓存时，术语缓存里没有这一章的术语就不写存储', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, { items: [cachedTerm('别章术语', 'Section9.xhtml')] });
+  let writes = 0;
+  const set = storage.set.bind(storage);
+  storage.set = async (key, value) => {
+    if (key === TKEY) writes += 1;
+    return set(key, value);
+  };
+  const { analyzer } = setup({ storage });
+  await analyzer.analyzePending(CH, paras(1));
+  await analyzer.clearChapter(CH);
+  assert.equal(writes, 0);
+});
+
+test('等术语缓存读进来的时候这一章被清掉：不发请求，也不写回', async () => {
+  const gate = deferred();
+  const storage = mockStorage();
+  const get = storage.get.bind(storage);
+  storage.get = async (key) => {
+    if (key === TKEY) await gate.promise;
+    return get(key);
+  };
+  const { analyzer, client } = setup({ storage });
+  const running = analyzer.analyzePending(CH, paras(2));
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(client.calls.length, 0);
+  const clearing = analyzer.clearChapter(CH);
+  gate.resolve();
+  await Promise.all([running, clearing]);
+  assert.equal(client.calls.length, 0);
+  assert.ok(!storage.map.has(SKEY) && !storage.map.has(RKEY));
+});
+
+// ---------- 中途整理 ----------
+
+const MERGE_MARK = '上次整理的结果';
+
+function mergeContent(points) {
+  return JSON.stringify({ points });
+}
+
+// 先分析一章，让它有 session；之后的整理请求都由 merge handler 应答
+async function mergeSetup(mergeHandler) {
+  const ctx = setup({
+    handler: ({ last, ids, idx }) => {
+      if (last.includes(MERGE_MARK)) return mergeHandler({ last, idx });
+      return undefined;
+    },
+  });
+  await ctx.analyzer.analyzePending(CH, paras(2));
+  return ctx;
+}
+
+test('mergePoints 成功：独立请求，只有 system 和 user 两条，写入 rolling，用量计入这一章，不进对话历史', async () => {
+  const { analyzer, client, storage } = await mergeSetup(() => ({
+    content: mergeContent([{ point: '合并一', ids: ['p0', 'p999'] }, { point: '合并二', ids: ['p100'] }]),
+  }));
+  const before = structuredClone(storage.map.get(SKEY));
+  const r = await analyzer.mergePoints(CH, {
+    previous: [{ point: '旧整理', ids: ['p0'] }],
+    added: [{ point: '新甲', ids: ['p100'] }, { point: '新乙', ids: ['p0'] }],
+  });
+  assert.deepEqual(r, { ok: true, error: null });
+
+  const call = client.calls[1];
+  assert.equal(call.messages.length, 2);
+  assert.deepEqual(call.messages[0], { role: 'system', content: MERGE_PROMPT });
+  assert.equal(call.messages[1].role, 'user');
+  assert.ok(call.messages[1].content.includes('1. 旧整理（p0）'));
+  assert.ok(call.messages[1].content.includes('2. 新乙（p0）'));
+  assert.equal(call.maxTokens, 6000);
+
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(session.rolling, {
+    points: [{ point: '合并一', ids: ['p0'] }, { point: '合并二', ids: ['p100'] }], // p999 不在输入里，被去掉
+    covered: ['新甲', '新乙'],
+    at: 1700000000000,
+  });
+  assert.deepEqual(session.messages, before.messages, '整理请求不进章节对话历史');
+  assert.equal(session.usage.requests, before.usage.requests + 1);
+  assert.equal(session.usage.promptHit, before.usage.promptHit + 60);
+  assert.deepEqual(Object.keys(session.batches.at(-1)).sort(), ['at', 'chars', 'error', 'kind', 'ms', 'ok', 'paragraphs', 'usage']);
+  assert.equal(session.batches.at(-1).kind, 'merge');
+  assert.equal(session.batches.at(-1).ok, true);
+  assert.deepEqual(session.results, before.results);
+});
+
+test('mergePoints 的 covered：上次整理的 covered 加上这次 added 的文字，去重；基础可以是清单', async () => {
+  let n = 0;
+  const { analyzer, storage } = await mergeSetup(() => ({ content: mergeContent([{ point: `整理${++n}`, ids: ['p0'] }]) }));
+  await analyzer.mergePoints(CH, { previous: [], added: [{ point: '甲', ids: ['p0'] }, { point: '乙', ids: ['p0'] }] });
+  assert.deepEqual(storage.map.get(SKEY).rolling.covered, ['甲', '乙']);
+  await analyzer.mergePoints(CH, { previous: [{ point: '整理1', ids: ['p0'] }], added: [{ point: '丙', ids: ['p0'] }, { point: '乙', ids: ['p0'] }] });
+  assert.deepEqual(storage.map.get(SKEY).rolling.covered, ['甲', '乙', '丙']);
+
+  // 最近一次整理是较新的清单时，covered 在清单的 covered 上累加
+  const session = await analyzer.getSession(CH);
+  session.checklist = { overview: 'o', checklist: [], covered: ['清单覆盖'], chapterEnd: false, at: 1700000000001 };
+  await analyzer.mergePoints(CH, { previous: [], added: [{ point: '丁', ids: ['p0'] }] });
+  assert.deepEqual(storage.map.get(SKEY).rolling.covered, ['清单覆盖', '丁']);
+});
+
+test('mergePoints 失败（接口错误、空内容、非法 json、被截断、没有有效要点）：不改 rolling，记失败日志，不进历史', async () => {
+  const cases = [
+    ['抛异常', () => { throw new ApiError(500, 'boom'); }, '500 boom'],
+    ['空内容', () => ({ content: '  ' }), '返回内容为空'],
+    ['非法 json', () => ({ content: 'not json' }), '返回内容不是合法的 json'],
+    ['被截断', () => ({ content: '{"points":[', finishReason: 'length' }), '输出被截断'],
+    ['没有有效要点', () => ({ content: mergeContent([{ point: '  ', ids: ['p0'] }, null]) }), '返回里没有有效的整理结果'],
+    ['结构不对', () => ({ content: '{"keyPoints":[{"point":"a"}]}' }), '返回里没有有效的整理结果'],
+  ];
+  for (const [name, handler, expected] of cases) {
+    const { analyzer, storage } = await mergeSetup(handler);
+    const session = await analyzer.getSession(CH);
+    session.rolling = { points: [{ point: '原来的', ids: [] }], covered: ['x'], at: 5 };
+    const messagesBefore = structuredClone(session.messages);
+    const r = await analyzer.mergePoints(CH, { previous: [], added: [{ point: '新', ids: ['p0'] }] });
+    assert.equal(r.ok, false, name);
+    assert.ok(r.error.includes(expected), `${name}：${r.error}`);
+    assert.deepEqual(session.rolling, { points: [{ point: '原来的', ids: [] }], covered: ['x'], at: 5 }, name);
+    assert.deepEqual(session.messages, messagesBefore, name);
+    const log = storage.map.get(SKEY).batches.at(-1);
+    assert.equal(log.kind, 'merge', name);
+    assert.equal(log.ok, false, name);
+    assert.ok(log.error.includes(expected), name);
+  }
+});
+
+test('mergePoints：用量照计（重试的空内容也是请求），没有 added 时不发请求，缓存被清掉后不写回', async () => {
+  const { analyzer, client, storage } = await mergeSetup(({ idx }) => (idx === 1 ? { content: '  ' } : { content: mergeContent([{ point: 'a', ids: [] }]) }));
+  const requests = storage.map.get(SKEY).usage.requests;
+  const r = await analyzer.mergePoints(CH, { previous: [], added: [{ point: 'x', ids: ['p0'] }] });
+  assert.equal(r.ok, true); // 空内容重试了一次
+  assert.equal(client.calls.length, 3);
+  assert.equal(storage.map.get(SKEY).usage.requests, requests + 2);
+
+  assert.deepEqual(await analyzer.mergePoints(CH, { previous: [], added: [] }), { ok: false, error: '没有要整理的要点' });
+  assert.deepEqual(await analyzer.mergePoints(CH, {}), { ok: false, error: '没有要整理的要点' });
+  assert.equal(client.calls.length, 3);
+
+  // 请求发出后这一章被清掉：不写回
+  const gate = deferred();
+  const ctx = await mergeSetup(async () => {
+    await gate.promise;
+    return { content: mergeContent([{ point: 'a', ids: [] }]) };
+  });
+  const pending = ctx.analyzer.mergePoints(CH, { previous: [], added: [{ point: 'x', ids: ['p0'] }] });
+  await until(() => ctx.client.calls.length === 2);
+  await ctx.analyzer.clearChapter(CH);
+  gate.resolve();
+  const res = await pending;
+  assert.equal(res.ok, false);
+  assert.ok(!ctx.storage.map.has(SKEY));
+});
+
+test('生成清单：写入 chapterEnd 和 covered；不传参数时 chapterEnd 为 false、covered 为空数组', async () => {
+  const handler = ({ last }) =>
+    last.includes('要点清单') ? { content: JSON.stringify({ overview: '概要', checklist: [{ point: '要点', paragraphIds: ['p0'] }] }) } : undefined;
+  const a = setup({ handler });
+  assert.deepEqual(await a.analyzer.generateChecklist(CH, paras(2), { chapterEnd: true, covered: ['甲', '乙', '甲', 3] }), { ok: true, error: null });
+  assert.deepEqual(a.storage.map.get(SKEY).checklist, {
+    overview: '概要',
+    checklist: [{ point: '要点', paragraphIds: ['p0'] }],
+    covered: ['甲', '乙'],
+    chapterEnd: true,
+    at: 1700000000000,
+  });
+  assert.equal(a.storage.map.get(SKEY).messages.length, 2, '清单这一轮仍不进历史');
+
+  const b = setup({ handler });
+  await b.analyzer.generateChecklist(CH, paras(2));
+  assert.equal(b.storage.map.get(SKEY).checklist.chapterEnd, false);
+  assert.deepEqual(b.storage.map.get(SKEY).checklist.covered, []);
+  const c = setup({ handler });
+  await c.analyzer.generateChecklist(CH, paras(2), { chapterEnd: 'yes', covered: 'x' });
+  assert.equal(c.storage.map.get(SKEY).checklist.chapterEnd, false, '只有 true 才算章末');
+  assert.deepEqual(c.storage.map.get(SKEY).checklist.covered, []);
+});
+
+test('生成清单失败时不写入 chapterEnd 和 covered，原来的清单保持不变', async () => {
+  const { analyzer, storage } = setup({ handler: ({ last }) => (last.includes('要点清单') ? { content: 'not json' } : undefined) });
+  await analyzer.analyzePending(CH, paras(2));
+  const session = await analyzer.getSession(CH);
+  session.checklist = { overview: '旧', checklist: [], covered: ['旧'], chapterEnd: false, at: 1 };
+  const r = await analyzer.generateChecklist(CH, paras(2), { chapterEnd: true, covered: ['新'] });
+  assert.equal(r.ok, false);
+  assert.deepEqual(storage.map.get(SKEY).checklist, { overview: '旧', checklist: [], covered: ['旧'], chapterEnd: false, at: 1 });
 });
