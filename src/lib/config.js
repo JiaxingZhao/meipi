@@ -118,8 +118,10 @@ export const MARK_TYPES = {
 export const MARK_TYPE_IDS = ['claim', 'method', 'fact'];
 
 // 正文高亮里遮罩和竖条的样式（content.js 里有一份副本，以那份为准）。
-// 只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落用页面背景色遮罩变淡并加灰色竖条。
-// 关键句下划线的颜色和线型取决于类型（见 MARK_TYPES）和配色方案，定义在 src/content/line-style.js，这里没有副本。
+// 只分两档：每段的关键句（结果里的 spans 经过 mark-select.js 按划线比例选出的那些）画下划线；
+// 可跳过的段落用页面背景色遮罩变淡并加灰色竖条。
+// 关键句下划线的颜色和线型取决于类型（见 MARK_TYPES）、重要度（3 级的重点句换颜色）和配色方案，
+// 定义在 src/content/line-style.js，这里没有副本。
 export const HIGHLIGHT = {
   veilOpacity: 0.6,
   skipBar: { rgb: '128,128,128', opacity: 0.45 },
