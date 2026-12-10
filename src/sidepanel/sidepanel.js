@@ -964,7 +964,9 @@ function foldBlock(title, openKey, children) {
   );
 }
 
-// 本屏、本屏 + 上屏：范围内每一章，取 ids 落在范围内段落的要点；横跨两章时先列前一章。
+// 本屏、本屏 + 上屏：范围内每一章，取 ids 落在范围内段落的要点；横跨两章时先收集前一章的。
+// 显示时整个列表按提及次数排序（pointList），两章的要点会交错，只有次数相同的才保持前一章在前；
+// 每个要点的出处是收集时按它所属那一章算好的，所以交错之后页码仍然对得上各自的章。
 function screenPointsNodes(scope) {
   const analyzer = currentAnalyzer();
   if (!analyzer) return [h('div', { class: 'empty', text: '还没有读到页面。' })];
