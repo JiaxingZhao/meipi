@@ -597,3 +597,67 @@ config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
 ### 11.5 README
 
 "工作方式"加一句：阅读进度后面显示阅读速度和剩余时间，本地计算，不需要打开侧边栏。
+
+## 12. v0.5：划线配色可切换，阅读页图例
+
+目标：划线的颜色方案可以在侧边栏里切换；阅读页上在"当前阅读至37%…"同一行的右侧显示图例（观点、方法、事实各一个线样）。
+
+### 12.1 三套配色
+
+方案 id 存在设置的 `lineScheme` 里，未知或缺失时按默认方案 red 处理。类型按句子判断，仍是 claim 观点、method 方法、fact 事实。
+
+| id | 侧边栏显示名 | claim 观点 | method 方法 | fact 事实 | 基础不透明度 | 线宽（倍字号） |
+|---|---|---|---|---|---|---|
+| classic | 单色线型 | 214,120,0 实线 | 214,120,0 波浪线 | 214,120,0 虚线 | 0.85 | 实线和虚线 0.08，波浪线 0.07 |
+| red（默认） | 红蓝灰 | 200,72,48 实线 | 40,108,200 实线 | 120,120,120 实线，不透明度再乘 0.7 | 0.75 | 0.07 |
+| orange | 橙蓝灰 | 214,120,0 实线 | 40,108,200 实线 | 120,120,120 实线，不透明度再乘 0.7 | 0.75 | 0.07 |
+
+几何参数三套共用：keyLineDrop 0.2、dash 0.3、dashGap 0.2、wavyAmp 0.1、wavyWave 0.45、wavyDrop 0.1，都以字号的倍数计。
+
+### 12.2 单一来源和接入
+
+- `src/content/line-style.js`：classic script，纯数据和纯函数，定义 `globalThis.DraLineStyle = { SCHEMES, SCHEME_IDS, DEFAULT_SCHEME, GEOMETRY, resolveScheme, typeStyle, wavyPath }`。`typeStyle(方案, 类型)` 返回 `{ rgb, opacity, line, width }`，opacity 已经乘好；类型未知时按 claim。`wavyPath` 从 content.js 搬来，正文划线和图例共用。
+- content.js、legend.js、侧边栏都只从这里读颜色、线型、线宽和几何参数。config.js 里没有副本：`MARK_TYPES` 只留名字，`HIGHLIGHT` 只留遮罩和竖条。
+- 设置新增 `lineScheme`（默认 `'red'`）和 `legend`（默认 `true`）。
+- manifest 的 content_scripts 顺序：`line-style.js`、`pace-core.js`、`legend.js`、`pace.js`、`content.js`。侧边栏页面在 module 脚本之前用 `<script>` 加载 line-style.js。
+- content.js：设置里的 `lineScheme` 变化时清空已画记录并全部重画；方案同时记在 over 层的 `data-scheme` 上，重画的判断同时比较 `data-bg` 和 `data-scheme`，因为 init 里第一次扫描早于设置读回来，那时画的是默认方案。
+- 侧边栏：toggles 一行加"图例"复选框和"配色"下拉框；划线句和工具栏图例（`markSpan`）用 `typeStyle` 设置 `text-decoration` 的线型和颜色；`.legend` 和 `.keyline` 的橙色文字改成中性灰。
+
+### 12.3 阅读页图例
+
+内容：三项"线样 + 文字"，依次是观点、方法、事实，线样用当前方案的颜色、不透明度和线型。线样是 inline SVG，宽约 2.4em、高 1em，线画在 0.75em 处；尺寸按参考字号 `max(16, 图例字号 x 1.25)` 乘几何参数和方案线宽，线宽不小于 1.2px；保证波浪线至少 2 个完整波形、虚线至少 3 段（线样必要时比 2.4em 更宽）。
+
+显示条件，同时满足才显示，否则移除：找得到"当前阅读至"的宿主；设置 `highlight !== false`；设置 `legend !== false`；DraLineStyle 和 DraLegend 都存在；设置已经读回来（避免用户关掉图例后每次刷新都闪一下）。不依赖阅读速度的统计是否已有数据。
+
+位置：阅读器的 DOM 结构没有在浏览器里验证过，所以不把图例插进宿主或它的父元素靠 CSS 排版，而是追加到 body 上，`position: fixed` 浮在进度文字所在行的右边。
+
+- 元素是 `div`，类名 `dra-pace dra-legend`。带 `dra-pace` 是为了让 content.js 和 pace.js 现有的"忽略自己的变动"过滤把它算作自己的变动。被阅读器冲掉后，下次 render 重新追加。
+- 字体、字号、颜色取宿主的 computed style；每个元素先 `all: initial`，避免阅读器的全局样式影响。
+- 竖直方向：以进度文字第一行的矩形为准，图例竖直居中对齐它。第一行矩形取宿主里"当前阅读至"这几个字的 Range 的第一个矩形，取不到时用宿主的第一个矩形。
+- 水平方向左右对称：图例右边缘离页面区域右边缘的距离，等于进度文字左边缘离页面区域左边缘的距离。页面区域是 pace.js 最近一次收到的可见页块 id 的矩形并集（跳过找不到的和宽或高为 0 的）。进度文字左边缘不在 `[区域左 - 4px, 区域右)` 里，或者没有页面区域时，按视口对称（视口宽度取 `document.documentElement.clientWidth`）。
+- 放不下：图例左边缘小于"这一行上进度文字和速度文字 span 的右边缘 + 1em"，或者小于 0 时，设为 `visibility: hidden`，并在控制台打印一次 `[dra] 图例和阅读速度放不下同一行，先不显示`；恢复放得下时重新显示。
+
+重新定位的时机（都在 pace.js 里）：render、翻页（onPosition，另外 350ms 后再来一次，等翻页动画结束）、window 的 resize、scroll（capture 加 passive，requestAnimationFrame 节流，只用缓存的宿主，不重新遍历 DOM）、设置变化。扩展被重新加载或卸载（stop）时移除图例并解绑这些监听。
+
+与两个 MutationObserver 的关系：content.js 观察 style 属性，图例每次重新定位都会改自己的 style，所以 `isOwnMutation` 把目标在 `.dra-pace` 里面（含自身）的 attributes 变动算作自己的，childList 变动的目标在 `.dra-pace` 里面时同样；pace.js 的观察器不看属性，图例被追加算自己的变动，被移除时多触发一次幂等的 render，不会循环。
+
+纯几何（`placeLegend`、`sampleGeometry`、`unionRect`、`rowRight`）放在 legend.js 里导出，供 node 测试；DOM 部分是同一个文件里的 `update`、`remove`。
+
+### 12.4 要在浏览器里验证的点
+
+- 宿主结构：pace.js 找到的宿主元素是不是只含"当前阅读至37%"这一行；这一行的文本节点和百分比是不是在同一个文本节点里。
+- 页面区域取法：可见页块（`div.book-chapter-wrapper > div[id]`）的矩形是不是就是页面内容区域；双页并排时并集是不是两页合起来；翻页动画进行中取到的矩形是否稳定（目前靠翻页后 350ms 的再定位兜底）。
+- 和阅读器底栏其他元素是否重叠：底栏右侧有没有别的按钮、页码、进度条之类，图例的右边缘是按页面区域对称算的，不知道这些元素的位置。
+- 窄窗口：速度文字很长或窗口很窄时，图例是否按预期隐藏，控制台是否有那条提示。
+- body 或祖先元素有没有 transform、filter：有的话 `position: fixed` 会相对它定位，图例位置会偏。
+- 阅读器切换主题（白、米黄、护眼绿、夜间）后，图例文字颜色取自宿主，是否仍然清楚。
+
+### 12.5 测试
+
+- line-style：三套方案三类都有 rgb、opacity、line、width；`resolveScheme` 对未知值和缺失值返回 red；fact 的不透明度在 red 和 orange 里乘了 0.7；`DEFAULT_SETTINGS.lineScheme` 在 `SCHEME_IDS` 里；文件不含 import 和 export。
+- legend：`placeLegend` 有页面区域时左右对称、文字在区域外或没有区域时按视口对称、与速度文字重叠或左边缘为负时不显示；`sampleGeometry` 的最小波形数和虚线段数；`unionRect`、`rowRight`；`LEGEND_ITEMS` 与 `MARK_TYPES` 一致。
+- manifest：content_scripts 的顺序；每个脚本用到的全局对象，提供它的脚本排在前面。
+
+### 12.6 README
+
+"工作方式"里的高亮规则改成三套配色；目录补上 line-style.js 和 legend.js；验证步骤和设置说明补上"配色"和"图例"。
