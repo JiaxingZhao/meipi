@@ -10,6 +10,10 @@
 // 输入 results 是 analyzer 写进 result key 的结构（侧边栏里的 session.results 也满足）：
 //   { 段落id: { start, end, label, skippable, batch, spans } }
 //   spans 里每项是 [start, end, type, level]，start 和 end 是字节 offset，level 是重要度 1、2、3。
+//   3 级来自小节重点：一节通常 1 句、最多 2 句，由模型在 sectionTop 里按小节挑出（见 src/lib/analyzer.js），
+//   不再来自每段的 key，所以一批里 3 级的句子很少，不会占满预算。2 级是每段的要点句，1 级是次要句。
+//   小节重点是小节结束之后才给出的，可能改动前面批次已经写好的 spans：那一批的选句因此可能变化。
+//   这是已知的取舍，预加载通常领先于阅读位置，被改动的多半是读者还没读到的页。
 // 用到的字段只有 start、end、label、skippable、batch、spans。
 //
 // 选择规则：

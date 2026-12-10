@@ -43,6 +43,7 @@ export function sessionKey(bookKey, chapterId) {
 // spans 是模型给出的候选划线句 [[start, end, type, level], ...]，start 和 end 是字节 offset，
 // type 是 MARK_TYPE_IDS 之一，决定画哪种线型（缺失或未知时按 claim 处理）；
 // level 是重要度 1、2、3（缺失或未知时按 2 处理），3 级用单独的颜色画。
+// 3 级是小节重点（一节通常 1 句、最多 2 句），小节结束后才由模型给出，写结果时改的是已经存下的 spans。
 // 实际画哪些候选由 src/content/mark-select.js 按设置里的 markRatio 选出，不是全部都画。
 // batch 是这个结果由这一章的第几次成功请求写入的，选句按批分组；旧结果可能没有这个字段。
 export function resultKey(bookKey, chapterId) {
