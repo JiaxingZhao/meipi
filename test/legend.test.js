@@ -184,19 +184,37 @@ test('rowRight：只看竖直中心落在这一行里的矩形，取最右的右
 
 // ---------- 线样几何 ----------
 
-test('sampleGeometry：高度 1em，线在 0.75em，宽度不小于 2.4em，线宽不小于 1.2px', () => {
+test('sampleGeometry：宽度不小于名字的宽度（每字 1em），线在高度正中，高度装得下线，线宽不小于 1.2px', () => {
   for (const em of [8, 10, 12, 14, 16, 20, 24]) {
     for (const scheme of LS.SCHEME_IDS) {
       for (const type of MARK_TYPE_IDS) {
-        const g = sampleGeometry(em, LS.GEOMETRY, LS.typeStyle(scheme, type));
-        const tag = `${em}px ${scheme}/${type}`;
-        assert.equal(g.height, em, tag);
-        near(g.y, em * 0.75);
-        assert.ok(g.width >= em * 2.4 - 1e-9, tag);
-        assert.ok(g.strokeWidth >= 1.2, tag);
+        for (const level of [undefined, 3]) {
+          const st = LS.typeStyle(scheme, type, level);
+          const g = sampleGeometry(em, LS.GEOMETRY, st, 2);
+          const tag = `${em}px ${scheme}/${type}/${level}`;
+          assert.ok(g.width >= em * 2 - 1e-9, tag);
+          near(g.y, g.height / 2);
+          const extent = (g.line === 'wavy' ? 2 * g.amp : 0) + g.strokeWidth;
+          assert.ok(g.height >= extent, tag);
+          assert.ok(g.strokeWidth >= 1.2, tag);
+        }
       }
     }
   }
+});
+
+test('sampleGeometry：线样够画时宽度就是名字的宽度，字数缺省按 2', () => {
+  const solid = LS.typeStyle('red', 'claim');
+  near(sampleGeometry(14, LS.GEOMETRY, solid, 2).width, 28);
+  near(sampleGeometry(14, LS.GEOMETRY, solid, 3).width, 42);
+  near(sampleGeometry(14, LS.GEOMETRY, solid).width, 28);
+  near(sampleGeometry(14, LS.GEOMETRY, solid, 0).width, 28);
+  // 14px 时波浪线 2.2 个波长是 0.45 x 17.5 x 2.2 = 17.3px，比两个字窄，按名字宽
+  near(sampleGeometry(14, LS.GEOMETRY, LS.typeStyle('classic', 'method'), 2).width, 28);
+});
+
+test('LEGEND_ITEMS 的名字都是两个字（线样宽度按字数算，四项一样宽）', () => {
+  for (const it of LEGEND_ITEMS) assert.equal(Array.from(it.name).length, 2, it.name);
 });
 
 test('sampleGeometry：几何按参考字号 max(16, 字号 x 1.25) 计', () => {
@@ -214,7 +232,7 @@ test('sampleGeometry：几何按参考字号 max(16, 字号 x 1.25) 计', () => 
 
 test('sampleGeometry：波浪线至少有 2 个完整波形（wavyPath 至少 4 段半波长）', () => {
   for (let em = 6; em <= 32; em++) {
-    const g = sampleGeometry(em, LS.GEOMETRY, LS.typeStyle('classic', 'method'));
+    const g = sampleGeometry(em, LS.GEOMETRY, LS.typeStyle('classic', 'method'), 2);
     assert.ok(Math.floor(g.width / g.wave) >= 2, `${em}px`);
     const d = LS.wavyPath(0, g.width, g.y, g.amp, g.wave);
     const segments = 1 + (d.match(/T/g) || []).length;
@@ -224,7 +242,7 @@ test('sampleGeometry：波浪线至少有 2 个完整波形（wavyPath 至少 4 
 
 test('sampleGeometry：虚线至少有 3 段', () => {
   for (let em = 6; em <= 32; em++) {
-    const g = sampleGeometry(em, LS.GEOMETRY, LS.typeStyle('classic', 'fact'));
+    const g = sampleGeometry(em, LS.GEOMETRY, LS.typeStyle('classic', 'fact'), 2);
     const full = Math.floor((g.width + g.gap) / (g.dash + g.gap));
     assert.ok(full >= 3, `${em}px 只有 ${full} 段`);
   }

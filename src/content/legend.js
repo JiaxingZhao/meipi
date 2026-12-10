@@ -1,6 +1,7 @@
 // 阅读页上的划线图例（classic script，整个文件包在 IIFE 里）。
-// 图例是四项"线样 + 文字"（观点、方法、事实、重点），线样取当前配色方案的颜色、不透明度和线型（line-style.js）；
-// "重点"用方案里 top 的颜色加实线，对应 3 级的重点句。
+// 图例是四项文字（观点、方法、事实、重点），每项文字下面画一条线样，和正文里线画在字下面的样子一致；
+// 线样取当前配色方案的颜色、不透明度和线型（line-style.js），"重点"用方案里 top 的颜色加实线，对应 3 级的重点句。
+// 线样不占布局高度（绝对定位挂在文字下面），所以文字本身仍和进度文字竖直居中对齐。
 // 位置：和阅读器左下角的"当前阅读至37%，目前阅读速度为…"同一行，右对齐。
 // 阅读器的 DOM 结构没有在浏览器里验证过，所以不把图例插进进度文字的宿主或它的父元素靠 CSS 排版，
 // 而是追加到 body 上，用 position:fixed 浮在进度文字所在行的右边。
@@ -108,19 +109,23 @@
     return out;
   }
 
-  // 一个线样的几何，单位 px。emPx 是图例的字号，geometry 是 DraLineStyle.GEOMETRY，style 是 DraLineStyle.typeStyle 的返回值。
+  // 一个线样的几何，单位 px。emPx 是图例的字号，geometry 是 DraLineStyle.GEOMETRY，style 是 DraLineStyle.typeStyle 的返回值，
+  // chars 是这一项名字的字数（缺省 2）。
   // 尺寸按参考字号 fsRef = max(16, 图例字号 x 1.25) 计，线宽不小于 1.2px：图例字号很小时，
   // 按它算的波长和线宽太小，线样看不清。
-  // 线样的宽度约 2.4em，同时保证：波浪线至少有 2 个完整波形，虚线至少有 3 段，所以必要时会更宽。
+  // 线样画在名字下面，宽度等于名字的宽度（中文每个字 1em），同时保证：波浪线至少有 2 个完整波形，虚线至少有 3 段，
+  // 所以字号很小时会比名字宽一点，这时名字在线样上方居中。
   // 返回 { line, width, height, y, strokeWidth, dash, gap, amp, wave }：
-  //   y 是线的中心（距离线样顶部），高度是 1em，线画在 0.75em 处；dash、gap 只对虚线有意义，amp、wave 只对波浪线。
-  function sampleGeometry(emPx, geometry, style) {
+  //   height 刚好装下线（波浪线算上振幅）再上下各留 1px，y 是线的中心（距离线样顶部），等于 height 的一半；
+  //   dash、gap 只对虚线有意义，amp、wave 只对波浪线。
+  function sampleGeometry(emPx, geometry, style, chars) {
     const fsRef = Math.max(MIN_FS_REF, emPx * 1.25);
+    const n = isNum(chars) && chars > 0 ? chars : 2;
     const out = {
       line: style.line,
-      width: emPx * 2.4,
-      height: emPx,
-      y: emPx * 0.75,
+      width: emPx * n,
+      height: 0,
+      y: 0,
       strokeWidth: Math.max(MIN_STROKE_PX, style.width * fsRef),
       dash: geometry.dash * fsRef,
       gap: geometry.dashGap * fsRef,
@@ -131,6 +136,8 @@
     if (style.line === 'wavy') out.width = Math.max(out.width, out.wave * 2.2);
     // 3 段虚线：两个完整周期加一段实线。
     if (style.line === 'dashed') out.width = Math.max(out.width, 2 * (out.dash + out.gap) + out.dash);
+    out.height = (style.line === 'wavy' ? 2 * out.amp : 0) + out.strokeWidth + 2;
+    out.y = out.height / 2;
     return out;
   }
 
@@ -142,9 +149,10 @@
   let hiddenLogged = false;
 
   // 页面上别的样式（阅读器自己的 CSS）可能给 div、span、svg 加了边距、宽度之类，所以每个元素先 all:initial 再写自己的。
+  // 各项之间 1.2em，留够空隙，免得相邻两项的下划线看起来连成一条。
   const ROOT_STYLE =
     'all:initial;position:fixed;z-index:2147483000;pointer-events:none;white-space:nowrap;display:flex;' +
-    'align-items:center;gap:0.9em;line-height:normal;margin:0;padding:0;transform:translateY(-50%);visibility:hidden;';
+    'align-items:center;gap:1.2em;line-height:normal;margin:0;padding:0;transform:translateY(-50%);visibility:hidden;';
 
   function setStyle(el, prop, value) {
     if (applied[prop] === value) return;
@@ -174,8 +182,11 @@
     svg.setAttribute('width', w);
     svg.setAttribute('height', h);
     svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
-    // 同时写行内样式：阅读器可能有 svg { width: 100% } 之类的全局规则
-    svg.style.cssText = `all:initial;display:block;flex:none;overflow:visible;width:${w}px;height:${h}px;`;
+    // 同时写行内样式：阅读器可能有 svg { width: 100% } 之类的全局规则。
+    // 绝对定位，中心对齐名字那一行的底边、水平居中，不占布局高度。
+    svg.style.cssText =
+      'all:initial;display:block;position:absolute;left:50%;top:100%;transform:translate(-50%,-50%);' +
+      `overflow:visible;width:${w}px;height:${h}px;`;
     const shape = document.createElementNS(SVG_NS, g.line === 'wavy' ? 'path' : 'line');
     shape.setAttribute('fill', 'none');
     shape.setAttribute('stroke', `rgb(${st.rgb})`);
@@ -194,17 +205,18 @@
     return svg;
   }
 
-  // 按方案和字号重建各项。线样先于文字，两者之间 0.3em。
+  // 按方案和字号重建各项。每项是名字加挂在它下面的线样；
+  // 项的最小宽度取线样宽度，字号很小、线样比名字宽时，布局宽度按线样算，名字居中。
   function build(el, ls, scheme, emPx) {
     const items = LEGEND_ITEMS.map(({ type, name, level }) => {
       const st = ls.typeStyle(scheme, type, level);
-      const g = sampleGeometry(emPx, ls.GEOMETRY, st);
+      const g = sampleGeometry(emPx, ls.GEOMETRY, st, Array.from(name).length);
       const item = document.createElement('span');
-      item.style.cssText = 'all:initial;display:flex;align-items:center;gap:0.3em;white-space:nowrap;font:inherit;color:inherit;';
-      const label = document.createElement('span');
-      label.style.cssText = 'all:initial;white-space:nowrap;font:inherit;color:inherit;';
-      label.textContent = name;
-      item.append(sampleSvg(ls, g, st), label);
+      item.style.cssText =
+        'all:initial;position:relative;display:block;white-space:nowrap;text-align:center;' +
+        `font:inherit;color:inherit;min-width:${fmt(g.width)}px;`;
+      item.textContent = name;
+      item.appendChild(sampleSvg(ls, g, st));
       return item;
     });
     el.replaceChildren(...items);
