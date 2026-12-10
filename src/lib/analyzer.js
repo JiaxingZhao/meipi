@@ -367,14 +367,14 @@ export function createAnalyzer({
   onChange = () => {},
 }) {
   const sessions = new Map(); // chapterId -> session（内存缓存，与存储保持一致）
-  const flows = new Map(); // chapterId -> { promise, rerun, inflight }
+  const flows = new Map(); // chapterId -> { promise, rerun, inflight, sectionInflight, queued }
   let termsCache = null; // 整本书的术语缓存 { items: [{ term, explain, chapterId, at }] }，第一次用到时才从存储读
   let termsLoading = null;
 
   function getFlow(chapterId) {
     let flow = flows.get(chapterId);
     if (!flow) {
-      flow = { promise: null, rerun: null, inflight: new Set(), sectionInflight: new Set() };
+      flow = { promise: null, rerun: null, inflight: new Set(), sectionInflight: new Set(), queued: new Set() };
       flows.set(chapterId, flow);
     }
     return flow;
@@ -834,6 +834,9 @@ export function createAnalyzer({
       { isSupplement: false, ids: new Set(candidates.filter((p) => p.start >= minStart).map((p) => p.id)) },
     ];
 
+    // 这一轮排上的全部段落（留后的不算），包括还没发出的批次。flow.inflight 只是正在请求的这一批，
+    // 侧边栏判断要不要补齐时要把整轮都算作已经覆盖，不能拿它代替。这一轮结束（包括出错中止）后清空。
+    flow.queued = new Set(candidates.map((p) => p.id));
     try {
       for (const group of groups) {
         if (group.ids.size === 0) continue;
@@ -850,6 +853,7 @@ export function createAnalyzer({
     } finally {
       flow.inflight = new Set();
       flow.sectionInflight = new Set();
+      flow.queued = new Set();
     }
     return { error: null };
   }
@@ -899,6 +903,7 @@ export function createAnalyzer({
         flow.rerun = null;
         flow.inflight = new Set();
         flow.sectionInflight = new Set();
+        flow.queued = new Set();
         onChange(chapterId);
       }
       return summary;
@@ -1044,5 +1049,6 @@ export function createAnalyzer({
     isRunning: (chapterId) => Boolean(flows.get(chapterId) && flows.get(chapterId).promise),
     getInflight: (chapterId) => (flows.get(chapterId) ? flows.get(chapterId).inflight : new Set()),
     getInflightSections: (chapterId) => (flows.get(chapterId) ? flows.get(chapterId).sectionInflight : new Set()), // 正在请求选重点的小节 id
+    getQueued: (chapterId) => (flows.get(chapterId) ? flows.get(chapterId).queued : new Set()), // 这一轮排上的全部段落 id（含还没发出的批次），没有在跑的轮时为空
   };
 }

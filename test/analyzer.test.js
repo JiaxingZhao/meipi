@@ -309,6 +309,130 @@ test('跑完一批后 result key 立即写入，不必等整个流程结束', as
   assert.equal(analyzer.getInflight(CH).size, 0);
 });
 
+test('getQueued：一轮进行中是这一轮的全部候选（包括还没发出的批次），结束后为空', async () => {
+  const gate0 = deferred();
+  const gate1 = deferred();
+  const { analyzer, client } = setup({
+    maxBatchChars: 20, // 每批 2 段，6 段共 3 批
+    handler: async ({ idx }) => {
+      if (idx === 0) await gate0.promise;
+      if (idx === 1) await gate1.promise;
+    },
+  });
+  const all = ['p0', 'p100', 'p200', 'p300', 'p400', 'p500'];
+  assert.equal(analyzer.getQueued(CH).size, 0); // 还没有这一章的流程
+  const running = analyzer.analyzePending(CH, paras(6));
+  await until(() => client.calls.length === 1);
+  // 第一批正在请求：inflight 只有这一批，queued 是整轮
+  assert.deepEqual([...analyzer.getInflight(CH)], ['p0', 'p100']);
+  assert.deepEqual([...analyzer.getQueued(CH)], all);
+
+  gate0.resolve();
+  await until(() => client.calls.length === 2);
+  // 第二批正在请求：第一批已经有结果，但这一轮还没结束，queued 不变
+  assert.deepEqual([...analyzer.getInflight(CH)], ['p200', 'p300']);
+  assert.deepEqual([...analyzer.getQueued(CH)], all);
+
+  gate1.resolve();
+  const summary = await running;
+  assert.equal(summary.error, null);
+  assert.equal(client.calls.length, 3);
+  assert.equal(analyzer.getQueued(CH).size, 0);
+});
+
+test('getQueued：留后的段落不在里面；补充轮和正常段落都算', async () => {
+  const gate = deferred();
+  const { analyzer, client } = setup({
+    handler: async ({ idx }) => {
+      if (idx === 1) await gate.promise;
+    },
+  });
+  // 先分析靠后的一段，之后位置更靠前的段落是补充轮
+  await analyzer.analyzePending(CH, [para(0, { start: 1000, pageIds: ['pgA'] })]);
+  assert.equal(analyzer.getQueued(CH).size, 0);
+  const list = [
+    para(1, { start: 100, pageIds: ['pgA'] }),
+    para(2, { start: 200, pageIds: ['pgA'] }),
+    para(3, { start: 2000, pageIds: ['pgB'] }),
+    para(4, { start: 2100, pageIds: ['pgB'] }),
+    para(5, { start: 2200, pageIds: ['pgC'] }), // 最后一页，又不是可见页：留后
+    para(0, { start: 1000, pageIds: ['pgA'] }),
+  ].sort((a, b) => a.start - b.start);
+  const running = analyzer.analyzePending(CH, list, { holdLastPage: true, visiblePageIds: ['pgA'] });
+  await until(() => client.calls.length === 2);
+  assert.deepEqual([...analyzer.getQueued(CH)].sort(), ['p100', 'p200', 'p2000', 'p2100']);
+  gate.resolve();
+  await running;
+  assert.equal(analyzer.getQueued(CH).size, 0);
+});
+
+test('getQueued：运行中被追加的 rerun 开始后，是 rerun 自己的候选；rerun 结束后为空', async () => {
+  const gate0 = deferred();
+  const gate1 = deferred();
+  const { analyzer, client } = setup({
+    handler: async ({ idx }) => {
+      if (idx === 0) await gate0.promise;
+      if (idx === 1) await gate1.promise;
+    },
+  });
+  const all = paras(4);
+  const first = analyzer.analyzePending(CH, all.slice(0, 2));
+  await until(() => client.calls.length === 1);
+  assert.deepEqual([...analyzer.getQueued(CH)], ['p0', 'p100']);
+  const second = analyzer.analyzePending(CH, all); // 只设 rerun 标记，这一轮的 queued 不变
+  assert.deepEqual([...analyzer.getQueued(CH)], ['p0', 'p100']);
+  gate0.resolve();
+  await until(() => client.calls.length === 2);
+  assert.deepEqual([...analyzer.getQueued(CH)], ['p200', 'p300']);
+  gate1.resolve();
+  await Promise.all([first, second]);
+  assert.equal(analyzer.getQueued(CH).size, 0);
+});
+
+test('getQueued：接口错误中止后为空，之后可以再排', async () => {
+  const gate = deferred();
+  const { analyzer, client } = setup({
+    maxBatchChars: 20,
+    handler: async ({ idx }) => {
+      if (idx === 0) {
+        await gate.promise;
+        throw new ApiError(401, 'Authentication Fails');
+      }
+    },
+  });
+  const running = analyzer.analyzePending(CH, paras(6));
+  await until(() => client.calls.length === 1);
+  assert.equal(analyzer.getQueued(CH).size, 6);
+  gate.resolve();
+  const summary = await running;
+  assert.equal(summary.error, '401 Authentication Fails');
+  assert.equal(analyzer.getQueued(CH).size, 0); // 后面两批没有发出，也不再算排队
+  assert.equal(analyzer.isRunning(CH), false);
+
+  // 修好之后重新分析：queued 重新记下这一轮的候选
+  await analyzer.analyzePending(CH, paras(6));
+  assert.equal(analyzer.getQueued(CH).size, 0);
+  assert.equal(client.calls.length, 4);
+});
+
+test('getQueued：本章缓存被清掉后流程自己停下，queued 也清空', async () => {
+  const gate = deferred();
+  const { analyzer, client } = setup({
+    maxBatchChars: 20,
+    handler: async ({ idx }) => {
+      if (idx === 0) await gate.promise;
+    },
+  });
+  const running = analyzer.analyzePending(CH, paras(6));
+  await until(() => client.calls.length === 1);
+  assert.equal(analyzer.getQueued(CH).size, 6);
+  await analyzer.clearChapter(CH);
+  gate.resolve();
+  await running;
+  assert.equal(client.calls.length, 1);
+  assert.equal(analyzer.getQueued(CH).size, 0);
+});
+
 test('补充轮：位置在已分析内容之前的段落单独成批，并带说明', async () => {
   const { analyzer, client, storage } = setup();
   // 先分析靠后的三段

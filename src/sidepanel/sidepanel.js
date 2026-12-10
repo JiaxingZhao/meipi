@@ -654,13 +654,17 @@ async function evaluateRefill(force) {
   if (!chapters) return;
   const order = orderLoadedPages(new Map(chapters.map((ch) => [ch, [...state.pages.get(ch).keys()]])), compare);
 
-  // 有待分析段落的页：候选段落去掉留后段落之后，它们所在的页
+  // 有待分析段落的页：候选段落去掉这一轮已经排上的（正在请求或还在排队）和留后的之后，它们所在的页。
+  // 已经排上的段落按已覆盖算：不去掉的话，一轮进行中又会判定要分析，analyzer 把它记成 rerun，
+  // 这一轮结束后马上再跑一轮只带新加载的几页，产生一个很小的批次。
+  // 一轮结束后不自动重新判断（接口一直报错时会变成死循环），下一次翻页或页数据到来时自然会再判断。
   const pending = new Set();
   for (const ch of chapters) {
     const session = await analyzer.getSession(ch);
     const seg = segmentOf(ch);
     if (!seg) continue;
-    const candidates = selectCandidates(session, seg.paragraphs, { includeTrailing: false });
+    const queued = analyzer.getQueued(ch);
+    const candidates = selectCandidates(session, seg.paragraphs, { includeTrailing: false }).filter((p) => !queued.has(p.id));
     const held = holdFor(ch, compare) ? heldIds(seg.paragraphs, candidates, visible) : new Set();
     for (const id of pagesOf(candidates.filter((p) => !held.has(p.id)))) pending.add(id);
   }
