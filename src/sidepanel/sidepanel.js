@@ -581,11 +581,46 @@ function scheduleRefill({ force = false } = {}) {
   }, ANALYZE_DEBOUNCE_MS);
 }
 
-// 这一章要不要留后：已加载的页里没有排在这一章后面的章，说明这一章的结尾还没加载全，
-// 最后一页上的段落先不分析，留作后文。有后面章节的页说明这一章的结尾已经加载了，不留后。
+// 排在 chapterId 后面紧挨着的一章。有页码表时取表里它后面的那一章（表里是全书的章，包括还没加载的）；
+// 没有页码表、或者这一章不在表里时，退回到已加载的章里按 compare 排在它后面的第一章
+// （这时如果跳读过，可能不是紧挨着的那一章）。后面没有章时返回 null。
+function nextChapterOf(chapterId, compare) {
+  const table = state.staticPages ? state.staticPages.byChapter : null;
+  if (table instanceof Map && table.has(chapterId)) {
+    let found = false;
+    for (const cid of table.keys()) {
+      if (found) return cid;
+      if (cid === chapterId) found = true;
+    }
+    return null;
+  }
+  let best = null;
+  for (const other of state.pages.keys()) {
+    if (compare(other, chapterId) > 0 && (best === null || compare(other, best) < 0)) best = other;
+  }
+  return best;
+}
+
+// 这一章要不要留后：紧挨着的下一章还没有加载的页，说明这一章的结尾还没加载全，
+// 最后一页上的段落先不分析，留作后文。下一章已经有页，说明这一章的结尾已经加载了，不留后。
+// 只看紧挨着的下一章：state.pages 在换书之前只增不减，跳读时留下的更后面章节的页不代表这一章的结尾已经加载。
 function holdFor(chapterId, compare) {
-  for (const other of state.pages.keys()) if (compare(other, chapterId) > 0) return false;
-  return true;
+  const next = nextChapterOf(chapterId, compare);
+  return !(next && state.pages.has(next) && state.pages.get(next).size > 0);
+}
+
+// 补齐判断要看的章：可见页所在的章，加上排在最后一个可见章后面紧挨着的一章（读到章末时，下一章的开头也算余量）。
+// 别的章不看：state.pages 在换书之前只增不减，跳读时留下的旧页不在读者前面，算进余量会让补齐迟迟不触发，
+// 有待分析段落时还会去分析读者没在读的章。
+// 还不知道阅读位置（没有可见页）时看全部已加载的章，和以前一样。可见页所在的章还没有页数据时返回 null，等页数据到了再判断。
+function refillChapters(visible, compare) {
+  if (visible.length === 0) return [...state.pages.keys()];
+  const own = chaptersOfPages(visible).filter((ch) => state.pages.has(ch));
+  if (own.length === 0) return null;
+  own.sort(compare);
+  const next = nextChapterOf(own[own.length - 1], compare);
+  if (next && state.pages.has(next) && !own.includes(next)) own.push(next);
+  return own;
 }
 
 async function evaluateRefill(force) {
@@ -595,11 +630,13 @@ async function evaluateRefill(force) {
   // 可见页只取一次，留后、判断、发给 analyzer 都用同一份。之后位置再变会有新的一次判断
   const visible = state.position.visiblePageIds;
   const compare = chapterComparator(state.staticPages ? state.staticPages.byChapter : null);
-  const order = orderLoadedPages(pagesByChapterMap(), compare);
+  const chapters = refillChapters(visible, compare);
+  if (!chapters) return;
+  const order = orderLoadedPages(new Map(chapters.map((ch) => [ch, [...state.pages.get(ch).keys()]])), compare);
 
   // 有待分析段落的页：候选段落去掉留后段落之后，它们所在的页
   const pending = new Set();
-  for (const ch of [...state.pages.keys()]) {
+  for (const ch of chapters) {
     const session = await analyzer.getSession(ch);
     const seg = segmentOf(ch);
     if (!seg) continue;
