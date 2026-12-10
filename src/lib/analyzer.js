@@ -461,8 +461,11 @@ export function createAnalyzer({
   // 现在可以请模型选重点的小节，最多 ANALYZE.maxSectionsPerBatch 节，多出的留到下一次。
   //   ctx：{ paragraphs, chapterEnd }，paragraphs 是整章的段落（含标题），chapterEnd 表示这一章已经读完（最后一节也算结束）。
   //   batchIds：这一批正要发送的正文段落 id；单独的小节重点请求没有批次，传空数组。
+  // 段落都已经有结果、而且全是练习题（或模型认出来的小标题）的小节没有可选的重点句（练习题不选），
+  // 不列给模型，直接按"没有重点"记进 session.sectionTops：免得章末的练习小节为了拿回空数组单独发一次请求，
+  // 或者占掉批次里列小节的名额。这一步会改 session，由调用方负责保存。
   function readyFor(session, ctx, batchIds) {
-    return readySections(ctx.paragraphs, {
+    const ready = readySections(ctx.paragraphs, {
       results: session.results,
       failures: session.failures,
       maxFailures: ANALYZE.maxFailures,
@@ -470,7 +473,19 @@ export function createAnalyzer({
       batchIds,
       chapterEnd: ctx.chapterEnd,
       maxChars: ANALYZE.sectionMaxChars,
-    }).slice(0, ANALYZE.maxSectionsPerBatch);
+    });
+    const listed = [];
+    for (const s of ready) {
+      const nonProseOnly =
+        s.ids.length > 0 &&
+        s.ids.every((id) => Object.hasOwn(session.results, id) && isNonProseLabel(session.results[id].label));
+      if (nonProseOnly) {
+        session.sectionTops[s.id] = { picks: [], at: now() };
+        continue;
+      }
+      if (listed.length < ANALYZE.maxSectionsPerBatch) listed.push(s);
+    }
+    return listed;
   }
 
   // 把 sectionTop 里的一句标成 3 级，返回是否真的标上了：
@@ -682,8 +697,13 @@ export function createAnalyzer({
 
   async function sectionTopRequest(session, flow, ctx) {
     if (isStale(session) || session.messages.length === 0) return;
+    const doneBefore = Object.keys(session.sectionTops).length;
     const listed = readyFor(session, ctx, []);
-    if (listed.length === 0) return;
+    if (listed.length === 0) {
+      // readyFor 可能刚把只有练习题的小节记成"没有重点"，存下来，侧边栏的"本节重点"随之更新
+      if (Object.keys(session.sectionTops).length !== doneBefore) await persist(session);
+      return;
+    }
     const userContent = buildSectionTopMessage(listed.map((s) => ({ heading: s.heading, ids: s.ids })));
     const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...session.messages, { role: 'user', content: userContent }];
 

@@ -2349,6 +2349,51 @@ test('sectionTop 选在前面批次已经标成 exercise 的段落上：同样�
   assert.deepEqual(session.sectionTops.p100.picks, []);
 });
 
+test('最后一节全是练习题：章节切换时不发单独请求，直接按"没有重点"记下并保存', async () => {
+  // 甲：p100、p200（正文）；乙：p400、p500（练习题）。第一轮甲被"乙"结束、捎带在批次里；乙是最后一节，还没结束
+  const { analyzer, client, storage } = setup({
+    handler: ({ ids }) => ({ content: withExerciseLabel(sectionContent(ids, { sectionTop: [] }), ['p400', 'p500']) }),
+  });
+  const list = twoSections();
+  await analyzer.analyzePending(CH, list);
+  assert.equal(client.calls.length, 1);
+  assert.ok(!Object.hasOwn(storage.map.get(SKEY).sectionTops, 'p400'));
+
+  await analyzer.analyzePending(CH, list, { includeTrailing: true });
+  assert.equal(client.calls.length, 1); // 没有单独请求
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(session.sectionTops.p400.picks, []);
+  assert.ok(!session.batches.some((b) => b.kind === 'section'));
+});
+
+test('全是练习题的小节结束时，不列进下一批的小节名单，直接按"没有重点"记下；正文小节照常列出（对照）', async () => {
+  // 第一批：甲小节只有 p100、p200，都是练习题；第二批出现小标题"乙"，甲结束
+  const first = [heading(0, '甲'), withUnits(para(1)), withUnits(para(2))];
+  const { analyzer, client, storage } = setup({
+    handler: ({ idx, ids }) =>
+      idx === 0
+        ? { content: withExerciseLabel(sectionContent(ids, { sectionTop: [] }), ['p100', 'p200']) }
+        : { content: sectionContent(ids, { sectionTop: [] }) },
+  });
+  await analyzer.analyzePending(CH, first);
+  await analyzer.analyzePending(CH, [...first, heading(4, '乙'), withUnits(para(5))]);
+  assert.equal(client.calls.length, 2);
+  assert.ok(!client.calls[1].last.includes(SECTIONS_HEAD));
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(session.sectionTops.p100.picks, []);
+
+  // 对照：甲里有一段正文时照常列出
+  const ctl = setup({
+    handler: ({ idx, ids }) =>
+      idx === 0
+        ? { content: withExerciseLabel(sectionContent(ids, { sectionTop: [] }), ['p200']) }
+        : { content: sectionContent(ids, { sectionTop: [] }) },
+  });
+  await ctl.analyzer.analyzePending(CH, first);
+  await ctl.analyzer.analyzePending(CH, [...first, heading(4, '乙'), withUnits(para(5))]);
+  assert.deepEqual(sectionLines(ctl.client.calls[1].last), ['- 「甲」：p100、p200']);
+});
+
 test('生成清单：练习题的 id 传给校验，只出自练习题的条目丢弃，混合的去掉练习题 id，最多 8 条', async () => {
   const { analyzer, storage } = setup({
     maxBatchChars: 20,
