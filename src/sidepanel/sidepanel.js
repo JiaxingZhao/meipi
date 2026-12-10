@@ -19,6 +19,7 @@ import {
 import { segmentChapter } from '../lib/segment.js';
 import { sectionTopStatus } from '../lib/sections.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
+import { chapterComparator, orderLoadedPages, heldIds, pagesOf, refillDecision } from '../lib/refill.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
 import {
   pageOrder,
@@ -79,7 +80,9 @@ const state = {
   pageSeqNext: 0,
   settings: { ...DEFAULT_SETTINGS },
   analyzers: new Map(), // bookKey -> analyzer
-  analyzeTimers: new Map(), // chapterId -> 防抖定时器
+  refillTimer: null, // 补齐式分析的防抖定时器，全书一个
+  refillForce: false, // 防抖期间有没有收到要求强制补齐的调用
+  refill: null, // 最近一次补齐判断的结果 { ...refillDecision 的返回值, at }，调试信息里显示
   errors: new Map(), // chapterId -> 最近一次分析的错误信息
   loadingSessions: new Set(),
   // 看过的段落：seenKey -> { key, ids: Set(段落id), loaded, loading, noWrite, dirty }。
@@ -224,8 +227,10 @@ function resetBookData() {
   state.pageSeq = new Map();
   state.errors = new Map();
   state.loadingSessions = new Set();
-  for (const t of state.analyzeTimers.values()) clearTimeout(t);
-  state.analyzeTimers = new Map();
+  clearTimeout(state.refillTimer);
+  state.refillTimer = null;
+  state.refillForce = false;
+  state.refill = null;
 }
 
 // 内容脚本上报的 book 与当前不同（翻到别的书）时，丢弃旧书的页数据。
@@ -541,13 +546,14 @@ function canAuto() {
   return Boolean(state.book && state.settings.autoAnalyze && hasKey());
 }
 
-async function runAnalyze(chapterId, includeTrailing) {
+// opts：补齐式分析传 { holdLastPage, visiblePageIds }，原样交给 analyzer.analyzePending。
+async function runAnalyze(chapterId, includeTrailing, opts = {}) {
   const book = state.book;
   if (!book) return null;
   const seg = segmentOf(chapterId);
   if (!seg) return null;
   const analyzer = analyzerFor(book);
-  const summary = await analyzer.analyzePending(chapterId, seg.paragraphs, { includeTrailing });
+  const summary = await analyzer.analyzePending(chapterId, seg.paragraphs, { ...opts, includeTrailing });
   if (summary.error) state.errors.set(chapterId, summary.error);
   else state.errors.delete(chapterId);
   scheduleRender();
@@ -555,16 +561,62 @@ async function runAnalyze(chapterId, includeTrailing) {
   return summary;
 }
 
-function scheduleAnalyze(chapterIds) {
+// ---------- 补齐式分析 ----------
+// 不再每来一批新页就分析一次：阅读器每翻一屏都会补几页，每批只有一屏左右，批与批的分界太多。
+// 现在页数据、位置、设置变化时都只调用 scheduleRefill，由 evaluateRefill 判断要不要分析：
+// 当前屏后面已分析的页数降到已加载页数的一半时，才把已加载、没分析的段落一次补齐。
+// 判断规则在 refill.js，留后和后文参考的做法在 analyzer.js。
+
+// force 为 true 时只要有待分析的页就分析，不看余量（保存设置、打开自动分析）。
+// 全书共用一个 500ms 的防抖定时器，防抖期间 force 合并：任何一次传了 true 就是 true。
+function scheduleRefill({ force = false } = {}) {
   if (!canAuto()) return;
-  for (const ch of chapterIds) {
-    clearTimeout(state.analyzeTimers.get(ch));
-    state.analyzeTimers.set(
-      ch,
-      setTimeout(() => {
-        state.analyzeTimers.delete(ch);
-        runAnalyze(ch, false).catch((err) => console.error('[dra] 自动分析出错', err));
-      }, ANALYZE_DEBOUNCE_MS),
+  if (force) state.refillForce = true;
+  clearTimeout(state.refillTimer);
+  state.refillTimer = setTimeout(() => {
+    state.refillTimer = null;
+    const forced = state.refillForce;
+    state.refillForce = false;
+    evaluateRefill(forced).catch((err) => console.error('[dra] 补齐分析出错', err));
+  }, ANALYZE_DEBOUNCE_MS);
+}
+
+// 这一章要不要留后：已加载的页里没有排在这一章后面的章，说明这一章的结尾还没加载全，
+// 最后一页上的段落先不分析，留作后文。有后面章节的页说明这一章的结尾已经加载了，不留后。
+function holdFor(chapterId, compare) {
+  for (const other of state.pages.keys()) if (compare(other, chapterId) > 0) return false;
+  return true;
+}
+
+async function evaluateRefill(force) {
+  const book = state.book;
+  if (!book || !canAuto()) return;
+  const analyzer = analyzerFor(book);
+  // 可见页只取一次，留后、判断、发给 analyzer 都用同一份。之后位置再变会有新的一次判断
+  const visible = state.position.visiblePageIds;
+  const compare = chapterComparator(state.staticPages ? state.staticPages.byChapter : null);
+  const order = orderLoadedPages(pagesByChapterMap(), compare);
+
+  // 有待分析段落的页：候选段落去掉留后段落之后，它们所在的页
+  const pending = new Set();
+  for (const ch of [...state.pages.keys()]) {
+    const session = await analyzer.getSession(ch);
+    const seg = segmentOf(ch);
+    if (!seg) continue;
+    const candidates = selectCandidates(session, seg.paragraphs, { includeTrailing: false });
+    const held = holdFor(ch, compare) ? heldIds(seg.paragraphs, candidates, visible) : new Set();
+    for (const id of pagesOf(candidates.filter((p) => !held.has(p.id)))) pending.add(id);
+  }
+  // 等待期间换了书（或者关掉了自动分析）就不用判断了。内容脚本每条消息里的 book 都是新对象，所以比较 key，不比较对象
+  if (!canAuto() || state.book.key !== book.key) return;
+
+  const d = refillDecision({ order, visiblePageIds: visible, pendingPageIds: pending, ratio: ANALYZE.refillRatio, force });
+  state.refill = { ...d, at: Date.now() };
+  scheduleRender(); // 调试信息里的"后文余量"要刷新
+  if (!d.analyze) return;
+  for (const ch of d.chapters) {
+    runAnalyze(ch, false, { holdLastPage: holdFor(ch, compare), visiblePageIds: visible }).catch((err) =>
+      console.error('[dra] 自动分析出错', err),
     );
   }
 }
@@ -607,9 +659,9 @@ async function requestSnapshot() {
     if (snap.staticPages != null) setStaticPages(snap.staticPages);
     // 先设位置再合并页：setPosition 比较的是"上一次所在章节"，合并页会改写 lastChapter
     if (snap.position && snap.position.chapterId) setPosition(snap.position);
-    const touched = mergePages(snap.pages);
+    mergePages(snap.pages);
     markSeenSoon(); // setPosition 时页数据还没合并进来，这里补记一次
-    scheduleAnalyze(touched);
+    scheduleRefill();
   } catch (err) {
     // 拿不到快照：标签页换成了别的站点，或内容脚本没有加载。丢掉旧页面的数据，免得界面上还显示上一本书。
     state.book = null;
@@ -642,11 +694,12 @@ function onRuntimeMessage(msg, sender) {
     const touched = mergePages(msg.pages);
     // 位置消息可能比页数据先到：新到的页属于可见页所在的章时，补记一次看过的段落
     if (chaptersOfPages(state.position.visiblePageIds).some((ch) => touched.has(ch))) markSeenSoon();
-    scheduleAnalyze(touched);
+    scheduleRefill();
     scheduleRender();
   } else if (msg.type === MSG.POSITION) {
     applyBook(msg.book);
     setPosition({ chapterId: msg.chapterId, visiblePageIds: msg.visiblePageIds });
+    scheduleRefill(); // 翻页了：当前屏后面的余量变了
     scheduleRender();
   } else if (msg.type === MSG.STATIC_PAGES) {
     applyBook(msg.book); // 先对书：换了书会清掉旧书的页码表，再记新书的
@@ -1119,6 +1172,25 @@ function table(headers, rows, rowClass) {
   );
 }
 
+// 补齐判断的结果，对应 refill.js 里 refillDecision 的 reason
+const REFILL_REASONS = {
+  visible: '当前屏有没分析的段落',
+  low: '余量不足，补齐',
+  'next-screen': '下一屏有没分析的段落',
+  force: '手动触发',
+  wait: '余量够，等待',
+  idle: '没有要分析的',
+  'no-position': '还不知道阅读位置',
+};
+
+function refillText(r) {
+  if (!r) return '还没有判断过补齐';
+  return (
+    `后文余量：当前屏后面已加载 ${r.ahead} 页，已分析 ${r.covered} 页，降到 ${r.threshold} 页时补齐（一屏 ${r.screen} 页）` +
+    `。上次判断（${fmtTime(r.at)}）：${REFILL_REASONS[r.reason] || r.reason}`
+  );
+}
+
 function debugView(ch) {
   const out = [];
   const book = state.book;
@@ -1142,6 +1214,7 @@ function debugView(ch) {
       text: state.staticPages ? `页码表：${state.staticPages.count} 页` : '没有读到阅读器的页码表，要点和段落不显示页码',
     }),
   );
+  out.push(h('div', { class: 'msg', text: refillText(state.refill) }));
 
   const seg = ch ? segmentOf(ch) : null;
   const session = viewSession(ch);
@@ -1256,7 +1329,7 @@ function debugView(ch) {
             b.kind === 'checklist' ? '清单' : b.kind === 'merge' ? '整理' : b.kind === 'section' ? '小节重点' : '批次',
             `${b.ms} ms`,
             b.paragraphs,
-            b.chars,
+            b.contextChars > 0 ? `${b.chars}（后文 ${b.contextChars}）` : b.chars, // 后文：这一批后面附的参考原文，不分析
             Number.isFinite(b.sections) ? `${b.sections} 节 ${b.tops || 0} 句` : '', // 这次请求里列出了几节、应用了几句重点句
             b.usage ? b.usage.promptHit : '',
             b.usage ? b.usage.promptMiss : '',
@@ -1353,7 +1426,7 @@ function settingsView() {
       await saveSettings(read());
       showMsg('已保存', false);
       scheduleRender();
-      scheduleAnalyze(currentChapter() ? [currentChapter()] : []);
+      scheduleRefill({ force: true });
     },
   });
   const testBtn = h('button', {
@@ -1502,7 +1575,7 @@ function init() {
   $('btn-checklist').addEventListener('click', () => onChecklist().catch((e) => console.error('[dra]', e)));
   $('chk-auto').addEventListener('change', async (e) => {
     await saveSettings({ autoAnalyze: e.target.checked });
-    if (e.target.checked && currentChapter()) scheduleAnalyze([currentChapter()]);
+    if (e.target.checked) scheduleRefill({ force: true });
     scheduleRender();
   });
   $('chk-highlight').addEventListener('change', async (e) => {
