@@ -5,6 +5,8 @@
 //
 // 输入的 paragraphs 是 segment.js 的输出：kind 为 'heading' 或 'text'，
 // 正文段落带 id、text、partialStart、partialEnd。
+// segment.js 只按字号认小标题，字号和正文一样的小标题会是 kind 为 'text' 的段落；
+// 模型分析之后如果把它标成 heading（见 validate.js），传入 results 就能把它当作小标题处理。
 
 import { ANALYZE } from './config.js';
 
@@ -20,9 +22,17 @@ function toSet(value) {
   return new Set();
 }
 
+// 这个段落 id 的结果是不是模型标出来的小标题（label 为 heading）。
+function isHeadingResult(results, id) {
+  return Boolean(results && typeof results === 'object' && Object.hasOwn(results, id) && results[id] && results[id].label === 'heading');
+}
+
 // 把一章的段落按书序划成小节，返回 [{ id, heading, ids, closedByHeading }]。
 //   小标题（kind 为 'heading'）是小节的边界。heading 是这一节前面最近的小标题文字，
 //     没有（章首、第一个小标题之前的正文）时为 null。
+//   results 是可选的 { 段落id: 结果 }：一个 kind 为 'text' 的段落，如果它的结果 label 是 'heading'，
+//     就完全按 kind 为 'heading' 处理：是小节边界，heading 文字取它的 text，不进任何小节的 ids。
+//     不传 results 时，行为和只认 kind 的时候完全一样。
 //   id 是小节第一个正文段落的 id，ids 是这一节所有正文段落的 id，按书序。
 //   一节里的正文累计字数（p.text.length）达到 maxChars 时，在这个段落之后切开：
 //     前面算一节，后面开始新的一节，新节的 heading 沿用同一个小标题。
@@ -33,7 +43,10 @@ function toSet(value) {
 // 已知的局限：用户往回翻页，补充轮加载了前面的段落之后，按字数切开的位置可能会移动，
 // 新切出的小节可能和已经处理过的小节重叠（小节 id 不同，但内容有交叠）。这种情况不特殊处理，
 // 最坏的结果是重叠的部分又被选一次重点。
-export function sectionsOf(paragraphs, { maxChars } = {}) {
+// 靠 results 认出的小标题也一样：它的结果可能在所在小节处理过之后才出现（小节名单是批次发出之前列的，
+// 和它同批的段落当时还没有结果），这时原来的一节会被它切成两节，后半节的 id 和已处理的小节对不上。
+// 同样不特殊处理，最坏的结果是后半节又被选一次重点。
+export function sectionsOf(paragraphs, { maxChars, results } = {}) {
   const limit = limitOf(maxChars);
   const out = [];
   let heading = null;
@@ -41,7 +54,7 @@ export function sectionsOf(paragraphs, { maxChars } = {}) {
   let chars = 0;
   for (const p of paragraphs || []) {
     if (!p) continue;
-    if (p.kind === 'heading') {
+    if (p.kind === 'heading' || (p.kind === 'text' && isHeadingResult(results, p.id))) {
       if (cur) cur.closedByHeading = true;
       cur = null;
       chars = 0;
@@ -90,7 +103,7 @@ export function readySections(
   const byId = new Map();
   for (const p of paragraphs || []) if (p && p.kind === 'text') byId.set(p.id, p);
 
-  return sectionsOf(paragraphs, { maxChars }).filter((s) => {
+  return sectionsOf(paragraphs, { maxChars, results: res }).filter((s) => {
     if (doneSet.has(s.id)) return false;
     if (!s.closedByHeading && chapterEnd !== true) return false;
     let analyzable = false;
@@ -127,9 +140,9 @@ export function sectionTopStatus(
   paragraphId,
   { results = {}, failures = {}, maxFailures = ANALYZE.maxFailures, sectionTops, inflight, chapterEnd = false, maxChars } = {},
 ) {
-  const section = sectionsOf(paragraphs, { maxChars }).find((s) => s.ids.includes(paragraphId));
-  if (!section) return null;
   const res = results && typeof results === 'object' ? results : {};
+  const section = sectionsOf(paragraphs, { maxChars, results: res }).find((s) => s.ids.includes(paragraphId));
+  if (!section) return null;
   const fail = failures && typeof failures === 'object' ? failures : {};
   const byId = new Map();
   for (const p of paragraphs || []) if (p && p.kind === 'text') byId.set(p.id, p);

@@ -12,6 +12,10 @@ function head(n, title) {
 }
 const done = (ids) => Object.fromEntries(ids.map((id) => [id, { picks: [], at: 1 }]));
 const resultsOf = (...ids) => Object.fromEntries(ids.map((id) => [id, { label: 'evidence', skippable: false }]));
+// 模型标成小标题的结果
+const headingResult = { label: 'heading', skippable: false };
+// 一个字号和正文一样、被分段当成正文的小标题（kind 为 text，文字是短短几个字）
+const subhead = (n, title) => text(n, 0, { text: title });
 
 test('配置：小节字数上限 3000，每次请求最多列 4 节', () => {
   assert.equal(ANALYZE.sectionMaxChars, 3000);
@@ -74,6 +78,57 @@ test('sectionsOf：空输入、只有小标题、畸形元素都不报错', () =
   assert.deepEqual(sectionsOf([null, { kind: 'image' }, text(1)]).map((s) => s.ids), [['p1']]);
   // 没有 text 字段的正文段落按 0 字算，仍然属于这一节
   assert.deepEqual(sectionsOf([{ id: 'p1', kind: 'text' }]).map((s) => s.ids), [['p1']]);
+});
+
+test('sectionsOf：不传 results 时，kind 为 text 的小标题仍是正文，行为和以前完全一样', () => {
+  const list = [head(0, '第一节'), text(1), subhead(2, '决策树'), text(3), head(4, '第二节'), text(5)];
+  const plain = [
+    { id: 'p1', heading: '第一节', ids: ['p1', 'p2', 'p3'], closedByHeading: true },
+    { id: 'p5', heading: '第二节', ids: ['p5'], closedByHeading: false },
+  ];
+  assert.deepEqual(sectionsOf(list), plain);
+  assert.deepEqual(sectionsOf(list, {}), plain);
+  assert.deepEqual(sectionsOf(list, { results: undefined }), plain);
+  assert.deepEqual(sectionsOf(list, { results: null }), plain);
+  assert.deepEqual(sectionsOf(list, { results: {} }), plain);
+  // 别的 label 的结果不影响划分
+  assert.deepEqual(sectionsOf(list, { results: resultsOf('p1', 'p2', 'p3', 'p5') }), plain);
+});
+
+test('sectionsOf：结果是 heading 的 text 段落是小节边界，前后分成两节，后一节的 heading 是它的文字，它不在任何 ids 里', () => {
+  const list = [head(0, '第一节'), text(1), subhead(2, '决策树'), text(3), text(4), head(5, '第二节'), text(6)];
+  const results = { ...resultsOf('p1', 'p3', 'p4', 'p6'), p2: headingResult };
+  assert.deepEqual(sectionsOf(list, { results }), [
+    { id: 'p1', heading: '第一节', ids: ['p1'], closedByHeading: true },
+    { id: 'p3', heading: '决策树', ids: ['p3', 'p4'], closedByHeading: true },
+    { id: 'p6', heading: '第二节', ids: ['p6'], closedByHeading: false },
+  ]);
+  const all = sectionsOf(list, { results }).flatMap((s) => s.ids);
+  assert.ok(!all.includes('p2'));
+});
+
+test('sectionsOf：小标题文字取 text 并去掉首尾空白；章首的小标题、连续的小标题、紧跟着章末的小标题都按普通小标题处理', () => {
+  const list = [subhead(1, '\u3000\u3000开头的小标题 '), text(2), subhead(3, '甲'), subhead(4, '乙'), text(5), subhead(6, '末尾')];
+  const results = { ...resultsOf('p2', 'p5'), p1: headingResult, p3: headingResult, p4: headingResult, p6: headingResult };
+  assert.deepEqual(sectionsOf(list, { results }), [
+    { id: 'p2', heading: '开头的小标题', ids: ['p2'], closedByHeading: true },
+    { id: 'p5', heading: '乙', ids: ['p5'], closedByHeading: true },
+  ]);
+  // 空白的小标题和 kind 为 heading 的空白标题一样，当没有小标题
+  assert.deepEqual(sectionsOf([subhead(1, '  '), text(2)], { results: { p1: headingResult } }), [
+    { id: 'p2', heading: null, ids: ['p2'], closedByHeading: false },
+  ]);
+});
+
+test('sectionsOf：认出的小标题让累计字数重新开始；结果只对 kind 为 text 的段落生效，对 heading 段落没有影响', () => {
+  const list = [text(1, 2000), subhead(2, '换一节'), text(3, 2000), text(4, 2000)];
+  const results = { p2: headingResult };
+  // p1 和 p3 各 2000 字，没有这个小标题的话 p1、p2 累计 2002，p3 之后才超过 3000；有了它，p3 从 0 开始数
+  assert.deepEqual(sectionsOf(list, { results, maxChars: 3000 }).map((s) => s.ids), [['p1'], ['p3', 'p4']]);
+  // 结果里写了 heading 的 id 如果本来就是 kind 为 heading 的段落，结果照旧
+  assert.deepEqual(sectionsOf([head(0, 'A'), text(1)], { results: { h0: headingResult } }), [
+    { id: 'p1', heading: 'A', ids: ['p1'], closedByHeading: false },
+  ]);
 });
 
 // ---------- readySections ----------
@@ -143,6 +198,22 @@ test('readySections：done 里的小节不再 ready，done 可以是 Set、数�
   assert.deepEqual(readySections(TWO, { ...opts, done: done(['p1', 'p4']) }), []);
 });
 
+test('readySections：结果是 heading 的 text 段落是小节边界，不进任何小节，也不拦着前后两节 ready', () => {
+  // 没有它的结果时它是正文：A、它和 p3 同在一节，它没有着落，整节不 ready
+  const list = [head(0, 'A'), text(1), subhead(2, '决策树'), text(3), head(4, 'B'), text(5)];
+  assert.deepEqual(readySections(list, { results: resultsOf('p1', 'p3') }), []);
+  // 有了 heading 的结果：A 的 p1 一节、决策树的 p3 一节，都已经结束、都有着落
+  const results = { ...resultsOf('p1', 'p3'), p2: headingResult };
+  assert.deepEqual(readySections(list, { results }), [
+    { id: 'p1', heading: 'A', ids: ['p1'], closedByHeading: true },
+    { id: 'p3', heading: '决策树', ids: ['p3'], closedByHeading: true },
+  ]);
+  // 小标题后面的正文 p3 还没有着落时，只拦着它自己那一节，前面的 A 照常 ready
+  assert.deepEqual(readySections(list, { results: { ...resultsOf('p1'), p2: headingResult } }).map((s) => s.id), ['p1']);
+  // 已处理的小节（done）按小节 id 排除，认出的小标题不改变其他小节
+  assert.deepEqual(readySections(list, { results, done: ['p1'] }).map((s) => s.id), ['p3']);
+});
+
 test('readySections：空输入和缺省选项不报错', () => {
   assert.deepEqual(readySections([]), []);
   assert.deepEqual(readySections(null), []);
@@ -206,6 +277,21 @@ test('sectionTopStatus：段落不在任何小节里（标题、不存在的 id�
   assert.equal(sectionTopStatus([], 'p1'), null);
   assert.equal(sectionTopStatus(null, 'p1'), null);
   assert.equal(sectionTopStatus(TWO, undefined), null);
+});
+
+test('sectionTopStatus：结果是 heading 的 text 段落把小节切开：标题后面的段落属于新的一节，标题自己不在任何小节里', () => {
+  const list = [head(0, 'A'), text(1), subhead(2, '决策树'), text(3), text(4), head(5, 'B'), text(6)];
+  const results = { ...resultsOf('p1', 'p3'), p2: headingResult };
+  const before = sectionTopStatus(list, 'p1', { results });
+  assert.deepEqual([before.section.ids, before.kind], [['p1'], 'ready']);
+  const after = sectionTopStatus(list, 'p4', { results });
+  assert.deepEqual(after.section, { id: 'p3', heading: '决策树', ids: ['p3', 'p4'], closedByHeading: true });
+  assert.deepEqual([after.kind, after.pct], ['waiting', 50]);
+  assert.equal(sectionTopStatus(list, 'p2', { results }), null);
+  // 记录按新小节的 id 查
+  assert.equal(sectionTopStatus(list, 'p4', { results, sectionTops: { p3: { picks: [['p3', 1]], at: 1 } } }).kind, 'marked');
+  // 不传 results 时按以前的划分：p1 到 p4 是一节
+  assert.deepEqual(sectionTopStatus(list, 'p4', {}).section.ids, ['p1', 'p2', 'p3', 'p4']);
 });
 
 test('sectionTopStatus：按字数切开的小节分别判断', () => {

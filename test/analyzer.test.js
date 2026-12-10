@@ -1139,6 +1139,22 @@ test('summarizeResults：spans 里缺 type 或 type 未知的算 claim，畸形�
   assert.equal(r.analyzed, 2);
 });
 
+test('summarizeResults：heading 结果计入已分析和各类段数，但不计入正文字数，候选划线占比不被标题稀释', () => {
+  const r = summarizeResults({
+    p0: { label: 'evidence', skippable: false, chars: 100, keyChars: 20, spans: [[0, 9, 'claim', 2]] },
+    p1: { label: 'heading', skippable: false, chars: 50, keyChars: 0, spans: [] },
+    p2: { label: 'heading', skippable: false, chars: 50, keyChars: 0, spans: [] },
+  });
+  assert.equal(r.analyzed, 3);
+  assert.equal(r.byLabel.heading, 2);
+  assert.equal(r.skippable, 0);
+  assert.equal(r.chars, 100);
+  assert.equal(r.keyChars, 20);
+  assert.equal(r.ratio, 20 / 100);
+  // 只有标题时没有正文，占比为 null
+  assert.equal(summarizeResults({ p1: { label: 'heading', skippable: false, chars: 50, keyChars: 0 } }).ratio, null);
+});
+
 test('summarizeResults：没有带 chars 的结果时占比为 null，空输入不报错', () => {
   const none = summarizeResults({ p0: { label: 'core', skippable: false } });
   assert.equal(none.analyzed, 1);
@@ -2029,4 +2045,108 @@ test('按字数切开的小节：一节正文超过上限，在跨过上限的�
   assert.deepEqual(sectionLines(client.calls[0].last), ['- 「长节」：p100 到 p200']);
   assert.deepEqual(storage.map.get(SKEY).sectionTops.p100.picks, [['p200', 1]]);
   assert.ok(!Object.hasOwn(storage.map.get(SKEY).sectionTops, 'p300'));
+});
+
+// ---------- 模型标成 heading 的小标题 ----------
+
+// 把某些段落的结果改成 heading，并故意带上跳过理由、划线句等模型不该给的内容，看校验是否清掉。
+function withHeadingLabel(content, ids) {
+  const obj = JSON.parse(content);
+  for (const item of obj.paragraphs) {
+    if (!ids.includes(item.id)) continue;
+    item.label = 'heading';
+    item.skippable = true;
+    item.summary = '决策树';
+    item.reason = '标题，无正文信息';
+    item.key = { claim: [1, 2], method: [3], fact: [], minor: [3] };
+  }
+  return JSON.stringify(obj);
+}
+
+test('模型把一段标成 heading：结果里 skippable 为 false、reason 为空、没有划线句；result key 里也一样', async () => {
+  const list = [heading(0, '甲'), withUnits(para(1)), withUnits(para(2, { text: '决策树' })), withUnits(para(3))];
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({
+      content: withHeadingLabel(sectionContent(ids, { keys: { p100: { claim: [1] }, p300: { claim: [2] } } }), ['p200']),
+    }),
+  });
+  await analyzer.analyzePending(CH, list);
+  const r = storage.map.get(SKEY).results;
+  assert.equal(r.p200.label, 'heading');
+  assert.equal(r.p200.skippable, false);
+  assert.equal(r.p200.reason, '');
+  assert.equal(r.p200.summary, '决策树');
+  assert.deepEqual(r.p200.marks, []);
+  assert.deepEqual(r.p200.spans, []);
+  assert.equal(r.p200.keyChars, 0);
+  // 相邻的正文段落不受影响
+  assert.deepEqual(r.p300.marks, [{ n: 2, type: 'claim', level: 2 }]);
+  const compact = storage.map.get(RKEY).p200;
+  assert.deepEqual([compact.label, compact.skippable, compact.spans], ['heading', false, []]);
+});
+
+test('sectionTop 选在模型标成 heading 的段落上：忽略，不往标题里插入 3 级划线句', async () => {
+  // 甲小节（p100、p200、p300）被小标题"乙"结束，在同一批里列出；p200 在这一批里被模型标成 heading，
+  // 列小节名单时它还没有结果，所以仍在甲的 ids 里，模型把重点句选在了它上面
+  const list = [heading(0, '甲'), withUnits(para(1)), withUnits(para(2, { text: '决策树' })), withUnits(para(3)), heading(4, '乙'), withUnits(para(5))];
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({
+      content: withHeadingLabel(
+        sectionContent(ids, { keys: { p100: { claim: [1] }, p300: { claim: [2] } }, sectionTop: [{ id: 'p200', n: 2 }] }),
+        ['p200'],
+      ),
+    }),
+  });
+  await analyzer.analyzePending(CH, list);
+  const session = storage.map.get(SKEY);
+  assert.equal(session.results.p200.label, 'heading');
+  assert.deepEqual(session.results.p200.marks, []);
+  assert.deepEqual(session.results.p200.spans, []);
+  assert.equal(session.results.p200.keyChars, 0);
+  assert.deepEqual(storage.map.get(RKEY).p200.spans, []);
+  // 这一节记为处理过，但没有标上句子
+  assert.deepEqual(session.sectionTops.p100.picks, []);
+  const log = session.batches.at(-1);
+  assert.deepEqual([log.sections, log.tops], [1, 0]);
+});
+
+test('sectionTop 选在同一小节里的正文段落上不受影响（对照）', async () => {
+  const list = [heading(0, '甲'), withUnits(para(1)), withUnits(para(2, { text: '决策树' })), withUnits(para(3)), heading(4, '乙'), withUnits(para(5))];
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({
+      content: withHeadingLabel(
+        sectionContent(ids, { keys: { p100: { claim: [1] }, p300: { claim: [2] } }, sectionTop: [{ id: 'p300', n: 2 }] }),
+        ['p200'],
+      ),
+    }),
+  });
+  await analyzer.analyzePending(CH, list);
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(session.sectionTops.p100.picks, [['p300', 2]]);
+  assert.deepEqual(session.results.p300.marks, [{ n: 2, type: 'claim', level: 3 }]);
+});
+
+test('批次里标出的 heading 段落是小节边界：这一轮结束时它前面的一节已经结束，单独请求选重点；后面的批次里它的文字做下一节的小标题', async () => {
+  const hs = withUnits(para(2, { text: '决策树' }));
+  const { analyzer, client, storage } = setup({
+    handler: ({ ids, last }) =>
+      isSectionRequest(last)
+        ? { content: '{"sectionTop":[]}' }
+        : { content: withHeadingLabel(sectionContent(ids, { sectionTop: [] }), ids.includes('p200') ? ['p200'] : []) },
+  });
+  // 第一轮：三段在同一批里，批次发出时没有一节结束，不列小节
+  const first = [withUnits(para(1)), hs, withUnits(para(3))];
+  await analyzer.analyzePending(CH, first);
+  assert.ok(!client.calls[0].last.includes(SECTIONS_HEAD));
+  assert.equal(storage.map.get(SKEY).results.p200.label, 'heading');
+  // 写完结果之后 p200 是小节边界：p100 自成一节并且已经结束，所以紧接着单独请求了一次；p300 那一节还没结束
+  assert.equal(client.calls.length, 2);
+  assert.deepEqual(sectionLines(client.calls[1].last), ['- （没有小标题）：p100 到 p100']);
+  assert.deepEqual(Object.keys(storage.map.get(SKEY).sectionTops), ['p100']);
+
+  // 第二轮：来了新的小标题"乙"，p300 那一节结束了，名单里的小标题是 p200 的文字；p100 已经处理过，不再列
+  await analyzer.analyzePending(CH, [...first, heading(4, '乙'), withUnits(para(5))]);
+  assert.equal(client.calls.length, 3);
+  assert.deepEqual(sectionLines(client.calls[2].last), ['- 「决策树」：p300 到 p300']);
+  assert.deepEqual(Object.keys(storage.map.get(SKEY).sectionTops).sort(), ['p100', 'p300']);
 });

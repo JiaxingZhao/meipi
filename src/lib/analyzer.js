@@ -198,7 +198,9 @@ export function keySentences(p, result) {
 //   analyzed：有结果的段落数；byLabel：各类段落数；skippable：可跳过的段落数
 //   byMark：{ claim, method, fact }，各类划线句的数量，按 spans 计，缺 type 或 type 未知的算 claim
 //   byLevel：{ 1, 2, 3 }，各重要度的划线句数量，按 spans 计，缺 level 或 level 不是 1、2、3 的算 2
-//   keyChars、chars：候选划线字数合计（模型给出的全部划线句）、正文字数合计，只统计带 chars 字段的结果（旧结果没有）
+//   keyChars、chars：候选划线字数合计（模型给出的全部划线句）、正文字数合计，只统计带 chars 字段的结果（旧结果没有）。
+//     label 为 heading 的结果（模型认出来的小标题）不算正文，不计入 chars，和选句时不把标题算进划线预算保持一致；
+//     它仍然计入 analyzed 和 byLabel，调试信息里能看到"小标题 N"。
 //   ratio：候选划线占比 keyChars / chars，chars 合计为 0 时是 null。这只是模型给出的候选，
 //     实际画出来的占比还要经过 mark-select.js 按设置里的比例选句，由侧边栏另算。
 export function summarizeResults(results) {
@@ -217,7 +219,7 @@ export function summarizeResults(results) {
         out.byLevel[markLevelOf(span)] += 1;
       }
     }
-    if (Number.isFinite(r.chars)) {
+    if (Number.isFinite(r.chars) && r.label !== 'heading') {
       out.chars += r.chars;
       out.keyChars += Number.isFinite(r.keyChars) ? r.keyChars : 0;
     }
@@ -496,7 +498,11 @@ export function createAnalyzer({
   // 应用一次请求里的 sectionTop，并把这次列出的所有小节记进 session.sectionTops（模型什么也没给也是结论，之后不再列）。
   // picks 是 validateSectionTop 的结果。记录里的 picks 只放真正标上了的句子。返回标上的句数。
   function applySectionTops(session, ctx, listed, picks) {
-    const byId = new Map(ctx.paragraphs.filter((p) => p && p.kind === 'text').map((p) => [p.id, p]));
+    // 模型认出来的小标题（结果的 label 为 heading）不是正文：小节名单是批次发出之前列的，和这个小标题同批的段落
+    // 当时还没有结果，所以它可能还在某个小节的 ids 里，模型也可能把重点句选在它上面。它的 skippable 是 false、marks 为空，
+    // 不排除的话 applyPick 会往里插入一句 3 级划线，所以这里不收它，选在它上面的重点句一律忽略。
+    const isHeading = (id) => Object.hasOwn(session.results, id) && session.results[id].label === 'heading';
+    const byId = new Map(ctx.paragraphs.filter((p) => p && p.kind === 'text' && !isHeading(p.id)).map((p) => [p.id, p]));
     let tops = 0;
     for (const s of listed) {
       const applied = [];
