@@ -43,6 +43,44 @@ function lastItemEnd(page) {
   return end;
 }
 
+// 一页覆盖的偏移范围 { begin, end }，半开区间 [begin, end)：begin 是页 id 里的起始偏移（beginOffset），
+// end 是页里最后一个字或图片的结束位置。算不出范围时返回 null：beginOffset 不是有限数、
+// 页里没有字也没有图片、或者 end 比 begin 还小。
+export function pageSpan(page) {
+  if (!page || !Number.isFinite(page.beginOffset)) return null;
+  const end = lastItemEnd(page);
+  if (!Number.isFinite(end) || end < page.beginOffset) return null;
+  return { begin: page.beginOffset, end };
+}
+
+// 新到的页和已有的页版式不同时（改窗口宽度、开关侧边栏、改字号后阅读器重新分页），页 id 全变，
+// 新旧两套页的偏移范围交错重叠。分段只按 pageId 去重，两套页混在一起会把同一段文字拼进去两次。
+// 返回应当从已有的页里删掉的页 id：已有页的 id 不在这次新到的页里，而且范围和某个新到页的范围重叠。
+//   existing：同一章已有的页，Map（pageId -> 页）或数组。
+//   incoming：这次新到的页，数组；章节不同的页不比较（偏移只在同一章里有意义）。
+// 同一套版式里相邻两页不重叠（前一页的结束偏移不大于后一页的起始偏移），所以正常翻页不会误删。
+// 范围算不出来的页（见 pageSpan）不参与：既不会删别的页，也不会被删。id 相同的页是同一页，不算重叠，由调用方覆盖。
+export function overlappedPages(existing, incoming) {
+  const old = existing instanceof Map ? [...existing.values()] : Array.isArray(existing) ? existing : [];
+  const fresh = Array.isArray(incoming) ? incoming : [];
+  const freshIds = new Set();
+  const freshSpans = [];
+  for (const p of fresh) {
+    if (!p || !p.pageId) continue;
+    freshIds.add(p.pageId);
+    const span = pageSpan(p);
+    if (span) freshSpans.push({ chapterId: p.chapterId, ...span });
+  }
+  const out = new Set();
+  for (const q of old) {
+    if (!q || !q.pageId || freshIds.has(q.pageId)) continue;
+    const span = pageSpan(q);
+    if (!span) continue;
+    if (freshSpans.some((p) => p.chapterId === q.chapterId && span.begin < p.end && p.begin < span.end)) out.add(q.pageId);
+  }
+  return [...out];
+}
+
 // 按 pageId 去重（重复时保留内容更多的那份），再按 beginOffset 排序。
 function normalizePages(pages) {
   const byId = new Map();

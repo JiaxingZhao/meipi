@@ -50,6 +50,7 @@
   const STATIC_PAGES_MAX = 20000; // 页码表最多这么多项，超过的消息丢掉
 
   // 已发送的页块 id。只关心新出现的 id，所以 Relingo 等插件对页块的改动不会造成重复上报。
+  // 页块离开页面后，它的 id 会从集合里去掉（见 scan）。
   let sent = new Set();
   let sentBookKey = null;
   let lastVisibleKey = null;
@@ -542,6 +543,11 @@
         drawn = new WeakSet();
       }
       const blocks = pageBlocks();
+      // 已经不在页面上的页块 id 从已发送集合里去掉：阅读器重新分页（改窗口宽度、字号）后页 id 全变，
+      // 侧边栏会把旧版式的页删掉；之后版式变回去，旧 id 再出现时要重新上报一次，否则侧边栏里永远缺这些页。
+      // 页块滑出又滑回窗口时也会重新上报，侧边栏按页 id 覆盖，内容一样，没有副作用。
+      const present = new Set(blocks.map((b) => b.el.id));
+      for (const id of sent) if (!present.has(id)) sent.delete(id);
       const fresh = [];
       for (const b of blocks) {
         if (sent.has(b.el.id)) continue;

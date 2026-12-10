@@ -15,7 +15,7 @@ import {
   POINTS_SCOPE_IDS,
   seenKey,
 } from '../lib/config.js';
-import { segmentChapter } from '../lib/segment.js';
+import { segmentChapter, overlappedPages } from '../lib/segment.js';
 import { sectionTopStatus } from '../lib/sections.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chapterComparator, orderLoadedPages, heldIds, pagesOf, refillDecision } from '../lib/refill.js';
@@ -252,19 +252,33 @@ function setStaticPages(raw) {
   state.staticPages = pages.length ? { count: pages.length, byChapter: staticPagesByChapter(pages) } : null;
 }
 
+// 页 id 相同的页直接覆盖。重新分页（改窗口宽度、开关侧边栏、改字号）之后页 id 全变，
+// 新到的页和旧版式里已有的页偏移范围重叠，要把旧页删掉，否则新旧两套页会在分段时交错拼在一起（判断见 segment.js 的 overlappedPages）。
+// 段落 id 是章节加段落起始偏移，和分页无关，所以分析结果不受影响。
 function mergePages(pages) {
   const touched = new Set();
+  const incoming = new Map(); // chapterId -> 这次新到的这一章的页
   for (const p of pages || []) {
     if (!p || !p.chapterId || !p.pageId) continue;
-    let m = state.pages.get(p.chapterId);
+    if (!incoming.has(p.chapterId)) incoming.set(p.chapterId, []);
+    incoming.get(p.chapterId).push(p);
+    state.lastChapter = p.chapterId;
+  }
+  for (const [ch, list] of incoming) {
+    let m = state.pages.get(ch);
     if (!m) {
       m = new Map();
-      state.pages.set(p.chapterId, m);
+      state.pages.set(ch, m);
     }
-    if (!state.pageSeq.has(p.pageId)) state.pageSeq.set(p.pageId, ++state.pageSeqNext);
-    m.set(p.pageId, p);
-    touched.add(p.chapterId);
-    state.lastChapter = p.chapterId;
+    for (const id of overlappedPages(m, list)) {
+      m.delete(id);
+      state.pageSeq.delete(id);
+    }
+    for (const p of list) {
+      if (!state.pageSeq.has(p.pageId)) state.pageSeq.set(p.pageId, ++state.pageSeqNext);
+      m.set(p.pageId, p);
+    }
+    touched.add(ch);
   }
   for (const ch of touched) state.versions.set(ch, (state.versions.get(ch) || 0) + 1);
   return touched;

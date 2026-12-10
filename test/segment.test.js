@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { segmentChapter } from '../src/lib/segment.js';
+import { segmentChapter, pageSpan, overlappedPages } from '../src/lib/segment.js';
 import { makePage, chars } from './helpers.js';
 
 // 版式约定：字号 20，每行最多 10 个字（x 从 40 到 240），首行缩进 2 个字（x = 80，只能放 8 个字）。
@@ -390,4 +390,144 @@ test('跨页段落：units 的 offset 取真实字的 offset，句子可以跨�
   // 单元的范围都在段落范围之内
   assert.equal(units[0].start, paragraphs[0].start);
   assert.equal(units[2].end, paragraphs[0].end);
+});
+
+// ---------- 重新分页：新旧版式的页重叠时删掉旧页 ----------
+
+// 同一段正文按某种版式分页：lines 是全部的行，groups 是每页放几行，页和页首尾相接（下一页的 beginOffset 等于上一页的 endOffset）。
+// 不同版式用不同的 pageHeight，页底像素不同，页 id 就不同，和真实的重新分页一样。
+function paginate(lines, groups, pageHeight, chapterId) {
+  const pages = [];
+  let at = 0;
+  let begin = 0;
+  groups.forEach((n, i) => {
+    const page = makePage({ chapterId, beginOffset: begin, pageIndex: i, pageHeight, lines: lines.slice(at, at + n) });
+    pages.push(page);
+    begin = page.endOffset;
+    at += n;
+  });
+  return pages;
+}
+
+// 三个段落共 11 行：第一段 4 行，第二段 4 行，第三段 3 行。
+const REPAGE_LINES = [
+  { text: chars(8, 0), x: 80 },
+  { text: chars(10, 1) },
+  { text: chars(10, 2) },
+  { text: chars(4, 3) },
+  { text: chars(8, 4), x: 80, gapBefore: 12 },
+  { text: chars(10, 5) },
+  { text: chars(10, 6) },
+  { text: chars(6, 7) },
+  { text: chars(8, 8), x: 80, gapBefore: 12 },
+  { text: chars(10, 9) },
+  { text: chars(3, 10) },
+];
+const LAYOUT_A = [4, 4, 3]; // 旧版式：3 页
+const LAYOUT_B = [3, 3, 3, 2]; // 新版式：4 页，页界和旧版式交错
+
+test('pageSpan：begin 取 beginOffset，end 取最后一个字或图片的结束位置；算不出来返回 null', () => {
+  const page = makePage({ beginOffset: 100, lines: [{ text: chars(4, 0) }] });
+  assert.deepEqual(pageSpan(page), { begin: 100, end: page.endOffset });
+  assert.equal(page.endOffset, 112);
+  // 图片的结束位置按它自己的 offset 算（页块里取不到图片的长度）
+  const withImage = makePage({ beginOffset: 0, lines: [{ text: chars(2, 0) }, { image: { bytes: 60 } }] });
+  assert.deepEqual(pageSpan(withImage), { begin: 0, end: withImage.images[0].o });
+  assert.equal(pageSpan({ pageId: 'x', beginOffset: 0, glyphs: [], images: [] }), null);
+  assert.equal(pageSpan({ pageId: 'x', beginOffset: 'abc', glyphs: [{ o: 1, l: 3 }], images: [] }), null);
+  assert.equal(pageSpan({ pageId: 'x', glyphs: [{ o: 1, l: 3 }] }), null);
+  assert.equal(pageSpan({ pageId: 'x', beginOffset: 500, glyphs: [{ o: 1, l: 3 }] }), null); // end 比 begin 小
+  assert.equal(pageSpan(null), null);
+});
+
+test('overlappedPages：同一套版式里相邻的页不重叠，翻页新到的页不会删掉已有的页', () => {
+  const pages = paginate(REPAGE_LINES, LAYOUT_A, 1000);
+  const [a1, a2, a3] = pages;
+  assert.ok(a1.endOffset <= a2.beginOffset && a2.endOffset <= a3.beginOffset);
+  const existing = new Map([a1, a2].map((p) => [p.pageId, p]));
+  assert.deepEqual(overlappedPages(existing, [a3]), []);
+  // 整套重发（比如快照）也一样：id 相同的是同一页
+  const all = new Map(pages.map((p) => [p.pageId, p]));
+  assert.deepEqual(overlappedPages(all, structuredClone(pages)), []);
+  // 页之间隔着 HTML 标签（offset 有空隙）时同样不重叠
+  const gapped = [a1, makePage({ beginOffset: a1.endOffset + 20, pageIndex: 1, lines: [{ text: chars(5, 0) }] })];
+  assert.deepEqual(overlappedPages(new Map([[gapped[0].pageId, gapped[0]]]), [gapped[1]]), []);
+});
+
+test('overlappedPages：新版式的页和旧版式的几页交错重叠时，删掉重叠的旧页', () => {
+  const a = paginate(REPAGE_LINES, LAYOUT_A, 1000);
+  const b = paginate(REPAGE_LINES, LAYOUT_B, 800);
+  const existing = new Map(a.map((p) => [p.pageId, p]));
+  const ids = (pages) => pages.map((p) => p.pageId);
+  assert.deepEqual(overlappedPages(existing, b).sort(), ids(a).sort());
+  // 新版式的页只到了一部分：只删和它们重叠的旧页。b1 是第 0-2 行，只碰旧版式第一页（第 0-3 行）
+  assert.deepEqual(overlappedPages(existing, [b[0]]), [a[0].pageId]);
+  // b4 是第 9-10 行，只碰旧版式第三页（第 8-10 行）
+  assert.deepEqual(overlappedPages(existing, [b[3]]), [a[2].pageId]);
+  // b2 是第 3-5 行，碰旧版式第一页（第 3 行）和第二页（第 4-5 行）
+  assert.deepEqual(overlappedPages(existing, [b[1]]).sort(), [a[0].pageId, a[1].pageId].sort());
+  // 起始偏移相同、页底像素不同也算重叠：a[0] 和 b[0] 都从 0 开始
+  assert.equal(a[0].beginOffset, b[0].beginOffset);
+  assert.notEqual(a[0].pageId, b[0].pageId);
+  // 已有的页可以是数组
+  assert.deepEqual(overlappedPages(a, [b[0]]), [a[0].pageId]);
+});
+
+test('overlappedPages：新到页和已有页 id 相同时不删，内容有变化也一样', () => {
+  const a = paginate(REPAGE_LINES, LAYOUT_A, 1000);
+  const fewer = { ...a[1], glyphs: a[1].glyphs.slice(0, -1) }; // 同一页重新上报，少了最后一个字
+  assert.deepEqual(overlappedPages(new Map([[a[1].pageId, a[1]]]), [fewer]), []);
+  assert.deepEqual(overlappedPages(a, [fewer]), []);
+});
+
+test('overlappedPages：算不出范围的页不参与，既不删别的页，也不被删', () => {
+  const a = paginate(REPAGE_LINES, LAYOUT_A, 1000);
+  const b = paginate(REPAGE_LINES, LAYOUT_B, 800);
+  const empty = { pageId: 'Section1.xhtml-5-900', chapterId: 'Section1.xhtml', beginOffset: 5, glyphs: [], images: [] };
+  const noBegin = { pageId: 'Section1.xhtml-6-900', chapterId: 'Section1.xhtml', beginOffset: NaN, glyphs: [{ o: 10, l: 3 }], images: [] };
+  // 已有页里算不出范围的不会被删，即使新页盖住了它的 begin
+  assert.deepEqual(overlappedPages(new Map([empty, noBegin].map((p) => [p.pageId, p])), b), []);
+  // 新到页里算不出范围的不会删任何已有页
+  assert.deepEqual(overlappedPages(a, [empty, noBegin]), []);
+  // 输入不合法时不抛异常
+  assert.deepEqual(overlappedPages(null, null), []);
+  assert.deepEqual(overlappedPages(a, [null, {}, { pageId: '' }]), []);
+});
+
+test('overlappedPages：另一章的页不受影响，偏移只在同一章里有意义', () => {
+  const a2 = paginate(REPAGE_LINES, LAYOUT_A, 1000, 'Section2.xhtml');
+  const b1 = paginate(REPAGE_LINES, LAYOUT_B, 800, 'Section1.xhtml');
+  assert.deepEqual(overlappedPages(a2, b1), []);
+  // 同一份已有页里混着两章时，只删同一章的
+  const a1 = paginate(REPAGE_LINES, LAYOUT_A, 1000, 'Section1.xhtml');
+  const mixed = new Map([...a1, ...a2].map((p) => [p.pageId, p]));
+  assert.deepEqual(overlappedPages(mixed, b1).sort(), a1.map((p) => p.pageId).sort());
+});
+
+test('重新分页的端到端：旧版式的页删掉之后，分段结果和只给新版式时一样，段落 id 与分页无关', () => {
+  const a = paginate(REPAGE_LINES, LAYOUT_A, 1000);
+  const b = paginate(REPAGE_LINES, LAYOUT_B, 800);
+  const onlyA = segmentChapter(a);
+  const onlyB = segmentChapter(b);
+  const brief = (r) => r.paragraphs.map((p) => ({ id: p.id, start: p.start, end: p.end, text: p.text }));
+  assert.equal(onlyA.paragraphs.length, 3);
+  // 两套版式各自分出来的段落一样：段落 id 是章节加起始偏移，换版式后分析结果仍然对得上
+  assert.deepEqual(brief(onlyA), brief(onlyB));
+
+  // 新旧两套页混在一起：同一段文字被拼进去两次，总字数翻倍，分出来的段落也不对
+  const mixed = segmentChapter([...a, ...b]);
+  assert.equal(mixed.diagnostics.totalChars, onlyB.diagnostics.totalChars * 2);
+  assert.notDeepEqual(brief(mixed), brief(onlyB));
+
+  // 按 mergePages 的做法：先删重叠的旧页，再加新页
+  const existing = new Map(a.map((p) => [p.pageId, p]));
+  for (const id of overlappedPages(existing, b)) existing.delete(id);
+  for (const p of b) existing.set(p.pageId, p);
+  assert.equal(existing.size, b.length);
+  assert.deepEqual(segmentChapter([...existing.values()]), onlyB);
+
+  // 版式再变回旧的：旧版式的页重新到来，删掉新版式的页，结果回到只有旧版式
+  for (const id of overlappedPages(existing, a)) existing.delete(id);
+  for (const p of a) existing.set(p.pageId, p);
+  assert.deepEqual(segmentChapter([...existing.values()]), onlyA);
 });
