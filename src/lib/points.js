@@ -169,6 +169,8 @@ export function pointRef(ids, locOf, startOf) {
 //     它的作用是区分"这一章的段落但没有位置"和"根本不是这一章的 id"：前者换成"前文"，后者原样保留。
 //     有位置的 id 不用再查 isKnown，直接换成位置。
 // 只认 p 加数字、前后都不是字母或数字的 id（p84261 是另一个 id，不会被当成 p8426 的一部分，英文单词里的 p 也不算）。
+// 模型习惯在 id 两边加空格（"重复 p8426 的观点"）。换成页码时空格保留，页码是字母数字，和中文之间留空格好读；
+// 换成"前文"时去掉两边的空格，否则显示成"重复 前文 的观点"。
 export function reasonWithPages(reason, locOf, isKnown) {
   if (typeof reason !== 'string') return '';
   const locFn = typeof locOf === 'function' ? locOf : () => null;
@@ -176,10 +178,10 @@ export function reasonWithPages(reason, locOf, isKnown) {
   if (typeof isKnown === 'function') known = isKnown;
   else if (isKnown instanceof Set) known = (id) => isKnown.has(id);
   else if (Array.isArray(isKnown)) known = (id) => isKnown.includes(id);
-  return reason.replace(/(?<![A-Za-z0-9])p\d+(?![A-Za-z0-9])/g, (id) => {
+  return reason.replace(/( *)(?<![A-Za-z0-9])(p\d+)(?![A-Za-z0-9])( *)/g, (match, lead, id, trail) => {
     const text = formatLocation(locFn(id));
-    if (text) return text;
-    return known(id) ? '前文' : id;
+    if (text) return `${lead}${text}${trail}`;
+    return known(id) ? '前文' : match;
   });
 }
 

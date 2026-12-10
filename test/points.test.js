@@ -321,8 +321,12 @@ test('reasonWithPages：理由里这一章的段落 id 换成页码，有位置�
   assert.equal(reasonWithPages('p8426 已讲清楚，这里再举一例', locOf, known), 'p5-2 已讲清楚，这里再举一例');
   // 一条理由里有多个 id，各换各的；同一个 id 出现多次都换
   assert.equal(reasonWithPages('同 p8426、p9000，和 p8426 重复', locOf, known), '同 p5-2、p12-1，和 p5-2 重复');
-  // 这一章的段落但没有位置（段首没加载全、标题等）：前文
-  assert.equal(reasonWithPages('重复 p150 的内容', locOf, known), '重复 前文 的内容');
+  // 这一章的段落但没有位置（段首没加载全、标题等）：前文，两边的空格去掉
+  assert.equal(reasonWithPages('重复 p150 的内容', locOf, known), '重复前文的内容');
+  assert.equal(reasonWithPages('p150 已讲清楚', locOf, known), '前文已讲清楚');
+  assert.equal(reasonWithPages('重复p150的内容', locOf, known), '重复前文的内容');
+  // 有位置的和不是这一章的，空格原样保留
+  assert.equal(reasonWithPages('同 p150、p8426 重复', locOf, known), '同前文、p5-2 重复');
   // 不是这一章的 id（模型编出来的、别的章的）：原样保留
   assert.equal(reasonWithPages('重复 p7777 的内容', locOf, known), '重复 p7777 的内容');
   // 没有 id、只是过渡：原样返回
@@ -333,7 +337,7 @@ test('reasonWithPages：理由里这一章的段落 id 换成页码，有位置�
 test('reasonWithPages：只认完整的 id，p84261 不会被当成 p8426 的一部分，英文单词里的 p 不算；有位置的 id 不用查 isKnown', () => {
   const locOf = (id) => (id === 'p8426' ? { page: 5, para: 2 } : null);
   assert.equal(reasonWithPages('见 p84261 和 p842', locOf, new Set(['p8426'])), '见 p84261 和 p842');
-  assert.equal(reasonWithPages('见 p84261 和 p842', locOf, new Set(['p84261', 'p842'])), '见 前文 和 前文');
+  assert.equal(reasonWithPages('见 p84261 和 p842', locOf, new Set(['p84261', 'p842'])), '见前文和前文');
   assert.equal(reasonWithPages('step5 app8426 up8426 p8426a', locOf, () => true), 'step5 app8426 up8426 p8426a');
   assert.equal(reasonWithPages('p8426。', locOf), 'p5-2。');
   assert.equal(reasonWithPages('（p8426）', locOf), '（p5-2）');
@@ -343,17 +347,17 @@ test('reasonWithPages：只认完整的 id，p84261 不会被当成 p8426 的一
 
 test('reasonWithPages：isKnown 可以是函数、Set 或数组，不传时没有位置的 id 原样保留；locOf 不是函数时当作都没有位置；理由不是字符串返回空字符串，不修改输入', () => {
   const locOf = () => null;
-  assert.equal(reasonWithPages('重复 p1', locOf, (id) => id === 'p1'), '重复 前文');
-  assert.equal(reasonWithPages('重复 p1', locOf, new Set(['p1'])), '重复 前文');
-  assert.equal(reasonWithPages('重复 p1', locOf, ['p1']), '重复 前文');
+  assert.equal(reasonWithPages('重复 p1', locOf, (id) => id === 'p1'), '重复前文');
+  assert.equal(reasonWithPages('重复 p1', locOf, new Set(['p1'])), '重复前文');
+  assert.equal(reasonWithPages('重复 p1', locOf, ['p1']), '重复前文');
   assert.equal(reasonWithPages('重复 p1', locOf), '重复 p1');
   assert.equal(reasonWithPages('重复 p1', locOf, 'p1'), '重复 p1');
-  assert.equal(reasonWithPages('重复 p1', undefined, ['p1']), '重复 前文');
+  assert.equal(reasonWithPages('重复 p1', undefined, ['p1']), '重复前文');
   assert.equal(reasonWithPages('重复 p1', null, null), '重复 p1');
   for (const bad of [undefined, null, 5, {}, ['p1']]) assert.equal(reasonWithPages(bad, locOf, ['p1']), '');
   // 字符串不可变，换算只返回新字符串；locOf 返回无效位置（缺页码）时按没有位置处理
   const text = '重复 p1';
-  assert.equal(reasonWithPages(text, () => ({ page: 3 }), ['p1']), '重复 前文');
+  assert.equal(reasonWithPages(text, () => ({ page: 3 }), ['p1']), '重复前文');
   assert.equal(text, '重复 p1');
 });
 
