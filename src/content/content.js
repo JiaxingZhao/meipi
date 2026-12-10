@@ -1,10 +1,14 @@
 // 内容脚本（classic script，不是 module，所以整个文件包在 IIFE 里）。
 // 职责：读阅读页 DOM、把页数据上报给侧边栏、按分析结果在正文上画高亮、导出样本。
 // 不修改任何 text 节点，也不调用页面接口。
+// 阅读器的全书页码表也不是本文件读的：它来自 static-pages.js（跑在页面主环境，读阅读器自己已经拿到的表），
+// 通过 window.postMessage 交给本文件，再转给侧边栏。
 //
 // 本文件不能 import src/lib/config.js，下面的常量是 config.js 里同名定义的副本：
 //   PREFIX / SETTINGS_KEY / RESULT_PREFIX、MSG、PAGE_ID_RE、HIGHLIGHT
 // 改动 config.js 里的这些值时，必须同步修改这里。
+// 另外 STATIC_PAGES_SOURCE、STATIC_PAGES_REQUEST 是 static-pages.js 里同名常量的副本，
+// STATIC_PAGES_MAX 是 points.js 里页码表项数上限的副本，改动时也要同步，测试里有对照。
 // 划线的颜色、线型、线宽和几何参数不在这里：它们全部来自 line-style.js 的 globalThis.DraLineStyle
 // （manifest 里排在本文件前面），config.js 里没有副本。
 // 结果里的 spans 只是模型给出的候选划线句，画哪些由 mark-select.js 的 globalThis.DraMarkSelect 按设置里的
@@ -21,6 +25,7 @@
     SNAPSHOT: 'dra:snapshot',
     EXPORT: 'dra:export',
     PING: 'dra:ping',
+    STATIC_PAGES: 'dra:static-pages',
   };
   const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
   // 正文上只分两档：每段的关键句（结果里的 spans 经过 mark-select.js 按比例选出的那些）画下划线；可跳过的段落变淡。
@@ -40,6 +45,9 @@
   const DEBOUNCE_MS = 250; // 防抖间隔
   const VISIBLE_RATIO = 0.3; // 页块与视口的交集面积超过页块面积的这个比例，算当前可见
   const LINE_TOLERANCE = 2; // 画高亮时，y 差不超过它算同一行
+  const STATIC_PAGES_SOURCE = 'dra-static-pages'; // static-pages.js 发来的消息的 source
+  const STATIC_PAGES_REQUEST = 'dra-static-pages-request'; // 向 static-pages.js 要一次表
+  const STATIC_PAGES_MAX = 20000; // 页码表最多这么多项，超过的消息丢掉
 
   // 已发送的页块 id。只关心新出现的 id，所以 Relingo 等插件对页块的改动不会造成重复上报。
   let sent = new Set();
@@ -47,6 +55,10 @@
   let lastVisibleKey = null;
   let timer = null;
   let observer = null;
+  // 最近一次收到的阅读器页码表，以及收到时所在的书（换了书就不再给出，见 currentStaticPages）。
+  let staticPages = null;
+  let staticPagesJson = '';
+  let staticPagesBookKey = null;
 
   // 划线配色方案的样式来源。没有它时（manifest 顺序不对）不画线，其余功能照常。
   const LS = globalThis.DraLineStyle;
@@ -196,6 +208,35 @@
       chapterId: vis.length ? vis[0].m[1] : null,
       visiblePageIds: vis.map((b) => b.el.id),
     };
+  }
+
+  // ---------- 阅读器的全书页码表 ----------
+
+  // 接收 static-pages.js 发来的页码表：记下最新的，和上一份不同时转给侧边栏。
+  // 页面自己的脚本也能伪造这条消息，但它只会影响侧边栏显示的页码，而且侧边栏会再校验，所以可以接受。
+  function onWindowMessage(event) {
+    if (event.source !== window || event.origin !== location.origin) return;
+    const data = event.data;
+    if (!data || data.source !== STATIC_PAGES_SOURCE) return;
+    const pages = data.pages;
+    if (!Array.isArray(pages) || pages.length > STATIC_PAGES_MAX) return;
+    let json;
+    try {
+      json = JSON.stringify(pages);
+    } catch (err) {
+      return;
+    }
+    const book = getBook();
+    if (staticPages && book.key === staticPagesBookKey && pages.length === staticPages.length && json === staticPagesJson) return;
+    staticPages = pages;
+    staticPagesJson = json;
+    staticPagesBookKey = book.key;
+    send({ type: MSG.STATIC_PAGES, book, pages });
+  }
+
+  // 最近一次收到的页码表。换了一本书之后旧书的表不能再给出，没有表时返回 null。
+  function currentStaticPages() {
+    return staticPages && staticPagesBookKey === getBook().key ? staticPages : null;
   }
 
   function reportPosition(book, blocks) {
@@ -554,7 +595,7 @@
       const page = extractPage(b.el);
       if (page) pages.push(page);
     }
-    return { book: getBook(), pages, position: positionOf(blocks) };
+    return { book: getBook(), pages, position: positionOf(blocks), staticPages: currentStaticPages() };
   }
 
   function exportSample() {
@@ -632,6 +673,10 @@
   function init() {
     chrome.runtime.onMessage.addListener(onMessage);
     chrome.storage.onChanged.addListener(onStorageChanged);
+    // 页码表：先挂监听，再向主环境的 static-pages.js 要一次。两个脚本加载的先后不定，
+    // 这样不管谁先加载，都不会漏掉表。
+    window.addEventListener('message', onWindowMessage);
+    window.postMessage({ source: STATIC_PAGES_REQUEST }, location.origin);
     Promise.resolve(chrome.storage.local.get(SETTINGS_KEY))
       .then((obj) => {
         applySettings(obj && obj[SETTINGS_KEY]);

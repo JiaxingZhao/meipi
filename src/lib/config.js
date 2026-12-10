@@ -55,9 +55,10 @@ export function resultKey(bookKey, chapterId) {
 export const MSG = {
   PAGES: 'dra:pages', // 内容脚本 -> 侧边栏：{ type, book, pages }
   POSITION: 'dra:position', // 内容脚本 -> 侧边栏：{ type, book, chapterId, visiblePageIds }
-  SNAPSHOT: 'dra:snapshot', // 侧边栏 -> 内容脚本，返回 { book, pages, position }
+  SNAPSHOT: 'dra:snapshot', // 侧边栏 -> 内容脚本，返回 { book, pages, position, staticPages }，staticPages 没有时为 null
   EXPORT: 'dra:export', // 侧边栏 -> 内容脚本，触发样本下载
   PING: 'dra:ping', // 侧边栏 -> 内容脚本，返回 { ok: true }
+  STATIC_PAGES: 'dra:static-pages', // 内容脚本 -> 侧边栏：{ type, book, pages }，pages 是阅读器的全书页码表（侧边栏要再校验）
 };
 
 // 页块 id 的格式：<章节id>-<起始偏移>-<页底像素>

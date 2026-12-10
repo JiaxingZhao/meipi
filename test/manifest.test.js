@@ -19,6 +19,20 @@ test('content_scripts 的顺序：line-style、mark-select、pace-core、legend�
   for (const f of [...scripts, ...manifest.content_scripts[0].css]) assert.ok(existsSync(new URL(f, ROOT)), f);
 });
 
+test('第二项内容脚本只含 static-pages.js，跑在页面主环境；它不在第一项里，第一项不在主环境运行', () => {
+  assert.equal(manifest.content_scripts.length, 2);
+  const [isolated, main] = manifest.content_scripts;
+  assert.deepEqual(main.js, ['src/content/static-pages.js']);
+  assert.equal(main.world, 'MAIN');
+  assert.deepEqual(main.matches, isolated.matches);
+  assert.equal(main.run_at, 'document_idle');
+  assert.equal(main.css, undefined);
+  assert.ok(existsSync(new URL(main.js[0], ROOT)));
+  assert.ok(!scripts.includes('src/content/static-pages.js'));
+  // 第一项在隔离环境运行（不写 world，或写 ISOLATED），读不到页面元素上的 __vue__
+  assert.ok(isolated.world === undefined || isolated.world === 'ISOLATED');
+});
+
 test('每个内容脚本用到的全局对象，提供它的脚本都排在它前面', () => {
   const provider = {
     DraLineStyle: 'src/content/line-style.js',

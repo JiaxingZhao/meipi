@@ -28,6 +28,12 @@
       ],
       "css": ["src/content/content.css"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://*.dedao.cn/*"],
+      "js": ["src/content/static-pages.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
     }
   ]
 }
