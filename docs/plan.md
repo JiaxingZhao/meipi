@@ -1140,7 +1140,7 @@ PROMPT_VERSION 保持 8：v0.12 的版本 8 还没有在用户的浏览器里用
 - config.js：LABELS 新增 exercise（练习题，色块 #26a69a），现在是七类。LIMITS 新增 checklistPoints（8）。
 - validate.js：label 为 exercise 时和 heading 一样，skippable 强制为 false，reason 置空，marks 为空数组，summary 照常。
 - skippable 缺失（或不是布尔值、不是 "true"/"false" 字符串）时一律按 false，不再按 label 给 filler 和 repeat 补 true：误标可跳过的代价（读者直接跳过）比漏标大，和提示词里"拿不准填 false"一致。附带的变化：filler、repeat 缺失 skippable 时，它们的 marks 现在会照常保留。
-- 要点排除练习题：validateBatch 增加最后一个可选参数（前面批次里 label 为 exercise 的段落 id），函数内部再并上本批结果里的练习题。模型给的 ids 过滤后不为空时去掉其中的练习题，去掉后为空的整条要点丢弃；过滤后为空（旧格式字符串、id 全不合法）时，原来记到本批第一个段落，现在改成本批第一个不是练习题的段落，本批全是练习题就丢弃。没有本批段落（expectedIds 为空）时没有兜底的 id，ids 为空，要点仍然保留（这是原来的行为，实际调用时本批至少有一段）。
+- 要点排除练习题：validateBatch 增加最后一个可选参数（前面批次里 label 为 exercise 的段落 id），函数内部再并上本批结果里的练习题。模型给的 ids 过滤后不为空时去掉其中的练习题，去掉后为空的整条要点丢弃；过滤后为空（旧格式字符串、id 全不合法）时，原来记到本批第一个段落，现在改成本批第一个有有效结果、不是小标题也不是练习题的段落，没有这样的段落（全是练习题、小标题或校验失败）就丢弃。不挂到小标题上：一批是 [小标题"练习"，练习题……] 时，没有出处的要点多半出自练习题；不挂到校验失败的段落上：它重试时可能被标成练习题，已经合并的要点不会回头清理（终审指出）。没有本批段落（expectedIds 为空）时没有兜底的 id，ids 为空，要点仍然保留（这是原来的行为，实际调用时本批至少有一段）。
 - 清单：validateChecklist 增加可选的 exerciseIds，paragraphIds 按已知 id 过滤后不为空时去掉练习题，去掉后为空的整条丢弃；模型本来就没给出有效 id 的条目照旧保留（原来的行为）。最多保留 8 条，丢弃的无效项不占名额，写法参照 validateMerge。
 - 划线预算的分母：mark-select.js 不再只排除 heading，改成排除 heading 和 exercise，measureSpans 的正文总量同样。练习题没有划线候选，计入分母会让同批其他段落的划线超出设定比例。summarizeResults 的 chars 同理，练习题仍计入 analyzed 和 byLabel，调试信息里能看到"练习题 N"。
 - 不选重点句：applySectionTops 不收 label 为 exercise 的段落（和 heading 一样），模型选在练习题上的重点句一律忽略。sections.js 不改：练习题是正文段落，仍属于小节，不是小节边界；paragraphLocations 也不改：练习题仍占页内段号。

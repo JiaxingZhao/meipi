@@ -170,8 +170,10 @@ function withoutExercises(ids, exerciseIds) {
 //   keyPoints：[{ point, ids }]。point 为空的丢弃，超过 LIMITS.keyPoint 的截断；
 //     ids 只保留本批 expectedIds 或 knownIds 里的，去重。练习题的题目、答案、评分说明不是书里的要点：
 //       过滤后不为空时，去掉其中练习题段落的 id，去掉后为空的整条丢弃（它只出自练习题）；
-//       过滤后为空（包括旧格式的字符串）时，ids 设为本批第一个不是练习题的段落的 id，否则这条要点在任何范围里都匹配不上，
-//       等于丢了；本批有段落但全是练习题时没有这样的段落，整条丢弃。
+//       过滤后为空（包括旧格式的字符串）时，ids 设为本批第一个有有效结果、而且不是小标题也不是练习题的段落的 id，
+//       否则这条要点在任何范围里都匹配不上，等于丢了；本批有段落但没有这样的段落（全是练习题、小标题或校验失败）时，整条丢弃。
+//       不挂到小标题上：一批是 [小标题"练习"，练习题……] 时，没有出处的要点多半出自练习题；
+//       也不挂到校验失败的段落上：它没有结果，重试时可能被标成练习题，已经合并的要点不会回头清理。
 //       没有本批段落（expectedIds 为空）时没有兜底的 id，ids 为空，这条仍然保留。
 //   sectionTop：[{ section, id, n }]，见 validateSectionTop。缺失或结构不对时是空数组。
 export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = [], sections = [], priorExerciseIds = []) {
@@ -218,8 +220,10 @@ export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []
     // 练习题段落：前面批次的，加上本批结果里 label 为 exercise 的
     const exerciseIds = toIdSet(priorExerciseIds);
     for (const [id, r] of Object.entries(results)) if (r.label === 'exercise') exerciseIds.add(id);
-    // 兜底的段落：本批第一个不是练习题的段落。本批有段落但全是练习题时没有，这时要点丢弃
-    const fallbackId = expected.find((id) => !exerciseIds.has(id));
+    // 兜底的段落：本批第一个有有效结果、不是小标题也不是练习题的段落。本批有段落但没有这样的段落时，要点丢弃
+    const fallbackId = expected.find(
+      (id) => Object.hasOwn(results, id) && results[id].label !== 'heading' && !exerciseIds.has(id),
+    );
     const hasBatch = expected.length > 0;
     for (const k of value.keyPoints) {
       const isObject = k && typeof k === 'object' && !Array.isArray(k);

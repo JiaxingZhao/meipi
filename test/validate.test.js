@@ -627,8 +627,10 @@ test('validateBatch：返回里带 sectionTop，按第五个参数列出的小�
 
 // ---------- keyPoints 的 ids ----------
 
+// 本批每个段落都有有效结果（label 为 evidence），只看 keyPoints 的校验
 function pointsOf(keyPoints, expected, known) {
-  return validateBatch({ paragraphs: [], keyPoints }, expected, {}, known).keyPoints;
+  const paragraphs = Array.from(expected || []).map((id) => item(id));
+  return validateBatch({ paragraphs, keyPoints }, expected, {}, known).keyPoints;
 }
 
 test('validateBatch：keyPoints 的 ids 只保留本批的 id 和 knownIds 里的，去重，保持先后', () => {
@@ -731,6 +733,32 @@ test('validateBatch：要点的 ids 过滤后为空时，记到本批第一个�
   // 本批全是练习题：没有可兜底的段落，这几条要点丢弃；ids 有效但只出自练习题的也丢弃
   const allExercise = { labels: { p1: 'exercise', p2: 'exercise', p3: 'exercise', p4: 'exercise' } };
   assert.deepEqual(exerciseBatch([{ point: '甲' }, { point: '乙', ids: ['p9'] }, '丙', { point: '丁', ids: ['p1'] }], allExercise), []);
+});
+
+test('validateBatch：要点兜底不挂到小标题和校验失败的段落上，没有可挂的段落时丢弃', () => {
+  // 本批是 [小标题"练习", 练习题, 练习题, 正文]：没有出处的要点挂到第一个正文 p4，不挂到小标题 p1
+  assert.deepEqual(exerciseBatch([{ point: '没有 ids' }], { labels: { p1: 'heading', p2: 'exercise', p3: 'exercise' } }), [
+    { point: '没有 ids', ids: ['p4'] },
+  ]);
+  // 本批是 [小标题, 练习题, 练习题, 练习题]：没有可挂的段落，丢弃
+  assert.deepEqual(
+    exerciseBatch([{ point: '没有 ids' }, '旧格式的字符串'], { labels: { p1: 'heading', p2: 'exercise', p3: 'exercise', p4: 'exercise' } }),
+    [],
+  );
+  // 第一个段落校验失败（label 非法，没有结果）：跳过它，挂到下一个有结果的正文段落
+  const expected = ['p1', 'p2'];
+  const v = validateBatch(
+    { paragraphs: [item('p1', { label: 'bogus' }), item('p2')], keyPoints: [{ point: '没有 ids' }] },
+    expected,
+    {},
+    [],
+  );
+  assert.deepEqual(v.missing, ['p1']);
+  assert.deepEqual(v.keyPoints, [{ point: '没有 ids', ids: ['p2'] }]);
+  // 本批段落全部校验失败：没有可挂的段落，丢弃（这样的批次在 analyzer 里整批记失败，不会合并要点）
+  assert.deepEqual(validateBatch({ paragraphs: [], keyPoints: [{ point: '甲' }] }, ['p1'], {}, []).keyPoints, []);
+  // 有出处的要点不受影响：ids 指向小标题时照旧保留（只排除练习题）
+  assert.deepEqual(exerciseBatch([{ point: '甲', ids: ['p1'] }], { labels: { p1: 'heading' } }), [{ point: '甲', ids: ['p1'] }]);
 });
 
 test('validateBatch：前面批次的练习题 id（第六个参数，数组或 Set）也被排除，本批和前面批次的练习题合在一起算', () => {
