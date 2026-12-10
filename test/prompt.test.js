@@ -420,7 +420,7 @@ test('SYSTEM_PROMPT 说明 exercise：思考题、测试题、自测题，题干
     '练习题，包括思考题、测试题、自测题',
     '题干、每个选项、答案、解析，以及练习后面的评分说明，都标 exercise',
     '选项单独成段、只有几个字时（如"2.A和B"）也标 exercise',
-    '正文里作者自问自答的设问不是练习题，按正文判断',
+    '正文里作者自问自答的设问、用来讲解的例题（如"例 1……解：……"）不是练习题，按正文判断',
   ]) {
     assert.ok(line.includes(word), word);
   }
@@ -430,7 +430,10 @@ test('SYSTEM_PROMPT 说明 skippable 的标准：读者不读不会少知道什�
   const lines = SYSTEM_PROMPT.split('\n');
   const i = lines.findIndex((l) => l.startsWith('- skippable：'));
   assert.ok(i >= 0);
-  assert.ok(lines[i].includes('读者不读这一段，不会少知道什么，也不影响看懂后面的内容，填 true；否则填 false'));
+  assert.ok(lines[i].includes('读者不读这一段，不会少知道什么，也不影响看懂后面的内容，填 true；否则填 false。拿不准时填 false。'));
+  // 两条通用规则放在两张清单前面，免得和"可以填 true"的清单项同一缩进、被读成可以填 true 的两类
+  assert.ok(lines[i + 1].startsWith('  连在一起的一组条目（列表的各项、几个步骤）要一起判断'));
+  assert.equal(lines[i + 2], '  下面的段落填 false：');
   const block = lines.slice(i, lines.findIndex((l) => l.startsWith('- reason：'))).join('\n');
   for (const word of [
     '下面的段落填 false：',
