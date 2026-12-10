@@ -768,7 +768,7 @@ v0.4 只看 `document.visibilityState`，切标签页和最小化已经会暂停
   - 现有的 `setPanelBehavior` 逻辑不动。
 - "给定标签页所在窗口、焦点窗口 id 和 idle 状态，算出消息"是纯函数 `attentionMessage`，放在 `src/lib/attention.js`（ES module，不碰 chrome），background.js import，node 测试直接测。内容脚本不能 import，pace.js 里有两个消息类型字符串的副本，测试对照检查。
 - pace.js 的 `chrome.runtime.onMessage` 监听只处理 `type` 为 `dra:attention` 的消息：`sender.id` 必须等于 `chrome.runtime.id`，`focused` 和 `locked` 必须是布尔值，否则忽略。其他消息不处理、不调用 `sendResponse`、返回 false，不影响 content.js 自己的消息处理。
-- 询问的回复比后台推来的状态晚到时，回复是旧的，丢弃。问不到（报错、没回复、格式不对）时保持默认值：`focused = true`、`locked = false`，这样插件出问题时行为和 v0.6 一样。
+- 询问的回复比后台推来的状态晚到时，回复是旧的，丢弃。问不到（报错、没回复、格式不对）时保持默认值：`focused = true`、`locked = false`，这样插件出问题时行为和以前一样（只看页面可见）。
 
 ### 14.3 休眠
 
@@ -796,7 +796,9 @@ v0.4 只看 `document.visibilityState`，切标签页和最小化已经会暂停
 
 ### 14.6 要在浏览器里验证的点
 
-- 切到别的应用、锁屏、合盖后，阅读页的 Console 里应该看到暂停和恢复的日志，休眠后看到"检测到休眠"。
+- 切到别的应用、锁屏、合盖后，阅读页的 Console 里应该看到一行暂停和一行恢复的日志；合盖较长时间后可能还有"检测到休眠"。暂停原因的文字取决于哪个事件先到：锁屏时浏览器可能先把页面判成不可见，再收到 `locked`，所以可能写"页面不可见"而不是"屏幕已锁定"；合盖也可能只看到锁屏的暂停和恢复，没有"检测到休眠"。
+- 只关闭显示器、没有锁屏也没有休眠时不会暂停（只有 `locked` 算暂停）；这种情况靠每屏 600 秒的上限，不让特别长的一屏进入速度样本。
+- background.js 现在有 `chrome.runtime.onMessage` 监听，内容脚本发给侧边栏的位置和页数据也会唤醒 service worker；这些消息没有人回复时，发送方看到的错误文字不同，发送方都已经忽略错误。
 - `windows.onFocusChanged` 在有的平台上，切换 Chrome 窗口时会先给一次 `WINDOW_ID_NONE` 再给新窗口 id，日志里会出现一对很短的暂停和恢复，不影响统计。
 - 分离出来的 DevTools 是单独的窗口：点进去时阅读页所在的窗口失去焦点，计时暂停。需要在 Console 里看日志时，把 DevTools 停靠在阅读页所在的窗口里。
 - 合盖时的 `locked` 事件有可能醒来才到，这种情况靠休眠检查兜底。
