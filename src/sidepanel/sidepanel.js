@@ -83,6 +83,7 @@ const state = {
     scrollToVisible: false,
     checklistBusy: false,
     checklistError: '',
+    scopeOverride: null, // 手动生成清单后临时切到"本章"，不改设置里记住的范围；点范围按钮时清掉
     exportMsg: '',
     exportErr: false,
   },
@@ -798,8 +799,9 @@ function paragraphsView(ch) {
   return [toolbar, ...cards];
 }
 
-// 要点页的范围。设置里没有或未知的值按默认处理。
+// 要点页的范围。手动生成清单后的临时范围优先；设置里没有或未知的值按默认处理。
 function currentPointsScope() {
+  if (POINTS_SCOPE_IDS.includes(state.ui.scopeOverride)) return state.ui.scopeOverride;
   const v = state.settings.pointsScope;
   return POINTS_SCOPE_IDS.includes(v) ? v : DEFAULT_SETTINGS.pointsScope;
 }
@@ -814,8 +816,10 @@ function scopeSwitch(scope) {
         class: id === scope ? 'active' : null,
         text: POINTS_SCOPES[id].name,
         onclick: () => {
-          if (id === scope) return;
-          saveSettings({ pointsScope: id }).catch((e) => console.error('[dra] 保存设置出错', e));
+          state.ui.scopeOverride = null;
+          if (state.settings.pointsScope !== id) {
+            saveSettings({ pointsScope: id }).catch((e) => console.error('[dra] 保存设置出错', e));
+          }
           renderPanel(true); // saveSettings 同步改了内存里的设置，直接重画
         },
       }),
@@ -1204,9 +1208,9 @@ async function onChecklist() {
     const covered = seenPointsOf(session, seg, entry).map((k) => k.point);
     const r = await analyzer.generateChecklist(ch, seg.paragraphs, { chapterEnd: false, covered });
     if (r.ok) {
-      // 清单只在"本章"范围里显示，切过去，免得生成完却看不到
+      // 清单只在"本章"范围里显示，临时切过去，免得生成完却看不到；不改设置里记住的范围
       state.ui.tab = 'points';
-      saveSettings({ pointsScope: 'chapter' }).catch((e) => console.error('[dra] 保存设置出错', e));
+      state.ui.scopeOverride = 'chapter';
     } else {
       state.ui.checklistError = r.error;
     }
