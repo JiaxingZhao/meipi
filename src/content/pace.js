@@ -5,6 +5,12 @@
 // （可见页和书 key 的判定只有 content.js 那一份，这里不再自己算）；计算在 pace-core.js 的 DraPace 里。
 // 本文件只管 DOM 和存储，不调用任何接口，不依赖侧边栏是否打开。
 //
+// 计时条件：页面可见（document.visibilityState）、阅读页所在的 Chrome 窗口是焦点窗口、屏幕没有锁定，三者同时成立才计时。
+// 后两个只有后台脚本（background.js）能知道：它监听窗口焦点和锁屏事件，发 dra:attention 消息过来；
+// 刚加载时本文件发 dra:attention? 问一次。问不到时 focused 为 true、locked 为 false，行为和没有这个功能时一样。
+// 电脑休眠时页面里的定时器也停了，没有事件可以收；所以计时期间每 5 秒记一次心跳，发现两次心跳隔了很久，
+// 就把中间那段从计时里扣掉（让追踪器回溯到上一次心跳暂停，再从现在恢复）。
+//
 // 位置不走 document 上的 DOM 事件：document 和页面主世界共享，页面自己的脚本也能派发同名事件，
 // 伪造 bookKey 往存储里写任意 key，污染统计。内容脚本的 globalThis 在隔离世界里，页面脚本访问不到。
 //
@@ -35,6 +41,11 @@
   const DEBOUNCE_MS = 200; // DOM 变动后重新显示的去抖间隔
   const SAVE_INTERVAL_MS = 5000; // 两次写存储的最短间隔
   const SETTLE_MS = 350; // 翻页后再重新定位一次图例的延迟，等翻页动画结束
+  const HEARTBEAT_MS = 5000; // 计时期间的心跳间隔
+  const SLEEP_GAP_MS = 30000; // 两次心跳隔了超过这么久，判定电脑休眠过。这两个常量不放进 pace-core.js 的 PACE（config.js 里有 PACE 的副本）
+  // 下面两个是 src/lib/attention.js 里同名常量的副本（内容脚本不能 import），改动那边时必须同步修改这里
+  const ATTENTION_MSG = 'dra:attention'; // 后台推来的消息：{ type, focused, locked }
+  const ATTENTION_QUERY = 'dra:attention?'; // 刚加载时问后台要一次当前状态
 
   let bookKey = null; // 当前书
   let tracker = null; // 当前书的追踪器；这本书的存储记录还没读回来之前为 null
@@ -42,7 +53,14 @@
   let pendingIds = null; // 记录还在读取时收到的最新一次可见页
   let lastIds = null; // 最近一次交给追踪器的可见页
   let lastPct = null; // 最近一次交给追踪器的百分比
-  let hidden = document.visibilityState !== 'visible';
+  // 计时条件的三个来源。focused 和 locked 在收到后台的消息之前用默认值：有焦点、没锁屏。
+  let visible = document.visibilityState === 'visible';
+  let focused = true;
+  let locked = false;
+  let active = visible; // 当前是不是在计时：visible && focused && !locked，只在 refreshActive 里更新
+  let attentionPushed = false; // 收到过后台推来的状态；之后迟到的询问回复是过期的，不再采用
+  let lastBeat = Date.now(); // 最近一次确认页面在正常运行的时间
+  let beatTimer = null;
   let host = null; // 缓存的宿主元素（含"当前阅读至37%"的那个元素）
   let span = null; // 我们自己的 span.dra-pace
   let missingLogged = false;
@@ -297,7 +315,7 @@
     load(key).then((saved) => {
       if (stopped || seq !== loadSeq) return; // 读取期间又换书了，这份结果已经过期
       tracker = core.createPaceTracker({ now: Date.now, saved });
-      tracker.setHidden(hidden);
+      tracker.setHidden(!active);
       lastSaveAt = Date.now(); // 刚读回来的数据不用马上写回去
       if (pendingIds) {
         const ids = pendingIds;
@@ -318,6 +336,7 @@
       stop();
       return;
     }
+    checkGap(); // 翻页会让追踪器按现在的时间结算上一屏，先把休眠的那段扣掉
     if (key !== bookKey) switchBook(key);
     visibleIds = ids.slice();
     // 翻页有动画时，这一刻页块可能还在移动，过一会儿再定位一次
@@ -337,9 +356,116 @@
 
   const sink = { onPosition };
 
+  // ---------- 计时条件 ----------
+
+  function isActive() {
+    return visible && focused && !locked;
+  }
+
+  // 暂停的原因，写日志用。
+  function pauseReasons() {
+    const reasons = [];
+    if (!visible) reasons.push('页面不可见');
+    if (!focused) reasons.push('窗口失去焦点');
+    if (locked) reasons.push('屏幕已锁定');
+    return reasons.join('、');
+  }
+
+  // 计时中且距离上次确认页面正常运行已经超过 SLEEP_GAP_MS：电脑休眠过。
+  // 先让追踪器在上次的时间点暂停，再从现在恢复，中间那段不计。
+  // 没有休眠时只是把 lastBeat 更新到现在。
+  // 休眠结束后，到达这里的第一个事件可能是心跳，也可能是翻页、可见性变化、后台的锁屏或焦点消息，
+  // 这些事件处理前都要先调用它：否则追踪器会按现在的时间暂停或结算，把休眠的那段算进去，之后心跳停了也就查不出来。
+  function checkGap() {
+    if (!active) return;
+    const now = Date.now();
+    const gap = now - lastBeat;
+    if (gap > SLEEP_GAP_MS) {
+      console.info(`[dra] 检测到休眠 ${Math.round(gap / 1000)} 秒，这段不计`);
+      if (tracker) {
+        tracker.setHidden(true, lastBeat);
+        tracker.setHidden(false, now);
+      }
+    }
+    lastBeat = now;
+  }
+
+  function onBeat() {
+    if (stopped) return;
+    if (!alive()) {
+      stop(); // 扩展被重新加载后，旧脚本的定时器还会继续跑
+      return;
+    }
+    checkGap();
+  }
+
+  function startBeat() {
+    if (beatTimer === null) beatTimer = setInterval(onBeat, HEARTBEAT_MS);
+  }
+
+  function stopBeat() {
+    if (beatTimer !== null) {
+      clearInterval(beatTimer);
+      beatTimer = null;
+    }
+  }
+
+  // 重新汇总三个来源。计时状态真的变了才处理：通知追踪器、起停心跳、打一行日志。
+  // 变成计时状态时把 lastBeat 重置到现在：暂停期间心跳停了，不重置的话恢复后的第一次检查会把暂停的那段误判成休眠。
+  function refreshActive() {
+    const next = isActive();
+    if (next === active) return;
+    active = next;
+    if (active) {
+      lastBeat = Date.now();
+      startBeat();
+      console.info('[dra] 计时恢复');
+    } else {
+      stopBeat();
+      console.info(`[dra] 计时暂停：${pauseReasons()}`);
+    }
+    if (tracker) tracker.setHidden(!active);
+  }
+
+  function setAttention(nextFocused, nextLocked) {
+    checkGap(); // 先扣掉可能的休眠，再按新状态暂停
+    focused = nextFocused;
+    locked = nextLocked;
+    refreshActive();
+  }
+
   function onVisibility() {
-    hidden = document.visibilityState !== 'visible';
-    if (tracker) tracker.setHidden(hidden);
+    if (stopped) return;
+    checkGap();
+    visible = document.visibilityState === 'visible';
+    refreshActive();
+  }
+
+  // 后台推来的状态。参数不可信：只认本扩展发的消息，focused 和 locked 必须是布尔值。
+  // 其他类型的消息一律不处理、不回复、返回 false，不能影响 content.js 自己的消息处理。
+  function onAttention(msg, sender) {
+    if (stopped || !msg || msg.type !== ATTENTION_MSG) return false;
+    if (!alive() || !sender || sender.id !== chrome.runtime.id) return false;
+    if (typeof msg.focused !== 'boolean' || typeof msg.locked !== 'boolean') return false;
+    attentionPushed = true;
+    setAttention(msg.focused, msg.locked);
+    return false;
+  }
+
+  // 刚加载时问后台要一次当前状态。问不到（报错、没回复、格式不对）就保持默认值；
+  // 询问期间后台已经推来状态的话，回复是旧的，丢掉。
+  function askAttention() {
+    try {
+      Promise.resolve(chrome.runtime.sendMessage({ type: ATTENTION_QUERY }))
+        .then((reply) => {
+          if (stopped || attentionPushed || !reply || reply.type !== ATTENTION_MSG) return;
+          if (typeof reply.focused !== 'boolean' || typeof reply.locked !== 'boolean') return;
+          setAttention(reply.focused, reply.locked);
+        })
+        .catch(() => {});
+    } catch (e) {
+      // 扩展被重新加载后会同步抛出 Extension context invalidated，忽略
+    }
   }
 
   function onPageHide() {
@@ -371,6 +497,7 @@
     if (settleTimer !== null) clearTimeout(settleTimer);
     layoutRaf = null;
     settleTimer = null;
+    stopBeat();
     if (globalThis.DraPaceSink === sink) delete globalThis.DraPaceSink;
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('pagehide', onPageHide);
@@ -380,6 +507,11 @@
       chrome.storage.onChanged.removeListener(onStorageChanged);
     } catch (e) {
       // 扩展被重新加载后 chrome.storage 可能已经不可用，忽略
+    }
+    try {
+      chrome.runtime.onMessage.removeListener(onAttention);
+    } catch (e) {
+      // 同上，chrome.runtime 可能已经不可用，忽略
     }
     removeSpan(); // 扩展被重新加载或卸载后，旧脚本留下的文字不会再更新，撤掉它
     if (legend) legend.remove(); // 图例同理
@@ -392,6 +524,12 @@
     // scroll 要用 capture：阅读器的滚动容器不一定是 window，scroll 事件不冒泡，只有捕获阶段才收得到
     window.addEventListener('scroll', scheduleLayout, { capture: true, passive: true });
     window.addEventListener('resize', scheduleLayout);
+
+    // 窗口焦点和锁屏：监听后台推来的状态，再问一次当前的。心跳只在计时期间跑。
+    chrome.runtime.onMessage.addListener(onAttention);
+    lastBeat = Date.now();
+    if (active) startBeat();
+    askAttention();
 
     // 图例要看设置里的 highlight、legend、lineScheme。先监听变化，再读一次当前值；
     // 监听先收到了变化，就不再用读回来的值覆盖它。

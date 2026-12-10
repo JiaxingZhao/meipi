@@ -524,3 +524,378 @@ test('formatPace：所有文字都以"，"开头，直接接在"当前阅读至3
   ];
   for (const [summary, pct] of cases) assert.ok(formatPace(summary, pct).startsWith('，'));
 });
+
+// ---------- pace.js：计时条件（页面可见、窗口焦点、锁屏、休眠）----------
+// pace.js 是 classic script，依赖 document、window、chrome。这里用一个假环境加载它：
+// 假时钟和假定时器（advance 让时间前进并触发到期的定时器，jump 让时钟前进但不触发定时器，模拟电脑休眠），
+// 假的 chrome（记录监听、存储写入和发出的消息）。统计结果通过 pagehide 时写进存储的数据来读。
+
+const PACE_JS = readFileSync(new URL('../src/content/pace.js', import.meta.url), 'utf8');
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const BOOK = 'book';
+const STORE_KEY = `${STORAGE_PREFIX}pace:${BOOK}`;
+
+// visibility：初始的 document.visibilityState。ask：刚加载时发出询问后的处理，返回 Promise，默认报错（后台没有回应）。
+function startPage({ visibility = 'visible', ask = () => Promise.reject(new Error('Receiving end does not exist')) } = {}) {
+  let clock = 5_000_000;
+  let timerSeq = 1;
+  const timers = new Map(); // id -> { at, every, fn }
+  const logs = [];
+  const writes = [];
+  const sent = [];
+  const doc = { visibilityState: visibility, body: {}, listeners: {} };
+  const win = { listeners: {} };
+  const messageListeners = [];
+  const listenOn = (target) => ({
+    addEventListener: (type, fn) => {
+      target.listeners[type] = fn;
+    },
+    removeEventListener: (type, fn) => {
+      if (target.listeners[type] === fn) delete target.listeners[type];
+    },
+  });
+  Object.assign(doc, listenOn(doc), { createTreeWalker: () => ({ nextNode: () => null }) });
+  Object.assign(win, listenOn(win));
+
+  const chrome = {
+    runtime: {
+      id: 'ext-id',
+      onMessage: {
+        addListener: (fn) => messageListeners.push(fn),
+        removeListener: (fn) => {
+          const i = messageListeners.indexOf(fn);
+          if (i >= 0) messageListeners.splice(i, 1);
+        },
+      },
+      sendMessage: (m) => {
+        sent.push(m);
+        return ask(m);
+      },
+    },
+    storage: {
+      local: {
+        get: async () => ({}),
+        set: async (obj) => {
+          writes.push(structuredClone(obj));
+        },
+      },
+      onChanged: { addListener() {}, removeListener() {} },
+    },
+  };
+  const sb = {
+    console: { info: (m) => logs.push(String(m)), log() {}, warn() {} },
+    document: doc,
+    window: win,
+    chrome,
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    Date: { now: () => clock },
+    setTimeout: (fn, ms) => {
+      const id = timerSeq++;
+      timers.set(id, { at: clock + ms, every: 0, fn });
+      return id;
+    },
+    setInterval: (fn, ms) => {
+      const id = timerSeq++;
+      timers.set(id, { at: clock + ms, every: ms, fn });
+      return id;
+    },
+    clearTimeout: (id) => timers.delete(id),
+    clearInterval: (id) => timers.delete(id),
+  };
+  runInNewContext(source, sb, { filename: 'pace-core.js' });
+  runInNewContext(PACE_JS, sb, { filename: 'pace.js' });
+
+  return {
+    sb,
+    logs,
+    sent,
+    timers,
+    doc,
+    win,
+    messageListeners,
+    chrome,
+    // 时间前进 ms 毫秒，途中按顺序触发到期的定时器。
+    advance(ms) {
+      const target = clock + ms;
+      for (;;) {
+        let nextId = null;
+        for (const [id, t] of timers) if (t.at <= target && (nextId === null || t.at < timers.get(nextId).at)) nextId = id;
+        if (nextId === null) break;
+        const t = timers.get(nextId);
+        clock = Math.max(clock, t.at);
+        if (t.every) t.at = clock + t.every;
+        else timers.delete(nextId);
+        t.fn();
+      }
+      clock = Math.max(clock, target);
+    },
+    // 电脑休眠：时钟前进，定时器没有机会触发。
+    jump(ms) {
+      clock += ms;
+    },
+    // 后台推来状态，返回监听的返回值。
+    push(focused, locked, sender = { id: 'ext-id' }) {
+      return messageListeners[0]({ type: 'dra:attention', focused, locked }, sender, () => {
+        throw new Error('不应该调用 sendResponse');
+      });
+    },
+    position(ids) {
+      sb.DraPaceSink.onPosition(BOOK, ids);
+    },
+    // 读最近一次写进存储的速度样本：触发 pagehide 把没写的数据写出来。
+    samples() {
+      if (win.listeners.pagehide) win.listeners.pagehide();
+      const last = writes.at(-1);
+      return last ? last[STORE_KEY].samples : null;
+    },
+  };
+}
+
+// 打开一本书的第一屏，等存储读完、追踪器建好。
+async function openBook(page) {
+  page.position(['p0']);
+  await flush();
+}
+
+const hasHeartbeat = (page) => [...page.timers.values()].some((t) => t.every === 5000);
+
+test('pace.js 基线：一直在计时，翻页时上一屏的时长是一个样本；心跳不改变结果', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(20_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [20]);
+  assert.deepEqual(page.logs, []);
+});
+
+test('pace.js 窗口失去焦点：暂停，心跳停掉；恢复后继续，恢复后第一次心跳不会被误判成休眠', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  assert.ok(hasHeartbeat(page));
+  assert.equal(page.push(false, false), false);
+  assert.equal(hasHeartbeat(page), false);
+  page.advance(1000_000); // 在别的应用里待了很久
+  page.push(true, false);
+  assert.ok(hasHeartbeat(page));
+  page.advance(5_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [15]);
+  assert.deepEqual(page.logs, ['[dra] 计时暂停：窗口失去焦点', '[dra] 计时恢复']);
+});
+
+test('pace.js 锁屏：暂停；解锁后恢复', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.push(true, true);
+  page.advance(600_000);
+  page.push(true, false);
+  page.advance(7_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [17]);
+  assert.deepEqual(page.logs, ['[dra] 计时暂停：屏幕已锁定', '[dra] 计时恢复']);
+});
+
+test('pace.js 页面不可见：暂停；几个原因叠加时，全部消失才恢复，状态没变的事件不打日志', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.doc.visibilityState = 'hidden';
+  page.doc.listeners.visibilitychange();
+  page.push(false, false); // 又失去了焦点，但已经是暂停状态
+  page.advance(60_000);
+  page.doc.visibilityState = 'visible';
+  page.doc.listeners.visibilitychange(); // 页面可见了，但窗口还没有焦点
+  page.advance(60_000);
+  page.push(true, false);
+  page.advance(5_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [15]);
+  assert.deepEqual(page.logs, ['[dra] 计时暂停：页面不可见', '[dra] 计时恢复']);
+});
+
+test('pace.js 一开始就不可见：不起心跳，变成可见后才起', async () => {
+  const page = startPage({ visibility: 'hidden' });
+  assert.equal(page.timers.size, 0);
+  await openBook(page);
+  page.advance(50_000);
+  page.doc.visibilityState = 'visible';
+  page.doc.listeners.visibilitychange();
+  assert.deepEqual(page.logs, ['[dra] 计时恢复']);
+  assert.ok(hasHeartbeat(page));
+  page.advance(8_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [8]);
+});
+
+test('pace.js 追踪器还没建好时就暂停了：建好后从恢复才开始计', async () => {
+  const page = startPage();
+  page.position(['p0']); // 存储还没读回来
+  page.push(false, false);
+  await flush();
+  page.advance(100_000);
+  page.push(true, false);
+  page.advance(8_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [8]);
+});
+
+test('pace.js 休眠：心跳隔了很久，这段不计，打日志', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000); // 心跳在 5 秒和 10 秒
+  page.jump(3600_000); // 合盖一小时，定时器没有触发
+  page.advance(5_000); // 醒来后第一次心跳
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [15]); // 休眠前 10 秒，加醒来后的 5 秒
+  assert.deepEqual(page.logs, ['[dra] 检测到休眠 3600 秒，这段不计']);
+});
+
+test('pace.js 休眠醒来后，先到的是翻页：翻页前先扣掉休眠的那段', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.jump(3600_000);
+  page.position(['p1']); // 心跳还没来得及触发
+  assert.deepEqual(page.samples(), [10]);
+  assert.deepEqual(page.logs, ['[dra] 检测到休眠 3600 秒，这段不计']);
+});
+
+test('pace.js 休眠醒来后，先到的是后台的锁屏消息：先扣掉休眠，再按消息暂停', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.jump(3600_000);
+  page.push(true, true); // 合盖后的锁屏事件，醒来才处理
+  page.advance(100_000);
+  page.push(true, false);
+  page.advance(5_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [15]);
+  assert.deepEqual(page.logs, ['[dra] 检测到休眠 3600 秒，这段不计', '[dra] 计时暂停：屏幕已锁定', '[dra] 计时恢复']);
+});
+
+test('pace.js 休眠醒来后，先到的是可见性变化：同样先扣掉休眠', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.jump(3600_000);
+  page.doc.visibilityState = 'hidden';
+  page.doc.listeners.visibilitychange();
+  page.doc.visibilityState = 'visible';
+  page.doc.listeners.visibilitychange();
+  page.advance(5_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [15]);
+  assert.equal(page.logs.filter((l) => l.includes('休眠')).length, 1);
+});
+
+test('pace.js 间隔不超过 30 秒不算休眠', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.jump(25_000); // 页面卡了 25 秒
+  page.advance(5_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [40]);
+  assert.deepEqual(page.logs, []);
+});
+
+test('pace.js 不可信的消息一律忽略：来源不对、字段不是布尔值、别的消息类型；不回复、返回 false', async () => {
+  const page = startPage();
+  await openBook(page);
+  const noReply = () => {
+    throw new Error('不应该调用 sendResponse');
+  };
+  const listener = page.messageListeners[0];
+  const bad = [
+    [{ type: 'dra:attention', focused: false, locked: false }, { id: 'other-ext' }],
+    [{ type: 'dra:attention', focused: false, locked: false }, {}],
+    [{ type: 'dra:attention', focused: false, locked: false }, undefined],
+    [{ type: 'dra:attention', focused: 'no', locked: false }, { id: 'ext-id' }],
+    [{ type: 'dra:attention', focused: false }, { id: 'ext-id' }],
+    [{ type: 'dra:attention', focused: false, locked: 1 }, { id: 'ext-id' }],
+    [{ type: 'dra:attention?' }, { id: 'ext-id' }],
+    [{ type: 'dra:snapshot' }, { id: 'ext-id' }],
+    [{ focused: false, locked: false }, { id: 'ext-id' }],
+    [null, { id: 'ext-id' }],
+    ['dra:attention', { id: 'ext-id' }],
+  ];
+  for (const [msg, sender] of bad) assert.equal(listener(msg, sender, noReply), false);
+  page.advance(10_000);
+  page.position(['p1']);
+  assert.deepEqual(page.samples(), [10]);
+  assert.deepEqual(page.logs, []);
+});
+
+test('pace.js 刚加载时询问后台：发出 dra:attention?，按回复的状态开始', async () => {
+  const page = startPage({ ask: () => Promise.resolve({ type: 'dra:attention', focused: false, locked: false }) });
+  assert.deepEqual(plain(page.sent), [{ type: 'dra:attention?' }]);
+  await flush();
+  assert.deepEqual(page.logs, ['[dra] 计时暂停：窗口失去焦点']);
+});
+
+test('pace.js 询问问不到或回复格式不对：保持默认（有焦点、没锁屏），行为和以前一样', async () => {
+  const replies = [
+    () => Promise.reject(new Error('Receiving end does not exist')),
+    () => Promise.resolve(undefined),
+    () => Promise.resolve(null),
+    () => Promise.resolve({ type: 'dra:attention', focused: 'no', locked: false }),
+    () => Promise.resolve({ type: 'dra:attention', focused: false }),
+    () => Promise.resolve({ type: 'other', focused: false, locked: true }),
+    () => {
+      throw new Error('sendMessage 同步抛出');
+    },
+  ];
+  for (const ask of replies) {
+    const page = startPage({ ask });
+    await flush();
+    await openBook(page);
+    page.advance(10_000);
+    page.position(['p1']);
+    assert.deepEqual(page.samples(), [10]);
+    assert.deepEqual(page.logs, []);
+  }
+});
+
+test('pace.js 询问的回复比后台推来的状态晚到：回复是旧的，丢弃', async () => {
+  let answer;
+  const page = startPage({ ask: () => new Promise((resolve) => (answer = resolve)) });
+  page.push(true, true); // 先收到推送：锁屏
+  assert.deepEqual(page.logs, ['[dra] 计时暂停：屏幕已锁定']);
+  answer({ type: 'dra:attention', focused: true, locked: false }); // 迟到的旧回复
+  await flush();
+  assert.deepEqual(page.logs, ['[dra] 计时暂停：屏幕已锁定']);
+});
+
+test('pace.js stop()：解绑监听、清掉定时器、移除全局的 sink', async () => {
+  const page = startPage();
+  await openBook(page);
+  assert.equal(page.messageListeners.length, 1);
+  assert.ok(page.doc.listeners.visibilitychange);
+  assert.ok(hasHeartbeat(page));
+  page.chrome.runtime.id = undefined; // 扩展被重新加载：旧脚本里的 chrome.runtime.id 取不到了
+  page.advance(5_000); // 下一次心跳发现这一点，停掉自己
+  assert.equal(page.messageListeners.length, 0);
+  assert.equal(page.doc.listeners.visibilitychange, undefined);
+  assert.equal(page.win.listeners.pagehide, undefined);
+  assert.equal(page.timers.size, 0);
+  assert.equal(page.sb.DraPaceSink, undefined);
+});
+
+test('pace.js 暂停时 stop()：心跳本来就停着，不会留下定时器', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.push(false, false);
+  page.chrome.runtime.id = undefined;
+  page.position(['p1']); // alive() 为假，走 stop()
+  assert.equal(page.messageListeners.length, 0);
+  assert.equal(page.timers.size, 0);
+});

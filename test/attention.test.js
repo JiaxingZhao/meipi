@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   ATTENTION_MSG,
   ATTENTION_QUERY,
@@ -41,6 +42,16 @@ test('focusedWindowIdOf：窗口真的有焦点时给它的 id，否则是 WINDO
   assert.equal(focusedWindowIdOf({ id: 3, focused: false }), WINDOW_ID_NONE);
   assert.equal(focusedWindowIdOf(undefined), WINDOW_ID_NONE);
   assert.equal(focusedWindowIdOf({ focused: true }), WINDOW_ID_NONE);
+});
+
+test('阅读页（pace.js）里的消息类型字符串副本与这里一致', () => {
+  const source = readFileSync(new URL('../src/content/pace.js', import.meta.url), 'utf8');
+  const grab = (name) => {
+    const m = new RegExp(`const ${name} = '([^']+)'`).exec(source);
+    return m ? m[1] : null;
+  };
+  assert.equal(grab('ATTENTION_MSG'), ATTENTION_MSG);
+  assert.equal(grab('ATTENTION_QUERY'), ATTENTION_QUERY);
 });
 
 // ---------- background.js：用假的 chrome 对象驱动 ----------
