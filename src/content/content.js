@@ -7,6 +7,8 @@
 // 改动 config.js 里的这些值时，必须同步修改这里。
 // 划线的颜色、线型、线宽和几何参数不在这里：它们全部来自 line-style.js 的 globalThis.DraLineStyle
 // （manifest 里排在本文件前面），config.js 里没有副本。
+// 结果里的 spans 只是模型给出的候选划线句，画哪些由 mark-select.js 的 globalThis.DraMarkSelect 按设置里的
+// 划线比例 markRatio 选出（manifest 里同样排在本文件前面）。
 (function () {
   'use strict';
 
@@ -21,9 +23,10 @@
     PING: 'dra:ping',
   };
   const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
-  // 正文上只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落变淡。
+  // 正文上只分两档：每段的关键句（结果里的 spans 经过 mark-select.js 按比例选出的那些）画下划线；可跳过的段落变淡。
   // 段落整体不画线，论据、案例、核心论点的类别看侧边栏。
-  // 关键句按类型（claim 观点、method 方法、fact 事实）画线，颜色和线型由设置里的配色方案决定（见 line-style.js）。
+  // 关键句按类型（claim 观点、method 方法、fact 事实）画线，颜色和线型由设置里的配色方案决定（见 line-style.js）；
+  // 重要度为 3 级的重点句不加粗，改用方案里 top 的颜色。
   // 不用底色填充，因为阅读器有白、米黄、护眼绿等多种背景，填充色叠上去容易发脏。
   // 这里只留遮罩和竖条的参数。
   const HIGHLIGHT = {
@@ -49,9 +52,17 @@
   const LS = globalThis.DraLineStyle;
   if (!LS) console.warn('[dra] 没找到 DraLineStyle，line-style.js 需要排在 content.js 前面，正文不画线');
 
+  // 选句：从候选划线句里按比例选出要画的。没有它时（manifest 顺序不对）不画线，其余功能照常。
+  const MS = globalThis.DraMarkSelect;
+  if (!MS) console.warn('[dra] 没找到 DraMarkSelect，mark-select.js 需要排在 content.js 前面，正文不画线');
+
   // 高亮相关状态
   let highlightOn = true;
   let lineScheme = LS ? LS.DEFAULT_SCHEME : null; // 当前配色方案 id，只由设置里的 lineScheme 决定
+  let markRatio = MS ? MS.DEFAULT_RATIO : null; // 当前划线比例，只由设置里的 markRatio 决定
+  // 一个结果对象在当前比例下选出的 spans：drawLayers 每个页块都要用，同一章的结果只算一次。
+  // 键是结果对象本身，结果被替换（存储变化）后自然重算；比例变了也重算。
+  const selectedCache = new WeakMap();
   let drawn = new WeakSet(); // 已画过高亮的 svg。页块重新出现时 svg 是新元素，自然会重画
   const resultCache = new Map(); // result key -> 结果对象，或 null（没有结果）
   const resultLoading = new Set();
@@ -266,16 +277,16 @@
   }
 
   // 在一行上画一条划线。l 是 lineRects 算出的行：划线范围在这一行的左右端 minX、maxX，基线 base，字号 fs。
-  // 颜色、线型、线宽由当前配色方案按 type 决定（DraLineStyle.typeStyle）：实线和虚线用 line，波浪线用 path；
-  // type 没有或未知时按 claim 画。
+  // 颜色、线型、线宽由当前配色方案按 type 和 level 决定（DraLineStyle.typeStyle）：实线和虚线用 line，波浪线用 path；
+  // type 没有或未知时按 claim 画；level 为 3 的重点句用方案里 top 的颜色，线型和线宽仍按 type。
   // 尺寸全部按这一行的字号算。stroke-dasharray 和 path 的坐标都写无单位的数，
   // 即 svg 用户单位，和 text 的 x、y、font-size 在同一个坐标系里。
   // 读不到字号（0 或 NaN）时没法算尺寸，这一行不画；否则 0 半波长会让波浪线的段数变成无穷大。
-  function addMark(parent, l, type) {
+  function addMark(parent, l, type, level) {
     if (!LS) return;
     const fs = l.fs;
     if (!Number.isFinite(fs) || !(fs > 0) || !(l.maxX > l.minX)) return;
-    const st = LS.typeStyle(lineScheme, type);
+    const st = LS.typeStyle(lineScheme, type, level);
     const geo = LS.GEOMETRY;
     const y = l.base + fs * geo.keyLineDrop;
     if (st.line === 'wavy') {
@@ -347,6 +358,16 @@
     return Array.isArray(span) && span.length >= 2 && Number.isFinite(span[0]) && Number.isFinite(span[1]);
   }
 
+  // 结果里每个段落在当前划线比例下要画的 spans：{ 段落id: spans }。没有 mark-select.js 时一句都不画。
+  function selectedFor(result) {
+    if (!MS) return {};
+    const hit = selectedCache.get(result);
+    if (hit && hit.ratio === markRatio) return hit.selected;
+    const selected = MS.selectSpans(result, markRatio);
+    selectedCache.set(result, { ratio: markRatio, selected });
+    return selected;
+  }
+
   // 在 svg 上画高亮：底色层是第一个元素（style 之后，位于文字下面），遮罩层追加为最后一个元素。
   // 每次都先删掉旧的 g.dra-layer 再重画，即使这一页没有任何高亮也会放两个空层，
   // 这样可以靠层是否存在判断 svg 有没有被页面重新渲染掉。
@@ -374,11 +395,14 @@
     }
     glyphs.sort((a, b) => a.o - b.o);
 
-    const ranges = Object.values(result || {})
-      .filter((r) => r && Number.isFinite(r.start) && Number.isFinite(r.end))
-      .sort((a, b) => a.start - b.start);
+    // 候选划线句先按比例选出要画的，再按段落画
+    const selected = result ? selectedFor(result) : {};
+    const ranges = Object.entries(result || {})
+      .filter(([, r]) => r && Number.isFinite(r.start) && Number.isFinite(r.end))
+      .map(([id, r]) => ({ id, range: r }))
+      .sort((a, b) => a.range.start - b.range.start);
 
-    for (const range of ranges) {
+    for (const { id, range } of ranges) {
       if (isSkip(range)) {
         // 可跳过的段落：遮罩变淡，左侧加灰色竖条，不画下划线
         const group = glyphsIn(glyphs, range.start, range.end);
@@ -391,20 +415,22 @@
         const veil = { rgb: bg, opacity: HIGHLIGHT.veilOpacity };
         for (const l of lines) addRect(over, l.minX, l.top, l.maxX - l.minX, l.h, veil);
         addRect(under, minX - HIGHLIGHT.barOffset, top, HIGHLIGHT.barWidth, bottom - top, HIGHLIGHT.skipBar);
-      } else if (Array.isArray(range.spans)) {
-        // 其他段落：只给 spans 里的关键句画下划线，span 是 [start, end, type]，线型由 type 决定。
+      } else if (Array.isArray(selected[id])) {
+        // 其他段落：只给选出来的关键句画下划线，span 是 [start, end, type, level]，线型由 type 决定，
+        // 重点句（level 为 3）换颜色。
         // 每个 span 单独取字、单独分行，同一行上不相邻的两句不会被连成一条线。
         // 没有 spans 字段的旧结果不画线。
-        for (const span of range.spans) {
+        for (const span of selected[id]) {
           if (!isSpan(span)) continue;
           const group = glyphsIn(glyphs, span[0], span[1]);
           if (group.length === 0) continue;
-          for (const l of lineRects(group)) addMark(over, l, span[2]);
+          for (const l of lineRects(group)) addMark(over, l, span[2], span[3]);
         }
       }
     }
     over.setAttribute('data-bg', bg);
     over.setAttribute('data-scheme', lineScheme || '');
+    over.setAttribute('data-ratio', String(markRatio));
 
     const styleEl = svg.querySelector(':scope > style');
     if (styleEl) styleEl.after(under);
@@ -425,8 +451,9 @@
   }
 
   function drawAll(book, blocks) {
-    // 切换阅读主题后背景色会变，切换配色方案后线的样式会变，都记在遮罩层上，变了就重画。
-    // 方案要记在层上，不能只靠清空 drawn：init 里第一次 scan 早于设置读回来，那时画的是默认方案。
+    // 切换阅读主题后背景色会变，切换配色方案后线的样式会变，调整划线比例后画哪些句子会变，
+    // 都记在遮罩层上，变了就重画。
+    // 方案和比例要记在层上，不能只靠清空 drawn：init 里第一次 scan 早于设置读回来，那时画的是默认方案和默认比例。
     const bg = blocks.length ? pageBackground(blocks[0].el) : '255,255,255';
     for (const b of blocks) {
       const svg = b.el.querySelector('svg');
@@ -442,7 +469,12 @@
         continue;
       }
       const over = svg.querySelector(':scope > g.dra-over');
-      const upToDate = drawn.has(svg) && over && over.getAttribute('data-bg') === bg && over.getAttribute('data-scheme') === (lineScheme || '');
+      const upToDate =
+        drawn.has(svg) &&
+        over &&
+        over.getAttribute('data-bg') === bg &&
+        over.getAttribute('data-scheme') === (lineScheme || '') &&
+        over.getAttribute('data-ratio') === String(markRatio);
       if (upToDate) continue;
       drawLayers(svg, result, bg);
       drawn.add(svg);
@@ -567,14 +599,16 @@
     return false; // 都是同步响应
   }
 
-  // 把设置里和划线有关的两项（highlight 开关、lineScheme 配色方案）读进来，有变化时返回 true。
-  // lineScheme 缺失或未知时按默认方案处理。
+  // 把设置里和划线有关的三项（highlight 开关、lineScheme 配色方案、markRatio 划线比例）读进来，有变化时返回 true。
+  // lineScheme 缺失或未知时按默认方案处理；markRatio 不是 (0, 1] 内的有限数时按默认比例 0.2 处理。
   function applySettings(s) {
     const on = !s || s.highlight !== false;
     const scheme = LS ? LS.resolveScheme(s && s.lineScheme) : null;
-    const changed = on !== highlightOn || scheme !== lineScheme;
+    const ratio = MS ? MS.resolveRatio(s && s.markRatio) : null;
+    const changed = on !== highlightOn || scheme !== lineScheme || ratio !== markRatio;
     highlightOn = on;
     lineScheme = scheme;
+    markRatio = ratio;
     return changed;
   }
 
@@ -590,7 +624,7 @@
       }
     }
     if (dirty) {
-      drawn = new WeakSet(); // 结果、开关或配色方案变化：清空已画记录，全部重画
+      drawn = new WeakSet(); // 结果、开关、配色方案或划线比例变化：清空已画记录，全部重画
       schedule();
     }
   }

@@ -20,6 +20,7 @@
       "matches": ["https://*.dedao.cn/*"],
       "js": [
         "src/content/line-style.js",
+        "src/content/mark-select.js",
         "src/content/pace-core.js",
         "src/content/legend.js",
         "src/content/pace.js",

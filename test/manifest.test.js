@@ -7,9 +7,10 @@ const read = (path) => readFileSync(new URL(path, ROOT), 'utf8');
 const manifest = JSON.parse(read('manifest.json'));
 const scripts = manifest.content_scripts[0].js;
 
-test('content_scripts 的顺序：line-style、pace-core、legend、pace、content', () => {
+test('content_scripts 的顺序：line-style、mark-select、pace-core、legend、pace、content', () => {
   assert.deepEqual(scripts, [
     'src/content/line-style.js',
+    'src/content/mark-select.js',
     'src/content/pace-core.js',
     'src/content/legend.js',
     'src/content/pace.js',
@@ -21,6 +22,7 @@ test('content_scripts 的顺序：line-style、pace-core、legend、pace、conte
 test('每个内容脚本用到的全局对象，提供它的脚本都排在它前面', () => {
   const provider = {
     DraLineStyle: 'src/content/line-style.js',
+    DraMarkSelect: 'src/content/mark-select.js',
     DraPace: 'src/content/pace-core.js',
     DraLegend: 'src/content/legend.js',
     DraPaceSink: 'src/content/pace.js',
@@ -34,11 +36,15 @@ test('每个内容脚本用到的全局对象，提供它的脚本都排在它�
   }
 });
 
-test('侧边栏页面在 module 脚本之前加载 line-style.js', () => {
+test('侧边栏页面在 module 脚本之前加载 line-style.js 和 mark-select.js', () => {
   const html = read('src/sidepanel/sidepanel.html');
-  const a = html.indexOf('../content/line-style.js');
-  const b = html.indexOf('type="module" src="sidepanel.js"');
-  assert.ok(a > 0 && b > 0 && a < b);
+  const module = html.indexOf('type="module" src="sidepanel.js"');
+  assert.ok(module > 0);
+  for (const f of ['../content/line-style.js', '../content/mark-select.js']) {
+    const at = html.indexOf(f);
+    assert.ok(at > 0 && at < module, f);
+    assert.ok(existsSync(new URL(f.replace('../', 'src/'), ROOT)), f);
+  }
 });
 
 test('permissions 含 idle（后台脚本要查锁屏状态），原有的三项不变', () => {
