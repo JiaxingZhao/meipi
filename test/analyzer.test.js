@@ -1363,6 +1363,23 @@ test('生成清单：写入 chapterEnd 和 covered；不传参数时 chapterEnd 
   assert.deepEqual(c.storage.map.get(SKEY).checklist.covered, []);
 });
 
+test('已经有章末清单时，手动重新生成保留 chapterEnd 为 true；原来是手动清单时仍是 false', async () => {
+  const handler = ({ last }) =>
+    last.includes('要点清单') ? { content: JSON.stringify({ overview: '概要', checklist: [{ point: '要点', paragraphIds: ['p0'] }] }) } : undefined;
+  const { analyzer, storage } = setup({ handler });
+  await analyzer.generateChecklist(CH, paras(2), { chapterEnd: true, covered: ['甲'] });
+  await analyzer.generateChecklist(CH, paras(2), { chapterEnd: false, covered: ['甲', '乙'] });
+  let c = storage.map.get(SKEY).checklist;
+  assert.equal(c.chapterEnd, true, '自动章末整理过的章，手动重新生成不能让自动整理再来一次');
+  assert.deepEqual(c.covered, ['甲', '乙']);
+
+  const manual = setup({ handler });
+  await manual.analyzer.generateChecklist(CH, paras(2), { chapterEnd: false });
+  await manual.analyzer.generateChecklist(CH, paras(2), { chapterEnd: false });
+  c = manual.storage.map.get(SKEY).checklist;
+  assert.equal(c.chapterEnd, false);
+});
+
 test('生成清单失败时不写入 chapterEnd 和 covered，原来的清单保持不变', async () => {
   const { analyzer, storage } = setup({ handler: ({ last }) => (last.includes('要点清单') ? { content: 'not json' } : undefined) });
   await analyzer.analyzePending(CH, paras(2));

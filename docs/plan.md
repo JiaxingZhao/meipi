@@ -703,7 +703,7 @@ config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
 - 要点合并：按 point 文字去重，文字相同的把 ids 并起来。
 - 术语缓存：第一次用到时从存储读进内存，同一个 analyzer 里只读一次，并发的两个章节流程共用这份内存数据，改完整体写回。每批发送前，算出缓存里匹配键出现在本批正文里的术语（最多 50 个）列进 user 消息；每批返回后，匹配键不在缓存里的新术语追加进缓存。匹配键是术语去掉末尾括号部分（全角或半角），ASCII 字母不区分大小写。对外有 `terms()`（同步，没读进内存时是空数组）和 `loadTerms()`（异步）。`clearChapter` 同时删掉缓存里这一章解释过的术语，重新分析时可以再解释一次。
 - `mergePoints(chapterId, { previous, added })`：发一次独立请求，用量计入这一章，日志 kind 为 `'merge'`。成功时写 `session.rolling`，其中 covered 等于写入时最近一次整理的 covered 加上这次 added 的文字；失败时不改 rolling。返回 `{ ok, error }`。
-- `generateChecklist(chapterId, paragraphs, { chapterEnd, covered })`：清单请求仍不追加进 session.messages。
+- `generateChecklist(chapterId, paragraphs, { chapterEnd, covered })`：清单请求仍不追加进 session.messages。这一章已经有章末清单（chapterEnd 为 true）时，手动重新生成也保留 true，否则自动的章末整理会再来一次。
 
 ### 13.6 src/lib/points.js（纯函数，node 里单测）
 

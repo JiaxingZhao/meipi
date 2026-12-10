@@ -591,7 +591,8 @@ export function createAnalyzer({
 
   // 生成本章要点清单。先把还没分析的段落（含最后一段）分析完，再发清单请求。
   // 清单这一轮不追加进 session.messages。返回 { ok, error }。
-  //   chapterEnd：true 表示这是读到章末时自动生成的，手动按钮传 false。
+  //   chapterEnd：true 表示这是读到章末时自动生成的，手动按钮传 false。这一章已经有章末清单时，
+  //     手动重新生成也保留 true，否则自动的章末整理又会再来一次。
   //   covered：生成时这一章读者看过的要点文字（由侧边栏传入），之后记下的要点以它为界。
   async function generateChecklist(chapterId, paragraphs, { chapterEnd = false, covered = [] } = {}) {
     const summary = await analyzePending(chapterId, paragraphs, { includeTrailing: true });
@@ -636,7 +637,7 @@ export function createAnalyzer({
       overview: checked.overview,
       checklist: checked.checklist,
       covered: cleanTexts(covered),
-      chapterEnd: chapterEnd === true,
+      chapterEnd: chapterEnd === true || Boolean(session.checklist && session.checklist.chapterEnd === true),
       at: now(),
     };
     pushLog(session, { ...logBase, ok: true, error: null });
