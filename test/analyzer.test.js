@@ -572,7 +572,8 @@ test('分批：字数上限、段数上限，标题不计数但跟随批次', ()
   const list = paras(70);
   const ids = new Set(list.map((p) => p.id));
   const batches = planBatches(list, ids, { maxChars: 100000, maxParagraphs: 30 });
-  assert.deepEqual(batches.map((b) => b.length), [30, 30, 10]);
+  // 贪心是 [30, 30, 10]，批数是 3；均分后同样 3 批，每批不超过 ceil(70 / 3) = 24 段，也不超过 30 段的上限
+  assert.deepEqual(batches.map((b) => b.length), [24, 24, 22]);
 
   const withHeadings = [heading(0), para(0), para(1), heading(2), para(2), para(3)];
   const wh = planBatches(withHeadings, new Set(['p0', 'p100', 'p200', 'p300']), { maxChars: 20, maxParagraphs: 30 });
@@ -589,6 +590,113 @@ test('分批：字数上限、段数上限，标题不计数但跟随批次', ()
   const skip = [heading(0), para(0), para(1)];
   const sb = planBatches(skip, new Set(['p100']), { maxChars: 100, maxParagraphs: 30 });
   assert.deepEqual(sb.map((b) => b.map((p) => p.id)), [['p100']]);
+});
+
+// 每段文字长度各不相同的候选段落，id 是 'p' + 序号 * 100。
+function lenParas(lens) {
+  return lens.map((len, i) => para(i, { text: '字'.repeat(len) }));
+}
+function batchChars(batches) {
+  return batches.map((b) => b.filter((p) => p.kind !== 'heading').reduce((sum, p) => sum + p.text.length, 0));
+}
+function planAll(list, opts) {
+  return planBatches(list, new Set(list.filter((p) => p.kind !== 'heading').map((p) => p.id)), opts);
+}
+
+test('均分批：34 段切成 17 加 17，31 段切成 16 加 15，不再出现很小的尾批', () => {
+  const opts = { maxChars: 4000, maxParagraphs: 30 };
+  // 每段 100 字：34 段共 3400 字，字数没到上限，先碰到 30 段的上限；贪心是 30 加 4
+  assert.deepEqual(planAll(lenParas(Array(34).fill(100)), opts).map((b) => b.length), [17, 17]);
+  assert.deepEqual(planAll(lenParas(Array(31).fill(100)), opts).map((b) => b.length), [16, 15]);
+  // 每段 110 字，同样 34 段
+  assert.deepEqual(planAll(lenParas(Array(34).fill(110)), opts).map((b) => b.length), [17, 17]);
+  // 三批的情况：61 段贪心是 30、30、1
+  assert.deepEqual(planAll(lenParas(Array(61).fill(100)), opts).map((b) => b.length), [21, 21, 19]);
+  // 均分后顺序不变：每个段落恰好出现一次，按原来的先后
+  const list = lenParas(Array(34).fill(100));
+  assert.deepEqual(planAll(list, opts).flat().map((p) => p.id), list.map((p) => p.id));
+});
+
+test('均分批：不超过上限时还是一批，和以前一样；没有候选时没有批', () => {
+  const opts = { maxChars: 4000, maxParagraphs: 30 };
+  assert.deepEqual(planAll(lenParas(Array(30).fill(100)), opts).map((b) => b.length), [30]);
+  assert.deepEqual(planAll(lenParas(Array(7).fill(100)), opts).map((b) => b.length), [7]);
+  assert.deepEqual(planAll(lenParas([3999, 1]), opts).map((b) => b.length), [2]); // 恰好 4000 字，放得下
+  assert.deepEqual(planAll([], opts), []);
+  assert.deepEqual(planBatches(lenParas([100, 100]), new Set(), opts), []);
+});
+
+test('均分批：按字数切开时前后批的字数接近，每批仍不超过字数上限', () => {
+  const opts = { maxChars: 1800, maxParagraphs: 30 };
+  const lens = [100, 200, 100, 300, 500, 300, 200, 100, 300, 500, 500, 500, 100, 400, 300, 200, 200, 100, 400, 100, 300];
+  const batches = planAll(lenParas(lens), opts);
+  // 贪心是 [8, 4, 8, 1] 段，各批 1800、1800、1800、300 字，最后一批只有 300 字
+  assert.deepEqual(batches.map((b) => b.length), [6, 5, 6, 4]);
+  assert.deepEqual(batchChars(batches), [1500, 1600, 1700, 900]);
+  assert.ok(batchChars(batches).every((c) => c <= opts.maxChars));
+
+  // 另一组：13 段，贪心是 1600、1600、400 字
+  const lens2 = [100, 200, 200, 100, 300, 400, 300, 200, 400, 400, 300, 300, 400];
+  const b2 = planAll(lenParas(lens2), { maxChars: 1700, maxParagraphs: 30 });
+  assert.deepEqual(batchChars(b2), [900, 1300, 1400]);
+});
+
+test('均分批：批数不会比贪心多；两个上限交替起作用、均分反而多出一批时仍用贪心的结果', () => {
+  // 贪心是 [3, 2, 1, 1, 2] 共 5 批；按均分的上限（段数 2、字数 100）重新切会得到 6 批，这时不用它
+  const lens = [11, 1, 51, 51, 11, 51, 51, 21, 41];
+  const batches = planAll(lenParas(lens), { maxChars: 70, maxParagraphs: 4 });
+  assert.deepEqual(batches.map((b) => b.length), [3, 2, 1, 1, 2]);
+  assert.deepEqual(batchChars(batches), [63, 62, 51, 51, 62]);
+  // 另一组：两段各 71 字都超过 60 字的上限，各自成一批；后面几段 55 字
+  const lens2 = [71, 71, 11, 21, 21, 1, 1];
+  assert.deepEqual(planAll(lenParas(lens2), { maxChars: 60, maxParagraphs: 5 }).map((b) => b.length), [1, 1, 5]);
+});
+
+test('均分批：单段超过上限自己成一批，不拖累别的批', () => {
+  const lens = [10, 10, 10, 500, 10, 10, 10];
+  const batches = planAll(lenParas(lens), { maxChars: 100, maxParagraphs: 30 });
+  assert.deepEqual(batches.map((b) => b.length), [3, 1, 3]);
+  assert.deepEqual(batchChars(batches), [30, 500, 30]);
+  // 前面是 34 个短段落，后面跟一个超长段：超长段单独一批。最长一段的字数很大，字数上限放得很宽，
+  // 均分会得到 [12, 12, 10, 1] 共 4 批，比贪心的 3 批多，所以仍用贪心的结果
+  const list = lenParas([...Array(34).fill(100), 5000]);
+  const b2 = planAll(list, { maxChars: 4000, maxParagraphs: 30 });
+  assert.deepEqual(b2.map((b) => b.length), [30, 4, 1]);
+  assert.equal(b2[2][0].text.length, 5000);
+});
+
+test('均分批：标题跟着后面第一个入选段落走，不会因为均分换到别的批；后面的段落不入选时标题作废', () => {
+  const texts = Array.from({ length: 34 }, (_, i) => para(i, { text: '字'.repeat(100) }));
+  // 在第 17 段（均分后第二批的第一段）前面放一个标题，在第 5 段前面也放一个
+  const list = [];
+  texts.forEach((p, i) => {
+    if (i === 5 || i === 17) list.push(heading(i, `标题${i}`));
+    list.push(p);
+  });
+  const batches = planAll(list, { maxChars: 4000, maxParagraphs: 30 });
+  assert.deepEqual(batchChars(batches), [1700, 1700]);
+  assert.deepEqual(batches.map((b) => b.filter((p) => p.kind !== 'heading').length), [17, 17]);
+  // 第 17 段的标题在第二批的最前面，第 5 段的标题在第一批里紧挨着第 5 段
+  assert.equal(batches[1][0].text, '标题17');
+  assert.equal(batches[1][1].id, texts[17].id);
+  const at = batches[0].findIndex((p) => p.text === '标题5');
+  assert.equal(batches[0][at + 1].id, texts[5].id);
+  // 每个标题只出现一次，整体顺序不变
+  assert.deepEqual(batches.flat().map((p) => p.id), list.map((p) => p.id));
+
+  // 标题后面紧跟的段落不入选：标题作废，不会被带到后面的批次里
+  const skipIds = new Set(texts.map((p) => p.id));
+  skipIds.delete(texts[17].id);
+  const b2 = planBatches(list, skipIds, { maxChars: 4000, maxParagraphs: 30 });
+  assert.ok(!b2.flat().some((p) => p.text === '标题17'));
+});
+
+test('均分批：一次补齐 34 段，发出去的是 17 段加 17 段两个请求，每段只分析一次', async () => {
+  const { analyzer, client, storage } = setup();
+  await analyzer.analyzePending(CH, paras(34));
+  assert.deepEqual(client.calls.map((c) => c.ids.length), [17, 17]);
+  assert.deepEqual(client.calls.flatMap((c) => c.ids), paras(34).map((p) => p.id));
+  assert.equal(Object.keys(storage.map.get(RKEY)).length, 34);
 });
 
 test('拆分：每个标题跟着后面的第一个正文段落', () => {

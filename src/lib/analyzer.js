@@ -272,10 +272,8 @@ export function selectCandidates(session, paragraphs, { includeTrailing = false,
   );
 }
 
-// 分批。paragraphs 是章节全部段落（含标题），candidateIds 是要分析的段落 id。
-// 每批的正文字数不超过 maxChars、段数不超过 maxParagraphs（标题不计），
-// 单段超过上限时自己成一批。标题放进它后面第一个入选段落所在的批次，作为上下文。
-export function planBatches(paragraphs, candidateIds, { maxChars, maxParagraphs = ANALYZE.maxBatchParagraphs }) {
+// 贪心分批：按顺序往当前批里放，放不下就另起一批。规则见 planBatches。
+function greedyBatches(paragraphs, candidateIds, maxChars, maxParagraphs) {
   const batches = [];
   let cur = null;
   let curChars = 0;
@@ -307,6 +305,34 @@ export function planBatches(paragraphs, candidateIds, { maxChars, maxParagraphs 
   }
   if (cur) batches.push(cur);
   return batches;
+}
+
+// 分批。paragraphs 是章节全部段落（含标题），candidateIds 是要分析的段落 id。
+// 每批的正文字数不超过 maxChars、段数不超过 maxParagraphs（标题不计），
+// 单段超过上限时自己成一批。标题放进它后面第一个入选段落所在的批次，作为上下文。
+//
+// 先按这些上限贪心切一遍（greedy），只有一批或没有时就是结果。切成两批以上时再均分一次：
+// 贪心总是先碰到上限，比如 34 段切成 30 加 4，4 段的小批次也带一份后文参考、单独出一组要点和术语，上下文最少。
+// 均分是用更小的上限再贪心切一遍，批数不超过 greedy 的批数 n，各批大小接近（34 段切成 17 加 17）：
+//   段数上限取 min(maxParagraphs, ceil(总段数 / n))；
+//   字数上限取 min(maxChars, ceil(总字数 / n) + 最长一段的字数)。
+// 字数上限里要加上最长一段：一批在放下一段会超过上限时关闭，所以按字数关闭的每一批，字数都大于 上限 减 最长一段，
+// 也就是大于 总字数 / n，这样的批最多 n - 1 个，加上最后一批，批数不会超过 n。单段超过上限自己成一批的规则不变（贪心里已有）。
+// 段数和字数两个上限交替起作用时，这个推导不成立，可能多出一批，这时不用均分的结果，仍用 greedy，保证批数不会比以前多。
+export function planBatches(paragraphs, candidateIds, { maxChars, maxParagraphs = ANALYZE.maxBatchParagraphs }) {
+  const greedy = greedyBatches(paragraphs, candidateIds, maxChars, maxParagraphs);
+  if (greedy.length <= 1) return greedy;
+  const n = greedy.length;
+  const texts = greedy.flat().filter((p) => p.kind !== 'heading');
+  const totalChars = texts.reduce((sum, p) => sum + p.text.length, 0);
+  const longest = texts.reduce((max, p) => Math.max(max, p.text.length), 0);
+  const even = greedyBatches(
+    paragraphs,
+    candidateIds,
+    Math.min(maxChars, Math.ceil(totalChars / n) + longest),
+    Math.min(maxParagraphs, Math.ceil(texts.length / n)),
+  );
+  return even.length <= n ? even : greedy;
 }
 
 // 把一批拆成两半，每个标题跟着它后面的第一个正文段落走。只剩一个正文段落时返回 null。
