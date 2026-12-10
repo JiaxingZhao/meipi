@@ -1021,3 +1021,47 @@ v4 还没有在用户的浏览器里用过，但为了安全仍然升到 5。
 - 旧结果没有 page、para，不做迁移，回退到当前分段算；所在的页如果已经不在内存里，那个要点就没有页码（多处提及时仍显示"N 处"）。
 - 要点页现在按提及次数排序，不再按书序；"本章整理"里模型整理出来的清单顺序同样被重排。
 - 页内第几段取决于段落切分，分段规则本身还没有用真实样本校准，所以段号可能和读者眼里的段落有出入。
+
+## 18. v0.11：模型认出来的小标题
+
+背景：用户的截图里，小标题"决策树"在侧边栏是一张普通的段落卡片（不是标题卡片），chip 是"修饰过渡"和"可跳过"，summary 是"小节标题'决策树'"，跳过理由是"标题，无正文信息"。原因有两层：
+
+1. 分段（segment.js）只按字号认标题，这个小标题和正文字号一样，被当成正文段落（kind 为 text）发给模型。
+2. 模型认出它是标题，但 label 只有五种可选，只能标成 filler 加 skippable，正文上整段被盖淡（veil），看起来是灰的。
+
+用户要求小标题不要变灰，标题要能让读者知道这里在讲什么。另外，这种没被认出的标题也不是小节边界，v0.9 的按小节选重点因此不准：本该分成两节的内容被并成一节。
+
+### 18.1 为什么不改分段规则
+
+只凭"短、没有句末标点"判断标题，会把列表条目（比如"第一步 明确目标"）也当成标题。被当成标题的段落不再分析、不再划线，而列表里常有方法句，漏掉的代价比误标大。模型能结合上下文区分标题和列表条目，所以让模型来认：插件照旧把这种段落当正文发过去，模型认出来就标 heading。
+
+### 18.2 label 新增 heading，PROMPT_VERSION 改为 7
+
+- `LABELS` 末尾加 `heading`（名字"小标题"，颜色是中性灰）。`LABEL_IDS` 跟着变，前三个仍是 core、evidence、example。
+- SYSTEM_PROMPT 的 label 列表末尾加一项：插件没认出来的小标题会带着 id 当作段落发过来，比如只有"决策树"几个字、或者"为什么要复盘？"这样单独一行的标题；标 heading 时 skippable 填 false，summary 填标题原文，reason 填空字符串，key 里的数组都给空数组；列表里的条目、正文里单独成段的短句不是小标题，按正文判断。原来"标题行以"## "开头，没有 id，只作为上下文，不用输出"那句保留（那是插件认出来的标题，和这里不同）。SYSTEM_PROMPT 仍是固定常量，不拼变量。
+- 校验（validate.js）：label 为 heading 时，skippable 强制为 false，reason 置空，marks 置为空数组（模型给的 key 一律忽略），summary 照常校验。
+- 提示词变了，PROMPT_VERSION 改为 7，打开过的章节读取时按旧版本丢弃，每章重新分析一次。
+
+### 18.3 小标题当作小节边界
+
+- `sectionsOf(paragraphs, { maxChars, results })`：results 是可选的 `{ 段落id: 结果 }`。kind 为 text 的段落，如果它的结果 label 是 heading，就完全按 kind 为 heading 处理：是小节边界，heading 文字取它的 text，不进任何小节的 ids。不传 results 时行为和以前完全一样。`readySections` 和 `sectionTopStatus` 本来就有 results 选项，现在把它传给 sectionsOf；"每个正文段落都有着落"等判断用的是小节的 ids，所以被当成标题的段落自然不参与。
+- 补充轮，或者结果在小节处理过之后才出现（小节名单是批次发出之前列的，和这个小标题同批的段落当时还没有结果）时，小节划分会变，原来的一节被它切成两节，后半节的 id 和已处理的小节对不上。和 16.2 里"按字数切开的位置可能移动"一样不特殊处理，最坏的结果是后半节又被选一次重点。
+- `applySectionTops` 里按 id 找段落时不收结果为 heading 的段落：模型把重点句选在标题上时忽略。不排除的话，heading 的 skippable 是 false，applyPick 会往它里面插入一句 3 级划线。
+- `summarizeResults` 的正文字数（chars）不算 heading 结果，候选划线占比不被标题稀释；heading 仍计入已分析段数和各类段数，调试信息里的按 label 统计自动多出"小标题 N"。
+
+### 18.4 侧边栏和划线选句
+
+- 段落卡片：结果 label 为 heading 的正文段落，和 kind 为 heading 的段落一样画成标题卡片（class 为 `card heading`，文字是段落文字），不显示 chip、概括、可跳过。"本节重点"调用的 `sectionTopStatus` 已经传了 results，不用改。
+- 选句（mark-select.js）：`selectSpans` 按批算预算时，结果 label 为 heading 的段落字数不进分母，也不选句，结果里仍有它的空数组；`measureSpans` 量实际划线占比时同样不把它算进正文总量。mark-select.js 里 `HEADING_LABEL` 是 config.js 里 heading 这个 id 的副本。`LABEL_ORDER` 只列排在前面的三个 label，heading 不在里面，不需要改。
+- 正文上不用改：content.js 只对 skippable 为 true 的段落盖淡，heading 的 skippable 已被校验改成 false、marks 为空，所以不变淡、不划线，content.js 里也没有别的地方用到结果的 label。
+
+### 18.5 测试
+
+validate（heading 的 skippable、reason、key 都被清理，和其他 label 混在一批）；prompt（label 列表里有 heading，PROMPT_VERSION 为 7）；sections（认出的小标题切开小节、不在 ids 里、不传 results 时不变、readySections 和 sectionTopStatus 跟着变）；analyzer（sectionTop 选在 heading 段落上时不插入，批次里认出的 heading 让前一节在这一轮结束时单独请求选重点，后面的小节名单用它的文字做小标题，summarizeResults 的字数不算标题）；mark-select（heading 不计入预算分母和实际占比）。
+
+### 18.6 已知取舍和要在浏览器里验证的点
+
+- 插件只按字号认标题，字号和正文一样的小标题要等模型分析之后才被认出来；认出来之前这一段不算小节边界，也会显示成普通段落卡片。
+- 页内第几段的编号（points.js 的 `paragraphLocations`）是分析时按分段结果算的，不知道哪些段落后来被模型标成了小标题，所以认出的小标题仍占一个段号。
+- 模型是否会把列表条目、短的单段句子误标成 heading，要看实际章节：误标的段落不再划线，调试信息里的"小标题 N"如果明显偏多就要收紧提示词。
+- 侧边栏"本节重点"取可见页上第一个正文段落（kind 为 text）所属的小节。这个段落如果被标成了 heading，它不属于任何小节，这一行会隐藏，直到可见页上第一个段落换成别的。
