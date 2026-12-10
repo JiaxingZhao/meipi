@@ -462,7 +462,7 @@ test('不传参数也能创建，默认用 Date.now', () => {
 
 // ---------- 显示文字 ----------
 
-test('formatPace：速度和剩余时间都有（小时，1 位小数）', () => {
+test('formatPace：速度和剩余时间都有（小时，1 位小数，整数不显示 ".0"）', () => {
   assert.equal(
     formatPace({ minPerScreen: 1.8, remainingHours: 6.5 }, 37),
     '，目前阅读速度为 1.8 分钟/页，预计还需要 6.5 小时可以阅读完本书。',
@@ -474,8 +474,19 @@ test('formatPace：速度和剩余时间都有（小时，1 位小数）', () =>
   );
   assert.equal(
     formatPace({ minPerScreen: 1.86, remainingHours: 12 }, 10),
-    '，目前阅读速度为 1.9 分钟/页，预计还需要 12.0 小时可以阅读完本书。',
+    '，目前阅读速度为 1.9 分钟/页，预计还需要 12 小时可以阅读完本书。',
   );
+});
+
+test('formatPace：速度是整数时不显示小数点，只有非整数才显示 1 位小数', () => {
+  assert.equal(formatPace({ minPerScreen: 2, remainingHours: null }, 37), '，目前阅读速度为 2 分钟/页，剩余时间还在统计。');
+  // 1.96 四舍五入到 1 位是 2.0，同样不显示小数点
+  assert.equal(formatPace({ minPerScreen: 1.96, remainingHours: null }, 37), '，目前阅读速度为 2 分钟/页，剩余时间还在统计。');
+  assert.equal(formatPace({ minPerScreen: 1.84, remainingHours: null }, 37), '，目前阅读速度为 1.8 分钟/页，剩余时间还在统计。');
+  // 只有速度那半句时同样适用
+  assert.equal(formatPace({ minPerScreen: 2, remainingHours: 0 }, 100), '，目前阅读速度为 2 分钟/页。');
+  // 剩余小时数 1.96 四舍五入到 2.0，显示 2 小时
+  assert.equal(formatPace({ minPerScreen: 2, remainingHours: 1.96 }, 37), '，目前阅读速度为 2 分钟/页，预计还需要 2 小时可以阅读完本书。');
 });
 
 test('formatPace：剩余不足 1 小时按分钟显示，分钟取整', () => {
@@ -485,9 +496,9 @@ test('formatPace：剩余不足 1 小时按分钟显示，分钟取整', () => {
   );
   assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.508 }, 95), '，目前阅读速度为 1.8 分钟/页，预计还需要 30 分钟可以阅读完本书。');
   // 刚好 1 小时按小时显示
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 1 }, 95), '，目前阅读速度为 1.8 分钟/页，预计还需要 1.0 小时可以阅读完本书。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 1 }, 95), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 小时可以阅读完本书。');
   // 四舍五入到 60 分钟时改按小时显示，不出现"60 分钟"
-  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.995 }, 95), '，目前阅读速度为 1.8 分钟/页，预计还需要 1.0 小时可以阅读完本书。');
+  assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.995 }, 95), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 小时可以阅读完本书。');
   // 不足半分钟也不显示"0 分钟"
   assert.equal(formatPace({ minPerScreen: 1.8, remainingHours: 0.001 }, 99), '，目前阅读速度为 1.8 分钟/页，预计还需要 1 分钟可以阅读完本书。');
 });

@@ -163,19 +163,26 @@
     return { view, setHidden, summary, saved: savedState };
   }
 
+  // 保留 1 位小数，但整数不显示 ".0"：2.0 显示 2，1.84 显示 1.8，1.96 显示 2，12 显示 12。
+  function trimDecimal(value) {
+    const text = value.toFixed(1);
+    return text.endsWith('.0') ? text.slice(0, -2) : text;
+  }
+
   // 要显示的文字，开头带"，"，接在"当前阅读至37%"后面。
-  // 剩余时间不足 1 小时时按分钟显示；四舍五入到 60 分钟时改按小时显示，不出现"60 分钟"。
+  // 阅读速度和剩余小时数保留 1 位小数，是整数时不显示小数点。
+  // 剩余时间不足 1 小时时按分钟显示（分钟数本来就是整数）；四舍五入到 60 分钟时改按小时显示，不出现"60 分钟"。
   // 百分比大于等于 100 时只显示速度那半句。
   function formatPace(summary, pct) {
     const s = summary || {};
     if (!isNum(s.minPerScreen)) return '，阅读速度还在统计。';
-    const head = `，目前阅读速度为 ${s.minPerScreen.toFixed(1)} 分钟/页`;
+    const head = `，目前阅读速度为 ${trimDecimal(s.minPerScreen)} 分钟/页`;
     if (isNum(pct) && pct >= 100) return head + '。';
     if (!isNum(s.remainingHours)) return head + '，剩余时间还在统计。';
     const minutes = Math.round(s.remainingHours * 60);
     // 不显示"0 分钟"，不足 1 分钟按 1 分钟算
     if (minutes < 60) return `${head}，预计还需要 ${Math.max(1, minutes)} 分钟可以阅读完本书。`;
-    return `${head}，预计还需要 ${s.remainingHours.toFixed(1)} 小时可以阅读完本书。`;
+    return `${head}，预计还需要 ${trimDecimal(s.remainingHours)} 小时可以阅读完本书。`;
   }
 
   globalThis.DraPace = { createPaceTracker, formatPace, PACE };
