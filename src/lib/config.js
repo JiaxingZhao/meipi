@@ -37,9 +37,12 @@ export function sessionKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}session:${bookKey}:${chapterId}`;
 }
 
-// result key 的值是 { [段落id]: { start, end, label, skippable, spans } }，只给内容脚本画高亮用。
-// spans 是这一段里要划线的句子 [[start, end, type], ...]，start 和 end 是字节 offset，
-// type 是 MARK_TYPE_IDS 之一，决定画哪种线型（缺失或未知时按 claim 处理）。
+// result key 的值是 { [段落id]: { start, end, label, skippable, batch, spans } }，只给内容脚本画高亮用。
+// spans 是模型给出的候选划线句 [[start, end, type, level], ...]，start 和 end 是字节 offset，
+// type 是 MARK_TYPE_IDS 之一，决定画哪种线型（缺失或未知时按 claim 处理）；
+// level 是重要度 1、2、3（缺失或未知时按 2 处理），3 级用单独的颜色画。
+// 实际画哪些候选由 src/content/mark-select.js 按设置里的 markRatio 选出，不是全部都画。
+// batch 是这个结果由这一章的第几次成功请求写入的，选句按批分组；旧结果可能没有这个字段。
 export function resultKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}result:${bookKey}:${chapterId}`;
 }

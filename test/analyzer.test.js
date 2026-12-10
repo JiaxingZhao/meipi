@@ -291,7 +291,7 @@ test('跑完一批后 result key 立即写入，不必等整个流程结束', as
 
   const mid = storage.map.get(RKEY);
   assert.deepEqual(Object.keys(mid), ['p0', 'p100']);
-  assert.deepEqual(mid.p0, { start: 0, end: 30, label: 'evidence', skippable: false, spans: [] }); // 只含高亮需要的字段
+  assert.deepEqual(mid.p0, { start: 0, end: 30, label: 'evidence', skippable: false, batch: 1, spans: [] }); // 只含高亮需要的字段
   assert.equal(storage.map.get(SKEY).messages.length, 2);
   assert.equal(analyzer.isRunning(CH), true);
   assert.deepEqual([...analyzer.getInflight(CH)], ['p200', 'p300']);
@@ -662,14 +662,14 @@ test('生成清单失败：返回错误，不改变 session.messages', async () 
   assert.equal(session.batches.at(-1).ok, false);
 });
 
-test('结果带 marks、spans（带类型的三元组）、chars、keyChars，result key 只带 start、end、label、skippable、spans', async () => {
+test('结果带 batch、marks、spans（带类型和重要度的四元组）、chars、keyChars，result key 只带 start、end、label、skippable、batch、spans', async () => {
   const list = [withUnits(para(0), 3), withUnits(para(1), 3), withUnits(para(2), 2)];
   const { analyzer, client, storage } = setup({
     handler: ({ ids }) => ({
       content: validContent(ids, {
         keys: {
-          // p0：类型的顺序和编号的顺序交错，结果要按编号排
-          p0: { claim: [3], method: [1], fact: [2] },
+          // p0：类型的顺序和编号的顺序交错，结果要按编号排；top 和 minor 决定重要度
+          p0: { claim: [3], method: [1], fact: [2], top: [3], minor: [1] },
           // p100：旧格式的数组，当成 claim，里面有越界和重复的编号
           p100: [2, 2, 9, 0],
           // p200 不划线
@@ -692,15 +692,16 @@ test('结果带 marks、spans（带类型的三元组）、chars、keyChars，re
     skippable: false,
     summary: '概括p0',
     reason: '',
+    batch: 1,
     marks: [
-      { n: 1, type: 'method', level: 2 },
+      { n: 1, type: 'method', level: 1 },
       { n: 2, type: 'fact', level: 2 },
-      { n: 3, type: 'claim', level: 2 },
+      { n: 3, type: 'claim', level: 3 },
     ],
     spans: [
-      [0, 9, 'method'],
-      [9, 18, 'fact'],
-      [18, 27, 'claim'],
+      [0, 9, 'method', 1],
+      [9, 18, 'fact', 2],
+      [18, 27, 'claim', 3],
     ],
     chars: 10, // 整段正文的字数
     keyChars: 24, // 三句各 8 个字
@@ -712,8 +713,9 @@ test('结果带 marks、spans（带类型的三元组）、chars、keyChars，re
     skippable: false,
     summary: '概括p100',
     reason: '',
+    batch: 1,
     marks: [{ n: 2, type: 'claim', level: 2 }],
-    spans: [[109, 118, 'claim']],
+    spans: [[109, 118, 'claim', 2]],
     chars: 10,
     keyChars: 8,
   });
@@ -729,17 +731,91 @@ test('结果带 marks、spans（带类型的三元组）、chars、keyChars，re
     end: 30,
     label: 'evidence',
     skippable: false,
+    batch: 1,
     spans: [
-      [0, 9, 'method'],
-      [9, 18, 'fact'],
-      [18, 27, 'claim'],
+      [0, 9, 'method', 1],
+      [9, 18, 'fact', 2],
+      [18, 27, 'claim', 3],
     ],
   });
-  assert.deepEqual(compact.p100.spans, [[109, 118, 'claim']]);
+  assert.deepEqual(compact.p100.spans, [[109, 118, 'claim', 2]]);
   assert.deepEqual(compact.p200.spans, []);
   for (const r of Object.values(compact)) {
-    assert.deepEqual(Object.keys(r).sort(), ['end', 'label', 'skippable', 'spans', 'start']);
+    assert.deepEqual(Object.keys(r).sort(), ['batch', 'end', 'label', 'skippable', 'spans', 'start']);
   }
+});
+
+test('batch：同一次成功请求写入的段落 batch 相同，不同请求依次加一，session.batchSeq 记着最后一个', async () => {
+  const { analyzer, client, storage } = setup({ maxBatchChars: 20 });
+  assert.equal(emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }).batchSeq, 0);
+  await analyzer.analyzePending(CH, paras(4)); // 每批两段（每段 10 个字）
+  assert.equal(client.calls.length, 2);
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(
+    ['p0', 'p100', 'p200', 'p300'].map((id) => session.results[id].batch),
+    [1, 1, 2, 2],
+  );
+  assert.equal(session.batchSeq, 2);
+  const compact = storage.map.get(RKEY);
+  assert.deepEqual(['p0', 'p100', 'p200', 'p300'].map((id) => compact[id].batch), [1, 1, 2, 2]);
+
+  // 之后的请求接着往下数，已有结果的 batch 不变
+  await analyzer.analyzePending(CH, paras(5));
+  const after = storage.map.get(SKEY);
+  assert.equal(after.results.p400.batch, 3);
+  assert.equal(after.results.p0.batch, 1);
+  assert.equal(after.batchSeq, 3);
+});
+
+test('batch：请求被截断后拆成两半重试，两半各算一批；失败的请求不占批号', async () => {
+  const { analyzer, storage } = setup({
+    handler: ({ idx }) => (idx === 0 ? { content: '{"paragraphs":[{"id":"p0"', finishReason: 'length' } : undefined),
+  });
+  await analyzer.analyzePending(CH, paras(4));
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(
+    ['p0', 'p100', 'p200', 'p300'].map((id) => session.results[id].batch),
+    [1, 1, 2, 2],
+  );
+  assert.equal(session.batchSeq, 2);
+});
+
+test('batch：缺失后重试的段落进入新的一批', async () => {
+  const { analyzer, storage } = setup({
+    handler: ({ idx, ids }) => ({ content: validContent(ids, { omit: idx === 0 ? ['p100'] : [] }) }),
+  });
+  await analyzer.analyzePending(CH, paras(2));
+  assert.equal(storage.map.get(SKEY).results.p0.batch, 1);
+  assert.ok(!Object.hasOwn(storage.map.get(SKEY).results, 'p100'));
+  await analyzer.analyzePending(CH, paras(2));
+  const session = storage.map.get(SKEY);
+  assert.equal(session.results.p100.batch, 2);
+  assert.equal(session.results.p0.batch, 1);
+});
+
+test('batch：存储里的 session 缺 batchSeq 时补 0，且不小于已有结果里最大的 batch；没有 batch 的结果在 compact 里不带这个字段', async () => {
+  const storage = mockStorage();
+  storage.map.set(SKEY, {
+    ...emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: '示例之书' }),
+    results: {
+      p0: { start: 0, end: 30, label: 'evidence', skippable: false, summary: 's', reason: '' },
+      p100: { start: 100, end: 130, label: 'evidence', skippable: false, summary: 's', reason: '', batch: 5, spans: [] },
+    },
+  });
+  delete storage.map.get(SKEY).batchSeq;
+  const { analyzer } = setup({ storage });
+  const loaded = await analyzer.getSession(CH);
+  assert.equal(loaded.batchSeq, 5);
+  await analyzer.analyzePending(CH, paras(3));
+  const session = storage.map.get(SKEY);
+  assert.equal(session.results.p200.batch, 6);
+  const compact = storage.map.get(RKEY);
+  assert.ok(!Object.hasOwn(compact.p0, 'batch'));
+  assert.equal(compact.p100.batch, 5);
+
+  const empty = mockStorage();
+  empty.map.set(SKEY, { ...emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }), batchSeq: 'abc' });
+  assert.equal((await setup({ storage: empty }).analyzer.getSession(CH)).batchSeq, 0);
 });
 
 test('可跳过的段落：marks 被强制清空，spans 为空数组', async () => {
@@ -886,7 +962,7 @@ test('已分析段落的 end 随后续加载变长时，只同步 end，不重�
   const first = withUnits(para(0, { partialEnd: true }), 2);
   await analyzer.analyzePending(CH, [first], { includeTrailing: true });
   const before = structuredClone(storage.map.get(SKEY).results.p0);
-  assert.deepEqual(before.spans, [[0, 9, 'fact']]);
+  assert.deepEqual(before.spans, [[0, 9, 'fact', 2]]);
 
   // 之后加载了更多页：同一个段落变长，单元也变多了
   const longer = { ...withUnits(para(0), 4), end: 60 };
@@ -894,23 +970,23 @@ test('已分析段落的 end 随后续加载变长时，只同步 end，不重�
   const after = storage.map.get(SKEY).results.p0;
   assert.equal(after.end, 60);
   assert.deepEqual({ ...after, end: before.end }, before);
-  assert.deepEqual(storage.map.get(RKEY).p0.spans, [[0, 9, 'fact']]);
+  assert.deepEqual(storage.map.get(RKEY).p0.spans, [[0, 9, 'fact', 2]]);
 });
 
-test('keySentences：按 spans 取划线句，返回 { type, text }，type 取自 span 的第三项', () => {
+test('keySentences：按 spans 取划线句，返回 { type, level, text }，type 取自 span 的第三项，level 取自第四项', () => {
   const p = withUnits(para(0), 4);
   const base = { label: 'evidence', skippable: false };
   // 类型不按编号排列，返回顺序跟 spans 的顺序
   assert.deepEqual(
     keySentences(p, {
       ...base,
-      marks: [{ n: 1, type: 'method' }, { n: 2, type: 'claim' }, { n: 4, type: 'fact' }],
-      spans: [[0, 9, 'method'], [9, 18, 'claim'], [27, 36, 'fact']],
+      marks: [{ n: 1, type: 'method', level: 1 }, { n: 2, type: 'claim', level: 3 }, { n: 4, type: 'fact', level: 2 }],
+      spans: [[0, 9, 'method', 1], [9, 18, 'claim', 3], [27, 36, 'fact', 2]],
     }),
     [
-      { type: 'method', text: '第1句话的文字。' },
-      { type: 'claim', text: '第2句话的文字。' },
-      { type: 'fact', text: '第4句话的文字。' },
+      { type: 'method', level: 1, text: '第1句话的文字。' },
+      { type: 'claim', level: 3, text: '第2句话的文字。' },
+      { type: 'fact', level: 2, text: '第4句话的文字。' },
     ],
   );
 });
@@ -921,12 +997,20 @@ test('keySentences：span 缺少 type 或 type 未知时当 claim', () => {
   assert.deepEqual(
     keySentences(p, { ...base, spans: [[0, 9], [9, 18, undefined], [18, 27, 'opinion'], [27, 36, null]] }),
     [
-      { type: 'claim', text: '第1句话的文字。' },
-      { type: 'claim', text: '第2句话的文字。' },
-      { type: 'claim', text: '第3句话的文字。' },
-      { type: 'claim', text: '第4句话的文字。' },
+      { type: 'claim', level: 2, text: '第1句话的文字。' },
+      { type: 'claim', level: 2, text: '第2句话的文字。' },
+      { type: 'claim', level: 2, text: '第3句话的文字。' },
+      { type: 'claim', level: 2, text: '第4句话的文字。' },
     ],
   );
+});
+
+test('keySentences：span 缺少 level 或 level 不是 1、2、3 时当 2 级', () => {
+  const p = withUnits(para(0), 6);
+  const base = { label: 'evidence', skippable: false, marks: [{ n: 1, type: 'claim', level: 2 }] };
+  const levels = (spans) => keySentences(p, { ...base, spans }).map((k) => k.level);
+  assert.deepEqual(levels([[0, 9, 'claim'], [9, 18, 'claim', undefined], [18, 27, 'claim', 4], [27, 36, 'claim', '3'], [36, 45, 'claim', 0], [45, 54, 'claim', null]]), [2, 2, 2, 2, 2, 2]);
+  assert.deepEqual(levels([[0, 9, 'claim', 1], [9, 18, 'claim', 2], [18, 27, 'claim', 3]]), [1, 2, 3]);
 });
 
 test('keySentences：marks 为空、缺失，或没有 spans 时返回空数组', () => {
@@ -956,11 +1040,11 @@ test('keySentences：后来加载了更多页、末尾的单元变长后，按 o
     ],
   };
   const r = { label: 'core', skippable: false, marks: [{ n: 3, type: 'method' }], spans: [[18, 27, 'method']] };
-  assert.deepEqual(keySentences(grown, r), [{ type: 'method', text: '第3句话的文字，后来才加载出来的后半句。' }]);
+  assert.deepEqual(keySentences(grown, r), [{ type: 'method', level: 2, text: '第3句话的文字，后来才加载出来的后半句。' }]);
   // 相邻的单元只是首尾相接，不算重叠
   assert.deepEqual(
     keySentences(grown, { ...r, marks: [{ n: 2, type: 'fact' }], spans: [[9, 18, 'fact']] }),
-    [{ type: 'fact', text: '第2句话的文字。' }],
+    [{ type: 'fact', level: 2, text: '第2句话的文字。' }],
   );
 });
 
@@ -982,6 +1066,19 @@ test('summarizeResults：已分析段数、各类段数、各类划线句数、�
   assert.equal(r.chars, 400);
   assert.equal(r.keyChars, 50);
   assert.equal(r.ratio, 50 / 400);
+  assert.deepEqual(r.byLevel, { 1: 0, 2: 6, 3: 0 }); // 没有第四项的旧 span 都算 2 级
+});
+
+test('summarizeResults：byLevel 按 spans 的第四项统计各重要度的句数，缺失或不是 1、2、3 的算 2 级', () => {
+  const r = summarizeResults({
+    p0: { label: 'core', skippable: false, chars: 100, keyChars: 30, spans: [[0, 9, 'claim', 3], [9, 18, 'method', 1], [18, 27, 'fact', 2]] },
+    p1: { label: 'evidence', skippable: false, chars: 100, keyChars: 20, spans: [[0, 9, 'fact', 3], [9, 18, 'fact', 7], [18, 27, 'fact'], 'x', null] },
+  });
+  assert.deepEqual(r.byLevel, { 1: 1, 2: 3, 3: 2 });
+  assert.deepEqual(r.byMark, { claim: 1, method: 1, fact: 4 });
+  // 候选划线占比仍是全部划线句的字数除以正文字数
+  assert.equal(r.ratio, 50 / 200);
+  assert.deepEqual(summarizeResults({}).byLevel, { 1: 0, 2: 0, 3: 0 });
 });
 
 test('summarizeResults：spans 里缺 type 或 type 未知的算 claim，畸形的 span 不计', () => {

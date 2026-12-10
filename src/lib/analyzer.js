@@ -45,6 +45,7 @@ export function emptySession({ bookKey, chapterId, bookTitle }) {
     terms: [], // 已弃用：术语改存整本书的缓存，这个字段只为兼容旧数据保留
     checklist: null, // { overview, checklist, covered, chapterEnd, at }
     rolling: null, // 中途整理的结果 { points, covered, at }
+    batchSeq: 0, // 已成功写入结果的批次数，每次成功的请求加一，结果里的 batch 取自它
     usage: zeroUsage(),
     batches: [],
   };
@@ -67,6 +68,12 @@ function normalizeSession(stored, base) {
     : [];
   s.terms = Array.isArray(s.terms) ? s.terms : [];
   s.rolling = s.rolling && typeof s.rolling === 'object' ? s.rolling : null;
+  // batchSeq 不能小于已有结果里最大的 batch，否则新批次会和旧批次重号，选句时被当成同一批
+  let maxBatch = 0;
+  for (const r of Object.values(s.results)) {
+    if (r && Number.isInteger(r.batch) && r.batch > maxBatch) maxBatch = r.batch;
+  }
+  s.batchSeq = Number.isInteger(s.batchSeq) && s.batchSeq >= maxBatch ? s.batchSeq : maxBatch;
   s.usage = { ...zeroUsage(), ...(s.usage || {}) };
   s.batches = Array.isArray(s.batches) ? s.batches : [];
   return s;
@@ -129,7 +136,12 @@ function markTypeOf(span) {
   return MARK_TYPE_IDS.includes(span[2]) ? span[2] : 'claim';
 }
 
-// 一个段落里被划线的句子，给侧边栏卡片显示用，返回 [{ type, text }]。marks 为空时返回空数组。
+// 划线句的重要度：span 的第四项，1、2、3。缺失或不是这三个值时按 2 处理（和 mark-select.js、内容脚本一致）。
+function markLevelOf(span) {
+  return span[3] === 1 || span[3] === 3 ? span[3] : 2;
+}
+
+// 一个段落里被划线的句子，给侧边栏卡片显示用，返回 [{ type, level, text }]。marks 为空时返回空数组。
 // 按 spans（字节 offset）找单元，而不是按 marks 的编号取 units[n-1]：结果是按分析当时的切句存的，
 // 后来加载了更多页，段落末尾的单元可能变长、编号可能对不上，用 offset 才能始终对应正文上划线的位置。
 // 与 span 有重叠的单元都算，所以单元变长时显示的是变长后的整句。
@@ -143,19 +155,21 @@ export function keySentences(p, result) {
       .filter((u) => u.start < span[1] && u.end > span[0])
       .map((u) => u.text)
       .join('');
-    if (text) out.push({ type: markTypeOf(span), text });
+    if (text) out.push({ type: markTypeOf(span), level: markLevelOf(span), text });
   }
   return out;
 }
 
 // 汇总一章的分析结果，给调试 tab 用。
-// 返回 { analyzed, byLabel, byMark, skippable, keyChars, chars, ratio }：
+// 返回 { analyzed, byLabel, byMark, byLevel, skippable, keyChars, chars, ratio }：
 //   analyzed：有结果的段落数；byLabel：各类段落数；skippable：可跳过的段落数
 //   byMark：{ claim, method, fact }，各类划线句的数量，按 spans 计，缺 type 或 type 未知的算 claim
-//   keyChars、chars：划线字数合计、正文字数合计，只统计带 chars 字段的结果（旧结果没有）
-//   ratio：划线占比 keyChars / chars，chars 合计为 0 时是 null
+//   byLevel：{ 1, 2, 3 }，各重要度的划线句数量，按 spans 计，缺 level 或 level 不是 1、2、3 的算 2
+//   keyChars、chars：候选划线字数合计（模型给出的全部划线句）、正文字数合计，只统计带 chars 字段的结果（旧结果没有）
+//   ratio：候选划线占比 keyChars / chars，chars 合计为 0 时是 null。这只是模型给出的候选，
+//     实际画出来的占比还要经过 mark-select.js 按设置里的比例选句，由侧边栏另算。
 export function summarizeResults(results) {
-  const out = { analyzed: 0, byLabel: {}, byMark: {}, skippable: 0, keyChars: 0, chars: 0, ratio: null };
+  const out = { analyzed: 0, byLabel: {}, byMark: {}, byLevel: { 1: 0, 2: 0, 3: 0 }, skippable: 0, keyChars: 0, chars: 0, ratio: null };
   for (const id of LABEL_IDS) out.byLabel[id] = 0;
   for (const id of MARK_TYPE_IDS) out.byMark[id] = 0;
   for (const r of Object.values(results || {})) {
@@ -164,7 +178,11 @@ export function summarizeResults(results) {
     if (Object.hasOwn(out.byLabel, r.label)) out.byLabel[r.label] += 1;
     if (r.skippable === true) out.skippable += 1;
     if (Array.isArray(r.spans)) {
-      for (const span of r.spans) if (Array.isArray(span)) out.byMark[markTypeOf(span)] += 1;
+      for (const span of r.spans) {
+        if (!Array.isArray(span)) continue;
+        out.byMark[markTypeOf(span)] += 1;
+        out.byLevel[markLevelOf(span)] += 1;
+      }
     }
     if (Number.isFinite(r.chars)) {
       out.chars += r.chars;
@@ -333,7 +351,8 @@ export function createAnalyzer({
     return sessions.get(session.chapterId) !== session;
   }
 
-  // 高亮只需要 start、end、label、skippable、spans（[start, end, type] 三元组的数组）。
+  // 高亮只需要 start、end、label、skippable、batch、spans（[start, end, type, level] 的数组）。
+  // batch 是这个结果由第几批请求写入的，选句按批分组（mark-select.js）；没有 batch 的旧结果不写这个字段。
   function compactResults(session) {
     const out = {};
     for (const [id, r] of Object.entries(session.results)) {
@@ -342,6 +361,7 @@ export function createAnalyzer({
         end: r.end,
         label: r.label,
         skippable: r.skippable,
+        ...(Number.isFinite(r.batch) ? { batch: r.batch } : {}),
         spans: Array.isArray(r.spans) ? r.spans : [],
       };
     }
@@ -467,13 +487,16 @@ export function createAnalyzer({
     // 至少有一个有效结果：这一轮计入对话历史。assistant 存原始字符串，不要 parse 后再序列化。
     session.messages.push({ role: 'user', content: userContent }, { role: 'assistant', content: resp.content });
     const byId = new Map(texts.map((p) => [p.id, p]));
+    // 同一次成功请求写入的段落同属一批。请求被截断后拆成两半重试时，两半各是一次成功请求，各算一批。
+    session.batchSeq += 1;
+    const batch = session.batchSeq;
     for (const id of okIds) {
       const p = byId.get(id);
       const r = v.results[id];
-      // marks 是 [{ n, type }]，按 n 升序。spans：每个 mark 对应单元的 [start, end, type]（start、end 是字节 offset）。
+      // marks 是 [{ n, type, level }]，按 n 升序。spans：每个 mark 对应单元的 [start, end, type, level]（start、end 是字节 offset）。
       // chars 和 keyChars 按同一种方式计字（码点数），后者是划线单元的字数合计，前者是整段正文的字数。
       const units = unitsOf(p);
-      const spans = r.marks.map(({ n, type }) => [units[n - 1].start, units[n - 1].end, type]);
+      const spans = r.marks.map(({ n, type, level }) => [units[n - 1].start, units[n - 1].end, type, level]);
       const keyChars = r.marks.reduce((sum, { n }) => sum + Array.from(units[n - 1].text).length, 0);
       session.results[id] = {
         start: p.start,
@@ -482,6 +505,7 @@ export function createAnalyzer({
         skippable: r.skippable,
         summary: r.summary,
         reason: r.reason,
+        batch,
         marks: r.marks,
         spans,
         chars: Array.from(p.text).length,
