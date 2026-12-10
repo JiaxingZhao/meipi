@@ -12,6 +12,13 @@
 // 术语整本书共用一份缓存（termsKey），一个术语整本书只解释一次：每批发送前，把缓存里出现在本批正文里的术语名
 // 列在这一批的 user 消息里，让模型不再重复解释；模型新给出的术语追加进缓存。session.terms 不再写入。
 //
+// 重点句（3 级）按小节选，不由每段的 key 给出：小节结束、而且小节里的段落都有着落之后（见 sections.js 的 readySections），
+// 在批次的 user 消息里列出这些小节，模型在 sectionTop 里给出 [{ id, n }]；这一轮没有批次可以捎带时（比如章节切换时
+// 最后一节才结束），单独发一次请求。sectionTop 写完批次结果之后应用：把对应句子的重要度改成 3，找不到时插入一句。
+// 小节记进 session.sectionTops 就算处理过，之后不再列出，即使模型对它什么也没给。
+// 这会改动前面批次已经写好的 spans，所以那一批的选句（mark-select.js 按批分组）可能因此变化。这是已知的取舍：
+// 预加载通常领先于阅读位置，被改动的多半是读者还没读到的页。
+//
 // session 里记着 promptVersion。读出来的 session 版本与当前 PROMPT_VERSION 不一致（包括没有这个字段的
 // v0.1 旧数据）就整个丢弃、按空 session 处理：旧对话历史是旧格式，和新提示词混用会让模型照着旧格式输出 key。
 // 存储里的旧数据在下次 persist 时被覆盖。
@@ -25,8 +32,10 @@ import {
   buildBatchMessage,
   buildChecklistMessage,
   buildMergeMessage,
+  buildSectionTopMessage,
 } from './prompt.js';
-import { parseModelJson, validateBatch, validateChecklist, validateMerge } from './validate.js';
+import { readySections } from './sections.js';
+import { parseModelJson, validateBatch, validateChecklist, validateMerge, validateSectionTop } from './validate.js';
 
 function zeroUsage() {
   return { requests: 0, promptHit: 0, promptMiss: 0, completion: 0 };
@@ -46,6 +55,8 @@ export function emptySession({ bookKey, chapterId, bookTitle }) {
     checklist: null, // { overview, checklist, covered, chapterEnd, at }
     rolling: null, // 中途整理的结果 { points, covered, at }
     batchSeq: 0, // 已成功写入结果的批次数，每次成功的请求加一，结果里的 batch 取自它
+    sectionTops: {}, // { 小节id: { picks: [[段落id, 句子编号]], at } }，有记录的小节就是处理过了；picks 是真正标成 3 级的句子
+    sectionTopFailures: {}, // { 小节id: 单独的小节重点请求失败的次数 }，达到上限后按"没有重点"记进 sectionTops
     usage: zeroUsage(),
     batches: [],
   };
@@ -74,9 +85,31 @@ function normalizeSession(stored, base) {
     if (r && Number.isInteger(r.batch) && r.batch > maxBatch) maxBatch = r.batch;
   }
   s.batchSeq = Number.isInteger(s.batchSeq) && s.batchSeq >= maxBatch ? s.batchSeq : maxBatch;
+  s.sectionTops = cleanSectionTops(s.sectionTops);
+  s.sectionTopFailures = cleanCounts(s.sectionTopFailures);
   s.usage = { ...zeroUsage(), ...(s.usage || {}) };
   s.batches = Array.isArray(s.batches) ? s.batches : [];
   return s;
+}
+
+// 存储里的 sectionTops：只留 picks 是数组的记录，picks 里只留 [段落id, 句子编号]。
+function cleanSectionTops(value) {
+  const out = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const [id, rec] of Object.entries(value)) {
+    if (!rec || typeof rec !== 'object' || !Array.isArray(rec.picks)) continue;
+    const picks = rec.picks.filter((x) => Array.isArray(x) && typeof x[0] === 'string' && Number.isInteger(x[1])).map((x) => [x[0], x[1]]);
+    out[id] = { picks, at: Number.isFinite(rec.at) ? rec.at : 0 };
+  }
+  return out;
+}
+
+// { id: 次数 }：只留值是非负整数的项。
+function cleanCounts(value) {
+  const out = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  for (const [id, n] of Object.entries(value)) if (Number.isInteger(n) && n >= 0) out[id] = n;
+  return out;
 }
 
 // 把 API 返回的 usage 换算成 { promptHit, promptMiss, completion }。
@@ -273,7 +306,7 @@ export function createAnalyzer({
   function getFlow(chapterId) {
     let flow = flows.get(chapterId);
     if (!flow) {
-      flow = { promise: null, rerun: null, inflight: new Set() };
+      flow = { promise: null, rerun: null, inflight: new Set(), sectionInflight: new Set() };
       flows.set(chapterId, flow);
     }
     return flow;
@@ -411,7 +444,71 @@ export function createAnalyzer({
     addUsage(session.usage, call.usage, call.requests);
   }
 
-  async function processBatch(session, flow, items, isSupplement) {
+  // 现在可以请模型选重点的小节，最多 ANALYZE.maxSectionsPerBatch 节，多出的留到下一次。
+  //   ctx：{ paragraphs, chapterEnd }，paragraphs 是整章的段落（含标题），chapterEnd 表示这一章已经读完（最后一节也算结束）。
+  //   batchIds：这一批正要发送的正文段落 id；单独的小节重点请求没有批次，传空数组。
+  function readyFor(session, ctx, batchIds) {
+    return readySections(ctx.paragraphs, {
+      results: session.results,
+      failures: session.failures,
+      maxFailures: ANALYZE.maxFailures,
+      done: session.sectionTops,
+      batchIds,
+      chapterEnd: ctx.chapterEnd,
+      maxChars: ANALYZE.sectionMaxChars,
+    }).slice(0, ANALYZE.maxSectionsPerBatch);
+  }
+
+  // 把 sectionTop 里的一句标成 3 级，返回是否真的标上了：
+  //   1. 这一段的 marks 里有同样编号的一项：把它和对应的 span 的重要度都改成 3（marks 和 spans 一一对应）；
+  //   2. 没有这一项，但是段落的单元可以从 paragraphs 里拿到、编号在范围内、而且这一段不可跳过：
+  //      插入一个新的 mark { n, type: 'claim', level: 3 } 和对应的 span，按编号排序，keyChars 同步增加；
+  //   3. 都不满足就忽略。
+  // 第 2 种情况用的是现在的单元：段落末尾如果在分析之后又加载变长了，模型看到的编号可能和现在的单元对不上，
+  // 最坏的结果是标到了相邻的一句，不会越界。
+  function applyPick(session, byId, id, n) {
+    const r = Object.hasOwn(session.results, id) ? session.results[id] : null;
+    if (!r) return false;
+    const marks = Array.isArray(r.marks) ? r.marks : [];
+    const spans = Array.isArray(r.spans) ? r.spans : [];
+    if (marks.length !== spans.length) return false;
+    const at = marks.findIndex((m) => m && m.n === n);
+    if (at >= 0) {
+      marks[at].level = 3;
+      spans[at] = [spans[at][0], spans[at][1], spans[at][2], 3];
+      return true;
+    }
+    if (r.skippable !== false) return false;
+    const p = byId.get(id);
+    const unit = p ? unitsOf(p)[n - 1] : null;
+    if (!unit) return false;
+    let i = marks.findIndex((m) => m.n > n);
+    if (i < 0) i = marks.length;
+    marks.splice(i, 0, { n, type: 'claim', level: 3 });
+    spans.splice(i, 0, [unit.start, unit.end, 'claim', 3]);
+    r.marks = marks;
+    r.spans = spans;
+    r.keyChars = (Number.isFinite(r.keyChars) ? r.keyChars : 0) + Array.from(unit.text).length;
+    return true;
+  }
+
+  // 应用一次请求里的 sectionTop，并把这次列出的所有小节记进 session.sectionTops（模型什么也没给也是结论，之后不再列）。
+  // picks 是 validateSectionTop 的结果。记录里的 picks 只放真正标上了的句子。返回标上的句数。
+  function applySectionTops(session, ctx, listed, picks) {
+    const byId = new Map(ctx.paragraphs.filter((p) => p && p.kind === 'text').map((p) => [p.id, p]));
+    let tops = 0;
+    for (const s of listed) {
+      const applied = [];
+      for (const pk of picks) {
+        if (pk.section === s.id && applyPick(session, byId, pk.id, pk.n)) applied.push([pk.id, pk.n]);
+      }
+      tops += applied.length;
+      session.sectionTops[s.id] = { picks: applied, at: now() };
+    }
+    return tops;
+  }
+
+  async function processBatch(session, flow, items, isSupplement, ctx) {
     if (isStale(session)) return;
     const texts = items.filter((p) => p.kind !== 'heading');
     const ids = texts.map((p) => p.id);
@@ -424,6 +521,9 @@ export function createAnalyzer({
     const knownTerms = termsInText(termsCache.items, texts.map((p) => p.text).join('\n'))
       .slice(0, ANALYZE.maxKnownTerms)
       .map((t) => t.term);
+    // 已经结束、段落都有着落的小节（本批的段落算有着落）一起列在这一批的消息里，模型在 sectionTop 里给出重点句。
+    // 拆半重试时每一半重新计算：只有这一半的段落算有着落，另一半的段落还没有结果。
+    const listed = readyFor(session, ctx, ids);
     const userContent = buildBatchMessage({
       bookTitle: session.bookTitle,
       chapterId: session.chapterId,
@@ -431,10 +531,12 @@ export function createAnalyzer({
       isFirstTurn: session.messages.length === 0,
       isSupplement,
       knownTerms,
+      sections: listed.map((s) => ({ heading: s.heading, ids: s.ids })),
     });
     const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...session.messages, { role: 'user', content: userContent }];
 
     flow.inflight = new Set(ids);
+    flow.sectionInflight = new Set(listed.map((s) => s.id));
     onChange(session.chapterId);
 
     let call;
@@ -442,7 +544,7 @@ export function createAnalyzer({
       call = await callModel(messages);
     } catch (err) {
       // 接口或网络错误：不算这些段落的失败，否则 key 填错时每个段落会白白用掉两次机会。
-      pushLog(session, { ms: 0, paragraphs: ids.length, chars, usage: usageOf(null), ok: false, error: errorText(err) });
+      pushLog(session, { ms: 0, paragraphs: ids.length, chars, usage: usageOf(null), ok: false, error: errorText(err), sections: listed.length, tops: 0 });
       await persist(session);
       throw err;
     }
@@ -450,7 +552,8 @@ export function createAnalyzer({
 
     const { resp, parsed } = call;
     countUsage(session, call);
-    const logBase = { ms: call.ms, paragraphs: ids.length, chars, usage: call.usage };
+    // sections 是这一次请求里列出了几个小节，tops 是应用了几句重点句（成功时在下面改）
+    const logBase = { ms: call.ms, paragraphs: ids.length, chars, usage: call.usage, sections: listed.length, tops: 0 };
 
     if (resp.finishReason === 'length') {
       const halves = splitBatch(items);
@@ -462,7 +565,7 @@ export function createAnalyzer({
       }
       pushLog(session, { ...logBase, ok: false, error: '输出被截断（finish_reason=length），已拆成两半重试' });
       await persist(session);
-      for (const half of halves) await processBatch(session, flow, half, isSupplement);
+      for (const half of halves) await processBatch(session, flow, half, isSupplement, ctx);
       return;
     }
 
@@ -475,7 +578,7 @@ export function createAnalyzer({
     }
 
     // 模型常会让要点引用前面批次的段落，这些 id 也算有效（此时本批的结果还没写进 session.results）
-    const v = validateBatch(parsed.value, ids, unitCounts, Object.keys(session.results));
+    const v = validateBatch(parsed.value, ids, unitCounts, Object.keys(session.results), listed);
     const okIds = Object.keys(v.results);
     if (okIds.length === 0) {
       markFailed(session, ids);
@@ -515,7 +618,61 @@ export function createAnalyzer({
     markFailed(session, v.missing);
     mergeKeyPoints(session.keyPoints, v.keyPoints);
     if (addTerms(session.chapterId, v.terms)) await persistTerms();
-    pushLog(session, { ...logBase, ok: true, error: v.missing.length ? `有 ${v.missing.length} 段缺失，下次重试` : null });
+    // 本批的结果写完之后再应用 sectionTop：重点句可能在本批的段落里，也可能在前面批次的段落里（改的是前面那一批的结果）。
+    // 本批缺失的段落（v.missing）下次重试时，它所在的小节已经记为处理过，不会再选；缺失很少见，不为它特殊处理。
+    const tops = applySectionTops(session, ctx, listed, v.sectionTop);
+    pushLog(session, { ...logBase, tops, ok: true, error: v.missing.length ? `有 ${v.missing.length} 段缺失，下次重试` : null });
+    await persist(session);
+  }
+
+  // 单独的小节重点请求：这一轮没有批次可以捎带，但还有已经结束的小节没处理（典型情况是章节切换时，
+  // 最后一节因为章节结束才算结束，而这时已经没有待分析的段落；另一种是小节里个别段落失败次数用完才算有着落）。
+  // 前提是已经有对话历史。请求追加进 session.messages，和批次一样保证缓存前缀连续。
+  // 失败（空内容、被截断、不是合法 json、没有 sectionTop 数组）时，这次列出的小节各记一次 sectionTopFailures，
+  // 达到 ANALYZE.maxFailures 次后按"没有重点"记进 sectionTops，不再重试。
+  // 接口或网络错误同批次一样向上抛、不计失败次数，否则 key 填错时两次机会会白白用完。
+  // 每次 runOnce 最多发一次，最多列 ANALYZE.maxSectionsPerBatch 节。
+  async function sectionTopRequest(session, flow, ctx) {
+    if (isStale(session) || session.messages.length === 0) return;
+    const listed = readyFor(session, ctx, []);
+    if (listed.length === 0) return;
+    const userContent = buildSectionTopMessage(listed.map((s) => ({ heading: s.heading, ids: s.ids })));
+    const messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...session.messages, { role: 'user', content: userContent }];
+
+    flow.inflight = new Set();
+    flow.sectionInflight = new Set(listed.map((s) => s.id));
+    onChange(session.chapterId);
+
+    let call;
+    try {
+      call = await callModel(messages);
+    } catch (err) {
+      pushLog(session, { kind: 'section', ms: 0, paragraphs: 0, chars: 0, usage: usageOf(null), ok: false, error: errorText(err), sections: listed.length, tops: 0 });
+      await persist(session);
+      throw err;
+    }
+    if (isStale(session)) return;
+    countUsage(session, call);
+
+    const { resp, parsed } = call;
+    const logBase = { kind: 'section', ms: call.ms, paragraphs: 0, chars: 0, usage: call.usage, sections: listed.length };
+    let error = null;
+    if (resp.finishReason === 'length') error = '输出被截断（finish_reason=length）';
+    else if (!parsed.ok) error = parsed.error === 'empty' ? '返回内容为空' : '返回内容不是合法的 json';
+    else if (!parsed.value || !Array.isArray(parsed.value.sectionTop)) error = '返回里没有 sectionTop 数组';
+    if (error) {
+      for (const s of listed) {
+        const n = (session.sectionTopFailures[s.id] || 0) + 1;
+        session.sectionTopFailures[s.id] = n;
+        if (n >= ANALYZE.maxFailures) session.sectionTops[s.id] = { picks: [], at: now() };
+      }
+      pushLog(session, { ...logBase, tops: 0, ok: false, error });
+      await persist(session);
+      return;
+    }
+    session.messages.push({ role: 'user', content: userContent }, { role: 'assistant', content: resp.content });
+    const tops = applySectionTops(session, ctx, listed, validateSectionTop(parsed.value.sectionTop, listed));
+    pushLog(session, { ...logBase, tops, ok: true, error: null });
     await persist(session);
   }
 
@@ -545,7 +702,8 @@ export function createAnalyzer({
 
     await syncRanges(session, paragraphs);
     const candidates = selectCandidates(session, paragraphs, { includeTrailing });
-    if (candidates.length === 0) return { error: null };
+    // includeTrailing 为 true 表示这一章读完了（章节切换、生成清单）：最后一节也算结束，可以选重点
+    const ctx = { paragraphs, chapterEnd: includeTrailing === true };
 
     // 比已有结果里最小的 start 还靠前的段落是补充轮（用户往回翻页时出现），单独成批，不与正常段落混批。
     // 还没有任何结果时没有"前面已发送的内容"，全部按正常段落处理。
@@ -562,13 +720,16 @@ export function createAnalyzer({
         const batches = planBatches(paragraphs, group.ids, { maxChars, maxParagraphs: ANALYZE.maxBatchParagraphs });
         for (const batch of batches) {
           if (isStale(session)) return { error: null };
-          await processBatch(session, flow, batch, group.isSupplement);
+          await processBatch(session, flow, batch, group.isSupplement, ctx);
         }
       }
+      // 所有批次都跑完、没有接口错误，而且还有已经结束的小节没处理：单独请求一次。没有待分析段落时也要检查。
+      await sectionTopRequest(session, flow, ctx);
     } catch (err) {
       return { error: errorText(err) };
     } finally {
       flow.inflight = new Set();
+      flow.sectionInflight = new Set();
     }
     return { error: null };
   }
@@ -606,6 +767,7 @@ export function createAnalyzer({
         flow.promise = null;
         flow.rerun = null;
         flow.inflight = new Set();
+        flow.sectionInflight = new Set();
         onChange(chapterId);
       }
       return summary;
@@ -750,5 +912,6 @@ export function createAnalyzer({
     peek: (chapterId) => sessions.get(chapterId) || null, // 同步，只看内存缓存
     isRunning: (chapterId) => Boolean(flows.get(chapterId) && flows.get(chapterId).promise),
     getInflight: (chapterId) => (flows.get(chapterId) ? flows.get(chapterId).inflight : new Set()),
+    getInflightSections: (chapterId) => (flows.get(chapterId) ? flows.get(chapterId).sectionInflight : new Set()), // 正在请求选重点的小节 id
   };
 }
