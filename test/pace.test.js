@@ -991,6 +991,23 @@ test('readPos：读不到页脚时用工具栏里的页码；两处都有时只�
   assert.deepEqual(await flipSamples({ footer: ['100 / 353'], toolbar: '5 / 353' }, { footer: ['100 / 353'], toolbar: '9 / 353' }), []);
 });
 
+test('readPos：见过页脚之后页脚暂时不见了，不改用工具栏（左栏的页码），这一屏接着计时', async () => {
+  const page = startPage();
+  page.setFooter(['209 / 353', '211 / 353']);
+  page.setToolbar('209 / 353');
+  page.position(['p0']);
+  await flush();
+  page.advance(10_000);
+  page.setFooter(null); // 页脚短暂不见了，工具栏还是左栏的 209
+  page.position(['p0b']);
+  page.advance(10_000);
+  page.setFooter(['213 / 353', '215 / 353']);
+  page.setToolbar('213 / 353');
+  page.position(['p1']);
+  // 混用的话：211 到 209 算往回翻，209 到 215 记成 10 秒 6 页
+  assert.deepEqual(page.samples(), [[20, 4]]);
+});
+
 test('readPos：读不到的各种情况（总页数不一致、页码大于总页数、不是正整数、没有数字、没有元素）都当作没有位置', async () => {
   const unreadable = [
     { footer: ['209 / 353', '211 / 400'] },

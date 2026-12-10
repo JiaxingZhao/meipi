@@ -42,7 +42,7 @@
   const SPAN_CLASS = 'dra-pace'; // content.js 的 MutationObserver 也按这个类名忽略自己的变动
   const MARKER = '当前阅读至';
   const PCT_RE = /当前阅读至\s*(\d+(?:\.\d+)?)\s*%/; // 只用来认出宿主元素，不读它的数字
-  const FOOTER_SELECTORS = ['.iget-reader-footer-pages', '.book-pages .page']; // 页脚的全书页码，前一个没有时才找后一个
+  const FOOTER_SELECTORS = ['.iget-reader-footer-pages', '.book-pages .page']; // 页脚的全书页码；工具栏的只在这次页面加载里一直没见过页脚时用
   const POS_RE = /(\d+)\s*\/\s*(\d+)/g; // "209 / 353"
   const MAX_LEVELS = 3; // 找宿主时，从文本节点的父元素算起最多看这么多层
   const DEBOUNCE_MS = 200; // DOM 变动后重新显示的去抖间隔
@@ -59,6 +59,7 @@
   let loadSeq = 0; // 每次换书加一，用来丢弃已经过期的读取结果
   let pendingFeed = false; // 记录还在读取时收到过位置通知，读回来之后补一次
   let lastPos = null; // 最近一次交给追踪器的位置 { page, total }，读不到时为 null
+  let footerSeen = false; // 这次页面加载里见过页脚的页码元素没有，见过之后不再用工具栏的页码（见 readPos）
   // 计时条件的三个来源：页面可见、窗口焦点、锁屏。页面可见和没锁屏决定暂停与否，窗口焦点决定追踪器按专注还是离开计时。
   // focused 和 locked 在收到后台的消息之前用默认值：有焦点、没锁屏。
   let visible = document.visibilityState === 'visible';
@@ -148,12 +149,12 @@
   // 两个页码是各自独立的子元素，textContent 拼起来可能没有分隔，成了"209 / 353211 / 353"，
   // 整段去匹配会把 353211 当成总页数，所以有子元素时每个子元素单独匹配。
   // 没有匹配、数字不是正整数、几个页码的总页数不一致、页码大于总页数，都当作读不到。
+  // 工具栏的页码只在这次页面加载里一直没见过页脚时才用：工具栏显示的是左栏的页码，页脚取的是右栏的，
+  // 两处混用的话，页脚短暂找不到的那一下会读成往回 2 页、再往前 2 页，记出一个不准的样本。
   function readPos() {
-    let el = null;
-    for (const selector of FOOTER_SELECTORS) {
-      el = document.querySelector(selector);
-      if (el) break;
-    }
+    let el = document.querySelector(FOOTER_SELECTORS[0]);
+    if (el) footerSeen = true;
+    else if (!footerSeen) el = document.querySelector(FOOTER_SELECTORS[1]);
     if (!el) return null;
     const texts = el.children && el.children.length > 0 ? Array.from(el.children, (c) => c.textContent) : [el.textContent];
     let page = 0;
