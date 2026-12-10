@@ -44,6 +44,8 @@ div.reader-book-wrapper
 
 ### 2.2 DeepSeek API（2026-12-09 查过官方文档）
 
+v0.17 起模型服务商可选，DeepSeek 仍是默认，请求不变；智谱 GLM 见第 24 节。
+
 - 接口：`POST https://api.deepseek.com/chat/completions`，格式和 OpenAI 兼容。请求头 `Authorization: Bearer <key>`。
 - 模型名：默认 `deepseek-flash`（DeepSeek-V4.1-Flash），也可以选 `deepseek-v4-pro`。不要写成 `deepseek-chat`。
 - 思考模式默认是开着的，所以请求体里必须显式传 `"thinking": {"type": "disabled"}`。关掉思考后 temperature 才生效，速度也更快。
@@ -227,6 +229,8 @@ paragraphs 必须包含本次发送的每一个段落 id，只能包含这些 id
 - `validateChecklist(value, knownIds)`：overview 转成字符串。checklist 每项要有非空的 point，paragraphIds 里只保留 knownIds 中存在的 id。
 
 ### 4.7 deepseek.js
+
+v0.17 起 chatJson 多一个 `provider` 参数，请求体里思考和 JSON 相关的字段、max_tokens 的余量、temperature 的上限由 `providers.js` 的 `requestOptions` 给出，见第 24 节；选 DeepSeek 时下面写的请求体不变。
 
 ```
 export async function chatJson({ baseUrl, apiKey, model, messages, maxTokens, temperature, fetchImpl = fetch, timeoutMs = 120000 })
@@ -987,7 +991,7 @@ v4 还没有在用户的浏览器里用过，但为了安全仍然升到 5。
 设置页分三组：
 
 1. "显示"：划线配色下拉框（选项来自 `LS.SCHEME_IDS`，显示名取方案的 name）和划线比例下拉框。两个都是改动立即保存，不走"保存"按钮，保存后重画正文划线和图例。
-2. "接口"：API key、baseUrl、模型、temperature、每批字数上限，以及"保存""测试连接"，逻辑不变。
+2. "接口"：API key、baseUrl、模型、temperature、每批字数上限，以及"保存""测试连接"，逻辑不变（v0.17 起最上面多一个"服务商"下拉框，见第 24 节）。
 3. "调试信息"：默认收起的折叠块，展开状态记在 `state.ui.debugOpen`。里面是原来调试 tab 的全部内容（书、usage、统计、导出样本和清除本章缓存按钮、页列表、分段预览、批次日志）。
 
 调试信息的刷新规则：
@@ -1387,3 +1391,75 @@ covered 为什么看总数、不只看连续的一段：留后的那一页在下
 - 切到别的程序、阅读页仍在屏幕上：Console 里出现"[dra] 窗口失去焦点，每屏最多再计 5 分钟"，没有"计时暂停"，回来后出现"[dra] 窗口恢复焦点"；这段时间每屏最多算 5 分钟。把阅读页完全挡住或最小化时仍然暂停。
 - 锁屏时暂停，解锁后恢复；合盖休眠后醒来，休眠的那段不计。
 - 读到最后一页：只显示速度那半句。
+
+## 24. v0.17：接入智谱 GLM
+
+### 24.1 目的
+
+原来只接了 DeepSeek。v0.17 加一个服务商选项：DeepSeek（默认，行为完全不变）或智谱 GLM。两个服务商都是 OpenAI 兼容接口，差别在地址、模型名、思考和 JSON 输出的参数、价格和 usage 字段。
+
+### 24.2 GLM 接口的事实（2026-12 查的官方文档 docs.bigmodel.cn，没有实际调用过）
+
+- 地址：`POST https://open.bigmodel.cn/api/paas/v4/chat/completions`，请求头 `Authorization: Bearer <key>`，格式和 OpenAI 兼容。所以 baseUrl 是 `https://open.bigmodel.cn/api/paas/v4`，chatJson 现有的拼法（baseUrl + `/chat/completions`）直接可用。
+- 模型名写小写：`glm-5.4`、`glm-5.3`、`glm-5.3-flash`、`glm-5.3-flashx`、`glm-5.2`、`glm-5.1`、`glm-4.7`、`glm-4.7-flash`。
+- thinking：`{"type": "enabled" | "disabled"}`，默认 enabled。
+  - glm-5.3、glm-5.3-flash、glm-5.3-flashx、glm-5.4 强制思考，传 disabled 会报错；可以传 `reasoning_effort`，这几个只接受 max、high、low。
+  - glm-5.2（和 glm-5.1）可以传 disabled 关掉思考。
+  - glm-4.7 强制思考；glm-4.7-flash 文档没写。
+- response_format：只有 text 和 json_object，只有 GLM-5.3 系列及以上支持。
+- 思考内容在 `choices[0].message.reasoning_content`，正文在 `message.content`。思考的 token 算在 `usage.completion_tokens` 里（`completion_tokens_details.reasoning_tokens`），按输出计费。文档没写 max_tokens 是否包含思考的 token，按包含处理（留足余量）。
+- temperature 范围 [0, 1]。
+- usage：`prompt_tokens`、`completion_tokens`、`total_tokens`、`prompt_tokens_details.cached_tokens`（命中缓存的输入 token）。上下文缓存是自动的，前缀够长（500 token 以上）才容易命中，和 DeepSeek 一样靠"后一次请求的前缀和前一次逐字相同"。
+- finish_reason：stop、length（截断）、sensitive、network_error、model_context_window_exceeded 等。
+- 价格（元 / 百万 token，输入未命中 / 缓存命中 / 输出）：glm-5.3-flash 0.8 / 0.23 / 2.8；glm-5.3-flashx 2 / 0.57 / 7；glm-4.7-flash 免费；glm-5.2、glm-5.3、glm-5.4 都是 8 / 2 / 28。
+
+### 24.3 设计
+
+providers.js（纯函数，`test/providers.test.js`）：
+
+- `PROVIDERS`：每个服务商有地址、默认模型、候选模型、货币符号、key 输入框的提示、价格表、默认价格、费用估算前的说明、模型输入框下面的说明。DeepSeek 的候选模型沿用 config.js 的 `MODEL_OPTIONS`，所有模型共用原来的非高峰价（`defaultPrice`）；GLM 按模型列价格，表里没有的模型（如 glm-5.1、glm-4.7）不估算费用。
+- `resolveProvider(id)`：不认识的 id 一律是 deepseek。
+- `requestOptions(provider, model)` 返回 `{ body, extraMaxTokens, maxTemperature, timeoutMs }`：
+  - deepseek：body 是 `thinking: disabled` 加 `response_format: json_object`，没有余量，temperature 上限 2，超时 120 秒。请求体字符串和 v0.16 逐字相同，测试里抄了旧写法逐字对比。
+  - glm：先从模型名（转小写、trim）解析版本 `/^glm-(\d+)(?:\.(\d+))?/`，没有小版本当 0。版本 5.3 及以上：body 是 `reasoning_effort: low` 加 `response_format: json_object`（不传 thinking，默认开着），max_tokens 多 8000，超时 180 秒。5.1 到 5.2（含）：body 是 `thinking: disabled`，不传 response_format（不支持 json_object），没有余量，超时 120 秒。其他（glm-4.7、glm-4.7-flash、解析不出版本的）：body 为空，思考和 JSON 都用模型默认，max_tokens 多 8000，超时 180 秒。temperature 上限都是 1。
+- `priceOf(provider, model)`：`{ miss, hit, out, currency }`，没有价格时 null。
+- `normalizeUsage(raw)`：统一成 DeepSeek 的字段，保留原有字段：`prompt_cache_hit_tokens`（原来有就用，否则取 `prompt_tokens_details.cached_tokens`，都没有为 0）、`prompt_cache_miss_tokens`（原来有就用，否则 `prompt_tokens` 减去命中，不小于 0）、`reasoning_tokens`（`completion_tokens_details.reasoning_tokens`，没有为 0）。raw 不是对象时返回空对象。
+- 设置相关的三个纯函数（见下面"设置"）：`normalizeSettings`、`switchProvider`、`settingsFromForm`。
+
+deepseek.js（文件名不改，避免改一堆 import）：
+
+- `chatJson` 多一个 `provider` 参数（默认 deepseek）。请求体是 `{ model, messages, ...body, max_tokens: maxTokens + extraMaxTokens, temperature（超过上限截到上限）, stream: false }`；没有传 maxTokens 或 temperature 时保持原样，不补值。`timeoutMs` 不传时用 `requestOptions` 的默认值。返回的 usage 经过 `normalizeUsage`，返回值多 `reasoningTokens`。
+- 思考内容（`reasoning_content`）不取：不进对话历史，不参与解析。对话历史里只存 `message.content`，和以前一样。
+- `testConnection` 把 `settings.provider` 传给 chatJson；思考模型的 max_tokens 余量自动加上（20 个 token 不够思考用），超时从 30 秒放宽到 60 秒。
+
+validate.js 的 `parseModelJson`：不支持 JSON 输出模式的模型（glm-5.2、glm-4.7-flash）可能把 json 包在代码块里，或者前后带一句说明。解析顺序：trim 后直接解析；失败时如果整段是一个代码块（以三个反引号开头、结尾，第一行可以带语言名），取中间的内容再解析；还失败就取第一个 `{` 到最后一个 `}` 之间的内容再解析；都失败返回 `invalid_json`。空内容仍然返回 `empty`，代码块里是空的算 `invalid_json`。DeepSeek 返回的是纯 json，第一步就成功，行为不变。
+
+analyzer.js：`usageOf` 的命中数改成 `prompt_cache_hit_tokens ?? prompt_tokens_details?.cached_tokens ?? 0`（chatJson 已经统一过，这里再兼容一次，防止 mock 或旧数据）；思考 token 大于 0 时返回值多一个 `reasoning`，只写进批次日志（重试时两次请求相加），不进本章累计 usage（输出的费用已经包含在 `completion` 里）。没有思考时日志里没有这个字段，原有格式不变。
+
+设置：
+
+- `DEFAULT_SETTINGS` 加 `provider: 'deepseek'` 和 `profiles: {}`。`apiKey`、`baseUrl`、`model` 仍然是当前服务商的值（`client()`、`hasKey()` 读法不变）；`profiles` 存每个服务商各自的 `{ apiKey, baseUrl, model }`，切换服务商时不丢另一个的 key。config.js 里只写字面值，因为 providers.js 引用 config.js，不能反过来引用。
+- `normalizeSettings(stored, defaults)`：读出设置后整理（`loadSettings` 和 `storage.onChanged` 都用）。provider 不认识时按 deepseek；`profiles` 不是对象时当空，里面不认识的服务商和结构不对的项丢掉；当前服务商的 profiles 项由顶层的 `apiKey`、`baseUrl`、`model` 生成（以顶层为准），所以 v0.16 及以前的设置升级后，原来的 DeepSeek key、地址、模型原样成为 deepseek 的 profile。存储里缺地址或模型时用当前服务商的默认值，不会把 GLM 的 key 配上 DeepSeek 的地址。每次返回新对象，不改默认设置里共用的 `profiles`。
+- 设置页"接口"组最上面加"服务商"下拉框。切换时（`switchProvider`）把表单里当前的 key、baseUrl、模型记进设置页里暂存的 profiles（只改内存，不保存），表单换成新服务商的 profile，没有时用默认地址、默认模型和空 key；同时原地更新 key 输入框的提示、模型输入框的候选列表、GLM 的模型说明（选 DeepSeek 时不显示）和 temperature 输入框的上限（GLM 是 1，表单里超过上限的值一起截到上限）。不点保存直接切回来，看到的是切走前表单里的值。点"保存"时（`settingsFromForm`）一起保存 provider、apiKey、baseUrl、model、profiles（当前服务商那一项和表单一致）；baseUrl、模型留空时用所选服务商的默认值；temperature 小于 0 或不是数字时用默认值，超过上限时截到上限。"测试连接"用同一份表单值，测的是表单里选的服务商。
+- 调试信息里的费用估算用 `priceOf(provider, model)`：DeepSeek 的文字不变（"按非高峰价估算约 $…"），GLM 写"按官方价估算约 ¥…"，没有价格的模型不显示这半句。批次日志的"输出"一列在思考 token 大于 0 时显示"1234（思考 800）"。
+- manifest.json 的 host_permissions 加 `https://open.bigmodel.cn/*`；`test/manifest.test.js` 检查每个服务商的 baseUrl 都被 host_permissions 覆盖。
+
+### 24.4 已知限制
+
+- glm-5.3 系列强制思考，每批比 DeepSeek 慢、输出 token 多；思考的 token 按输出计费。插件把思考强度设为最低档（`reasoning_effort: low`），max_tokens 多留 8000。
+- 思考模型的单次请求超时是 180 秒（DeepSeek 是 120 秒）。超时本身不重试，内容为空时会再请求一次，所以一批最长约 6 分钟；侧边栏和 analyzer 里没有按时间过期的锁，这段时间里这一章的分析一直算在进行中，不会重复发请求。
+- GLM 的缓存命中价比 DeepSeek 贵很多（glm-5.3-flash 0.23 元 / 百万，DeepSeek 约 0.02 元 / 百万），而每次请求都带着整章的对话历史，这部分输入在 GLM 上的花费明显更高。
+- glm-4.7-flash 的思考和 JSON 支持文档没写，按"用模型默认、靠提示词要求 json、解析时容忍代码块"处理。glm-5.2 不支持 json_object，同样靠提示词和宽松解析。
+- 只在单测里 mock 过，没有实际调用过 GLM 接口：请求参数是按 2026-12 查的文档写的，第一次连真实接口时要看测试连接和批次日志。
+- `finish_reason` 为 `sensitive`（内容被拦截）等情况，content 通常是空的，按"内容为空"处理：重试一次，仍为空则这一批记失败。
+- 本章累计 usage 里如果换过服务商，费用估算全部按现在的服务商和模型的价格算，是粗略值。切换服务商时同一章的对话历史照旧沿用，只是第一次请求不会命中新服务商的缓存。
+- temperature 是各服务商共用的一个设置；切到 GLM 时超过 1 的值会被截到 1（表单里也一起截），切回 DeepSeek 不会恢复。
+- 设置页没有保存的"服务商"切换，在设置页被重画（比如从别的 tab 切回来）时会丢掉，和别的输入框一样。
+
+### 24.5 要在浏览器里验证的点
+
+- 在 DeepSeek 下填好 key 保存，再切到智谱 GLM：key、baseUrl、模型变成空 key、智谱地址、`glm-5.3-flash`，模型下面出现思考说明，temperature 上限变 1；切回 DeepSeek，原来的 key、地址、模型还在。
+- 智谱的"测试连接"成功（思考模型要几秒到十几秒）；失败时错误信息里有状态码和接口返回的说明。
+- 保存后往后翻页：批次日志里第二批起"命中"大于 0，"输出"一列带"（思考 N）"，费用按"官方价""¥"估算；glm-5.1 这类表里没有的模型不显示费用。
+- glm-5.2、glm-4.7-flash 下模型返回的 json 能被解析（带代码块或前后说明时也行），没有大量"JSON 解析失败"的批次。
+- 老用户升级后（设置里只有 apiKey、baseUrl、model）打开设置页，服务商是 DeepSeek，原来的 key、地址、模型不变，不需要重新填。
