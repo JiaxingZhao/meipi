@@ -216,20 +216,26 @@ test('同一批里多个段落共用一个预算', () => {
   assert.deepEqual(kept(out, 'p50', 50), [[0, 10]]);
 });
 
-test('没有 batch 字段的结果各自成组，每组的第一个候选总是保留', () => {
+test('没有 batch 字段的结果（旧结果）合成一组，比例对它们同样起作用', () => {
   const results = {
     p0: para(0, 100, [[0, 30, 2]], { batch: undefined }),
     p100: para(100, 100, [[0, 30, 2]], { batch: undefined }),
+    p200: para(200, 100, [[0, 30, 2]], { batch: undefined }),
   };
-  delete results.p0.batch;
-  delete results.p100.batch;
-  const out = selectSpans(results, 0.2); // 各自预算 20，30 字节的句子超预算，但各组第一个保留
-  assert.deepEqual([out.p0.length, out.p100.length], [1, 1]);
+  for (const r of Object.values(results)) delete r.batch;
+  // 合在一起预算是 0.2 x 300 = 60：第一个候选总是保留，第二个放得下，第三个放不下
+  const out = selectSpans(results, 0.2);
+  assert.equal(out.p0.length + out.p100.length + out.p200.length, 2);
   // batch 不是有限数的也当成没有
   results.p0.batch = 'x';
   results.p100.batch = null;
   const out2 = selectSpans(results, 0.2);
-  assert.deepEqual([out2.p0.length, out2.p100.length], [1, 1]);
+  assert.equal(out2.p0.length + out2.p100.length + out2.p200.length, 2);
+  // 有批号的结果不和它们混在一起
+  results.p200.batch = 7;
+  const out3 = selectSpans(results, 0.2); // 旧结果两段预算 40，只保留第一个；第 7 批单独保留它的第一个
+  assert.equal(out3.p0.length + out3.p100.length, 1);
+  assert.equal(out3.p200.length, 1);
 });
 
 test('batch 为 0 或负数也是有效的批号', () => {

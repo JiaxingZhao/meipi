@@ -848,7 +848,7 @@ v4 还没有在用户的浏览器里用过，但为了安全仍然升到 5。
 
 `selectSpans(results, ratio)`：results 是 compactResults 的结构 `{ 段落id: { start, end, label, skippable, batch, spans } }`，返回 `{ 段落id: 保留的 spans 数组 }`，每个有效的段落 id 都有一项，保留的 spans 保持原来的先后顺序。规则：
 
-- 按 batch 分组，每组单独算；没有 batch 字段的结果各自成组。
+- 按 batch 分组，每组单独算；没有 batch 字段的结果（v0.8 之前的旧结果）合成一组。各自成组的话，每组第一个候选总是保留，旧结果会每段都有划线，比例不起作用。
 - 预算 = 比例 x 这一组所有段落的 (end - start)。单位用字节，spans 也是字节 offset，中文为主时字节比例约等于字数比例。可跳过的段落也算进分母，但它们没有候选。
 - 所有候选（含 3 级）都受预算约束，比例是硬上限。例外：每组排序第一的候选总是保留，即使超出预算，保证每一批至少有一句划线；它占用的长度同样从预算里扣掉。
 - 候选依次排序：重要度从高到低；所在段落的 label（core 最先，然后 evidence，然后 example，其余最后）；句子长度从短到长；起始位置从前到后。依次放进去：放得下就保留，放不下就跳过，继续看后面更短的。放得下的比较带 1e-9 的容差，免得浮点误差丢掉刚好放得下的句子。
@@ -874,7 +874,7 @@ v4 还没有在用户的浏览器里用过，但为了安全仍然升到 5。
 
 ### 15.8 测试
 
-- mark-select（新增 test/mark-select.test.js）：3 级优先进入但同样受预算约束；每组排序第一的候选超预算也保留；预算内按顺序选，放不下就跳过并继续看更短的；label 和长度、位置的先后（label 顺序同时对照 config.js 的 LABEL_IDS）；按批分组、两批互不影响；没有 batch 的各自成组；ratio 非法时按 0.2；没有 spans、结果为空、可跳过段落、畸形 span；保留的 spans 保持原来的顺序；不修改输入；measureSpans；文件里没有 import 和 export；DEFAULT_RATIO 与 DEFAULT_SETTINGS.markRatio 一致。
+- mark-select（新增 test/mark-select.test.js）：3 级优先进入但同样受预算约束；每组排序第一的候选超预算也保留；预算内按顺序选，放不下就跳过并继续看更短的；label 和长度、位置的先后（label 顺序同时对照 config.js 的 LABEL_IDS）；按批分组、两批互不影响；没有 batch 的合成一组；ratio 非法时按 0.2；没有 spans、结果为空、可跳过段落、畸形 span；保留的 spans 保持原来的顺序；不修改输入；measureSpans；文件里没有 import 和 export；DEFAULT_RATIO 与 DEFAULT_SETTINGS.markRatio 一致。
 - line-style：三套方案都有 top；level 3 时 typeStyle 用 top 的颜色，线型和线宽不变；level 不是 3 时与不传一样。
 - validate、analyzer、prompt：按新格式更新并加新用例（top、minor、两者都有、越界、只在 top 里没有类型、旧格式；batch 的分配；keySentences 的 level；summarizeResults 的 byLevel；PROMPT_VERSION 为 5）。
 - manifest：content_scripts 的顺序含 mark-select.js 且在 content.js 之前；侧边栏页面在 module 脚本之前加载 line-style.js 和 mark-select.js。

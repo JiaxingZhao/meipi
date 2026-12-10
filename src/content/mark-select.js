@@ -13,7 +13,9 @@
 // 用到的字段只有 start、end、label、skippable、batch、spans。
 //
 // 选择规则：
-//   按 batch 分组，每组单独算。同一批请求写入的结果 batch 相同；没有 batch 字段的结果各自成一组。
+//   按 batch 分组，每组单独算。同一批请求写入的结果 batch 相同。
+//   没有 batch 字段的结果（v0.8 之前分析的旧结果）合成一组：如果各自成组，每组第一个候选总是保留，
+//   旧结果就会每段都至少有一句划线，比例不起作用。旧结果不会再变，合成一组也不影响稳定。
 //   按批而不是按整章：整章算的话，后面的批次分析完会改变前面页上已经画好的线，正在读的这一页的划线会变；
 //   一批分析完就不再变，所以按批选出的结果是稳定的。
 //   预算 = 比例 x 这一组所有段落的 (end - start)，单位是字节：spans 也是字节 offset，
@@ -77,12 +79,12 @@
     if (!results || typeof results !== 'object') return out;
     const r = resolveRatio(ratio);
 
-    // 分组：key 是 batch，没有 batch 的结果各自成组
+    // 分组：key 是 batch，没有 batch 的结果合成一组
     const groups = new Map();
     for (const [id, res] of Object.entries(results)) {
       if (!res || typeof res !== 'object') continue;
       out[id] = [];
-      const key = isNum(res.batch) ? `b${res.batch}` : `s${id}`;
+      const key = isNum(res.batch) ? `b${res.batch}` : 'none';
       let g = groups.get(key);
       if (!g) {
         g = { total: 0, cands: [] };
