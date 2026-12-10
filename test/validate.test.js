@@ -176,11 +176,16 @@ test('validateChecklist：overview 转成字符串，结构不对时返回空结
 
 // ---------- key 与 marks ----------
 
-// 返回完整的 marks：[{ n, type }]
-function marksOf(key, count, extra = {}) {
+// 返回完整的 marks：[{ n, type, level }]
+function fullMarksOf(key, count, extra = {}) {
   const r = validateBatch({ paragraphs: [item('p1', { key, ...extra })] }, ['p1'], { p1: count });
   assert.deepEqual(r.missing, [], 'key 的问题不算缺失');
   return r.results.p1.marks;
+}
+
+// 只看 { n, type }：编号和类型的规则在下面的测试里先测，重要度（level）在后面单独测。
+function marksOf(key, count, extra = {}) {
+  return fullMarksOf(key, count, extra).map(({ n, type }) => ({ n, type }));
 }
 
 // 只看编号：下面这些测试关心的是编号的过滤规则，类型在后面单独测。key 用数组（旧格式）时全部是 claim。
@@ -338,15 +343,75 @@ test('validateBatch：对象格式的 key 同样受 unitCounts 限制，且各�
   };
   const r = validateBatch(value, ['p1', 'p2'], { p1: 2, p2: 4 });
   assert.deepEqual(r.results.p1.marks, [
-    { n: 1, type: 'claim' },
-    { n: 2, type: 'claim' },
+    { n: 1, type: 'claim', level: 2 },
+    { n: 2, type: 'claim', level: 2 },
   ]);
   assert.deepEqual(r.results.p2.marks, [
-    { n: 1, type: 'claim' },
-    { n: 2, type: 'claim' },
-    { n: 3, type: 'claim' },
-    { n: 4, type: 'fact' },
+    { n: 1, type: 'claim', level: 2 },
+    { n: 2, type: 'claim', level: 2 },
+    { n: 3, type: 'claim', level: 2 },
+    { n: 4, type: 'fact', level: 2 },
   ]);
+});
+
+// ---------- top、minor 与重要度 level ----------
+
+test('validateBatch：编号在 top 里 level 为 3，在 minor 里为 1，都不在为 2', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1, 4], method: [3], fact: [2], top: [1], minor: [3] }, 4), [
+    { n: 1, type: 'claim', level: 3 },
+    { n: 2, type: 'fact', level: 2 },
+    { n: 3, type: 'method', level: 1 },
+    { n: 4, type: 'claim', level: 2 },
+  ]);
+  // 只有 top、只有 minor 都可以
+  assert.deepEqual(fullMarksOf({ claim: [1, 2], top: [2] }, 2), [
+    { n: 1, type: 'claim', level: 2 },
+    { n: 2, type: 'claim', level: 3 },
+  ]);
+  assert.deepEqual(fullMarksOf({ fact: [1, 2], minor: [1] }, 2), [
+    { n: 1, type: 'fact', level: 1 },
+    { n: 2, type: 'fact', level: 2 },
+  ]);
+});
+
+test('validateBatch：同时在 top 和 minor 里的编号按 3 级', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1, 2], top: [1], minor: [1, 2] }, 2), [
+    { n: 1, type: 'claim', level: 3 },
+    { n: 2, type: 'claim', level: 1 },
+  ]);
+});
+
+test('validateBatch：top、minor 的编号规则同类型数组：数字字符串、去重、越界和非法值丢弃', () => {
+  const marks = fullMarksOf({ claim: [1, 2, 3], top: ['2', 2, 9, 0, -1, 1.5, null, true, 'x'], minor: [' 3 ', 3, 4] }, 3);
+  assert.deepEqual(marks.map((m) => m.level), [2, 3, 1]);
+});
+
+test('validateBatch：只出现在 top 或 minor 里、不在任何类型数组里的编号被忽略，不会变成划线句', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1], top: [1, 2], minor: [3] }, 3), [{ n: 1, type: 'claim', level: 3 }]);
+  assert.deepEqual(fullMarksOf({ top: [1], minor: [2] }, 3), []);
+  assert.deepEqual(fullMarksOf({ claim: [], method: [], fact: [], top: [1], minor: [2] }, 3), []);
+});
+
+test('validateBatch：top、minor 不是数组或缺失时当空数组，全部是 2 级', () => {
+  for (const bad of [undefined, null, 1, 'abc', true, { 0: 1 }]) {
+    assert.deepEqual(fullMarksOf({ claim: [1, 2], top: bad, minor: bad }, 2).map((m) => m.level), [2, 2], String(bad));
+  }
+  // 一个有效一个无效互不影响
+  assert.deepEqual(fullMarksOf({ claim: [1, 2], top: [1], minor: 'x' }, 2).map((m) => m.level), [3, 2]);
+});
+
+test('validateBatch：旧格式（没有 top 和 minor 的对象，或纯数组）全部是 2 级', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1], method: [2], fact: [3] }, 3).map((m) => m.level), [2, 2, 2]);
+  assert.deepEqual(fullMarksOf([1, 2], 3).map((m) => m.level), [2, 2]);
+});
+
+test('validateBatch：数组格式的 key 没有 top 和 minor 可用；对象里的 top、minor 不影响类型的优先级', () => {
+  // 同一个编号在多类里仍保留先处理到的类型，level 只由 top、minor 决定
+  assert.deepEqual(fullMarksOf({ fact: [1], method: [1], claim: [1], top: [1] }, 1), [{ n: 1, type: 'claim', level: 3 }]);
+});
+
+test('validateBatch：skippable 为 true 的段落，有 top 也没有 marks', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1], top: [1] }, 2, { label: 'filler', skippable: true }), []);
 });
 
 // ---------- keyPoints 的 ids ----------

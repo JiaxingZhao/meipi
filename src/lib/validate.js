@@ -52,21 +52,25 @@ function toNumbers(value, count) {
   return [...seen].sort((a, b) => a - b);
 }
 
-// 校验 key，得到划线句的类型标注 [{ n, type }]，按 n 升序。
+// 校验 key，得到划线句的标注 [{ n, type, level }]，按 n 升序。
 //   key 是对象：按 claim、method、fact 的顺序处理三个编号数组（规则同 toNumbers），
 //     同一个编号出现在多类时，保留先处理到的那一类。对象里其他名字的键一律忽略。
-//   key 是数组：模型偶尔会沿用旧格式，全部当 claim。
+//     level 是重要度：编号在 top 数组里为 3，在 minor 数组里为 1，都不在为 2；同时在 top 和 minor 里按 3。
+//     top、minor 里出现、但不在任何类型数组里的编号直接忽略（它不是划线句）；top、minor 缺失或不是数组时当空数组。
+//   key 是数组：模型偶尔会沿用旧格式，全部当 claim，level 为 2。
 //   其他情况返回空数组。
 function toMarks(value, count) {
-  if (Array.isArray(value)) return toNumbers(value, count).map((n) => ({ n, type: 'claim' }));
+  if (Array.isArray(value)) return toNumbers(value, count).map((n) => ({ n, type: 'claim', level: 2 }));
   if (!value || typeof value !== 'object') return [];
+  const top = new Set(toNumbers(value.top, count));
+  const minor = new Set(toNumbers(value.minor, count));
   const seen = new Set();
   const marks = [];
   for (const type of MARK_TYPE_IDS) {
     for (const n of toNumbers(value[type], count)) {
       if (seen.has(n)) continue;
       seen.add(n);
-      marks.push({ n, type });
+      marks.push({ n, type, level: top.has(n) ? 3 : minor.has(n) ? 1 : 2 });
     }
   }
   return marks.sort((a, b) => a.n - b.n);
@@ -95,7 +99,8 @@ function pointText(value, max) {
 // 返回 { results: { id: { label, skippable, summary, reason, marks } }, missing, extra, keyPoints, terms }
 //   missing：expectedIds 里没有得到有效结果的 id（缺失、label 非法都算）。
 //   extra：返回里出现、但不在 expectedIds 里的 id（已丢弃）。
-//   marks：[{ n, type }]，n 是句子编号，type 是 claim、method、fact 之一，按 n 升序，解析规则见 toMarks。
+//   marks：[{ n, type, level }]，n 是句子编号，type 是 claim、method、fact 之一，level 是重要度 1、2、3，
+//     按 n 升序，解析规则见 toMarks。
 //   key 缺失或不合法不算这一段缺失，marks 给空数组；skippable 为 true 的段落 marks 一律为空数组。
 //   keyPoints：[{ point, ids }]。point 为空的丢弃，超过 LIMITS.keyPoint 的截断；
 //     ids 只保留本批 expectedIds 或 knownIds 里的，去重。过滤后为空（包括旧格式的字符串）时，

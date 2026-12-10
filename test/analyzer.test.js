@@ -693,9 +693,9 @@ test('结果带 marks、spans（带类型的三元组）、chars、keyChars，re
     summary: '概括p0',
     reason: '',
     marks: [
-      { n: 1, type: 'method' },
-      { n: 2, type: 'fact' },
-      { n: 3, type: 'claim' },
+      { n: 1, type: 'method', level: 2 },
+      { n: 2, type: 'fact', level: 2 },
+      { n: 3, type: 'claim', level: 2 },
     ],
     spans: [
       [0, 9, 'method'],
@@ -712,7 +712,7 @@ test('结果带 marks、spans（带类型的三元组）、chars、keyChars，re
     skippable: false,
     summary: '概括p100',
     reason: '',
-    marks: [{ n: 2, type: 'claim' }],
+    marks: [{ n: 2, type: 'claim', level: 2 }],
     spans: [[109, 118, 'claim']],
     chars: 10,
     keyChars: 8,
@@ -790,11 +790,11 @@ test('新建的 session 带当前的 promptVersion，并随 persist 写入存储
   assert.equal(emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }).promptVersion, PROMPT_VERSION);
   await analyzer.analyzePending(CH, paras(1));
   assert.equal(storage.map.get(SKEY).promptVersion, PROMPT_VERSION);
-  assert.equal(PROMPT_VERSION, 4);
+  assert.equal(PROMPT_VERSION, 5);
 });
 
-test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2 和其他版本号都一样', async () => {
-  for (const version of [undefined, 1, 2, 0, 3, '4', null]) {
+test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2、v0.6 的版本号 4 和其他版本号都一样', async () => {
+  for (const version of [undefined, 1, 2, 0, 3, 4, '5', null]) {
     const storage = mockStorage();
     const old = {
       bookKey: BOOK,

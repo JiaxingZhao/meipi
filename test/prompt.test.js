@@ -115,17 +115,22 @@ test('要点清单消息是固定字符串', () => {
   assert.ok(a.includes('要点清单'));
 });
 
-test('PROMPT_VERSION 是 4', () => {
-  assert.equal(PROMPT_VERSION, 4);
+test('PROMPT_VERSION 是 5', () => {
+  assert.equal(PROMPT_VERSION, 5);
 });
 
 test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格式的 key，且仍然不含任何变量', () => {
   assert.ok(SYSTEM_PROMPT.includes('{1}'));
   assert.ok(SYSTEM_PROMPT.includes('{2}'));
-  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[1],"method":[3],"fact":[]}'));
+  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[1,4],"method":[3],"fact":[],"top":[1],"minor":[3]}'));
   assert.ok(!SYSTEM_PROMPT.includes('"key":[1,3]'), '旧格式的示例已经删掉');
-  assert.ok(SYSTEM_PROMPT.includes('五分之一'));
+  assert.ok(!SYSTEM_PROMPT.includes('"key":{"claim":[1],"method":[3],"fact":[]}'), 'v4 格式（没有 top 和 minor）的示例已经删掉');
+  // 比例改由插件控制，提示词里不再写全章划线占多少；选择性的要求保留
+  assert.ok(!SYSTEM_PROMPT.includes('五分之一'));
+  assert.ok(!/全章划线/.test(SYSTEM_PROMPT));
   assert.ok(SYSTEM_PROMPT.includes('宁少勿多'));
+  assert.ok(SYSTEM_PROMPT.includes('铺垫、过渡、例子的经过、重复的话不划'));
+  assert.ok(SYSTEM_PROMPT.includes('一段通常只划一两句'));
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT));
 });
 
@@ -142,17 +147,35 @@ test('SYSTEM_PROMPT 逐一说明三类划线句的含义，并要求同一个编
   assert.ok(SYSTEM_PROMPT.includes('三类都给空数组'));
 });
 
-test('SYSTEM_PROMPT 里的示例 json 是合法 json，key 是对象，且能通过 validateBatch', () => {
+test('SYSTEM_PROMPT 里的示例 json 是合法 json，key 是带 top 和 minor 的对象，且能通过 validateBatch', () => {
   const line = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"paragraphs"'));
   assert.ok(line, '找得到示例行');
   const example = JSON.parse(line);
-  assert.deepEqual(example.paragraphs[0].key, { claim: [1], method: [3], fact: [] });
-  const r = validateBatch(example, ['p8426'], { p8426: 3 });
+  assert.deepEqual(example.paragraphs[0].key, { claim: [1, 4], method: [3], fact: [], top: [1], minor: [3] });
+  const r = validateBatch(example, ['p8426'], { p8426: 4 });
   assert.deepEqual(r.missing, []);
   assert.deepEqual(r.results.p8426.marks, [
-    { n: 1, type: 'claim' },
-    { n: 3, type: 'method' },
+    { n: 1, type: 'claim', level: 3 },
+    { n: 3, type: 'method', level: 1 },
+    { n: 4, type: 'claim', level: 2 },
   ]);
+});
+
+test('SYSTEM_PROMPT 说明三级重要度：top 是核心句，不在 top 和 minor 里的是 2 级，minor 是次要句，且 top、minor 的编号必须同时在类型里', () => {
+  for (const word of [
+    'top（3 级）',
+    '核心句',
+    '定义',
+    '结论、主旨',
+    '一节通常只有 1 到 2 句',
+    '默认（2 级）',
+    '不在 top 也不在 minor 里的划线句就是 2 级',
+    'minor（1 级）',
+    '可划可不划',
+    'top 和 minor 里的编号必须同时出现在 claim、method、fact 之一里',
+  ]) {
+    assert.ok(SYSTEM_PROMPT.includes(word), word);
+  }
 });
 
 const unitsA = [
