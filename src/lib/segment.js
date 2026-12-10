@@ -4,7 +4,9 @@
 //   { pageId, chapterId, beginOffset, pxBottom, pageHeight, pageIndex,
 //     glyphs: [{ o, l, c, x, y, w, t, h, fs }], images: [{ o, x, y, w, h }] }
 // 输出的 Paragraph 结构：
-//   { id, chapterId, start, end, text, kind, pageIds, signals, partialStart, partialEnd, units }
+//   { id, chapterId, start, end, text, kind, pageIds, signals, partialStart, partialEnd, firstPageIndex, units }
+//   firstPageIndex 是段落第一个字所在页的 pageIndex（章内第几页，从 0 开始），页数据里没有 pageIndex 时为 null。
+//   跨页的段落取起始页。侧边栏用它显示"第几页"。
 //   units 是正文段落按句子切出来的单元 [{ start, end, text }]（见 units.js），标题段落为空数组。
 
 import { SEGMENT } from './config.js';
@@ -268,6 +270,7 @@ export function segmentChapter(pages, opts = SEGMENT) {
       signals: d.signals,
       partialStart,
       partialEnd,
+      firstPageIndex: d.firstPageIndex,
       units: kind === 'text' ? splitUnits(d.chars) : [],
     };
   });

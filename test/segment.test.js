@@ -96,6 +96,37 @@ test('段落跨页时 offset 连续，不能被拆开', () => {
   }
 });
 
+test('firstPageIndex：段落第一个字所在页的 pageIndex，跨页段落取起始页，没有 pageIndex 时为 null', () => {
+  // 第 3 页（pageIndex 为 2）：一个完整段落，再开始一个跨到下一页的段落
+  const p1 = makePage({
+    beginOffset: 0,
+    pageIndex: 2,
+    lines: [{ text: chars(8, 0), x: 80 }, { text: chars(4, 1) }, { text: chars(8, 2), x: 80 }, { text: chars(10, 3) }], // 短行之后缩进，开新段
+  });
+  const p2 = makePage({ beginOffset: p1.endOffset, pageIndex: 3, lines: [{ text: chars(10, 4) }, { text: chars(4, 5) }] });
+  const { paragraphs } = segmentChapter([p1, p2]);
+  assert.equal(paragraphs.length, 2);
+  assert.equal(paragraphs[0].firstPageIndex, 2);
+  // 第二个段落从 pageIndex 为 2 的页开始，延续到 pageIndex 为 3 的页，取起始页
+  assert.deepEqual(paragraphs[1].pageIds, [p1.pageId, p2.pageId]);
+  assert.equal(paragraphs[1].firstPageIndex, 2);
+
+  // 页顶是上一页延续下来的段落，之后新开始的段落在 pageIndex 为 3 的页
+  const q1 = makePage({ beginOffset: 0, pageIndex: 0, lines: [{ text: chars(8, 0), x: 80 }, { text: chars(10, 1) }] });
+  const q2 = makePage({
+    beginOffset: q1.endOffset,
+    pageIndex: 1,
+    lines: [{ text: chars(10, 2) }, { text: chars(4, 3) }, { text: chars(8, 4), x: 80 }, { text: chars(6, 5) }],
+  });
+  const r = segmentChapter([q1, q2]);
+  assert.deepEqual(r.paragraphs.map((p) => p.firstPageIndex), [0, 1]);
+
+  // 页数据里没有 pageIndex 时为 null
+  const bare = makePage({ lines: [{ text: chars(8, 0), x: 80 }, { text: chars(10, 1) }] });
+  delete bare.pageIndex;
+  assert.equal(segmentChapter([bare]).paragraphs[0].firstPageIndex, null);
+});
+
 test('行中间 offset 不连续（行内标签）不分段', () => {
   const page = makePage({
     lines: [
