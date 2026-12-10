@@ -84,6 +84,7 @@ const state = {
   ui: {
     uncoveredOpen: false, // "之后记下的"折叠块是否展开（render 会重建 DOM，展开状态要记在这里）
     allPointsOpen: false, // "阅读中记下的全部"折叠块是否展开
+    debugOpen: false, // 设置页里"调试信息"折叠块是否展开（展开时才构建调试内容，并随渲染刷新）
     tab: 'paragraphs',
     onlyCurrent: false,
     scrollToVisible: false,
@@ -655,7 +656,7 @@ function renderHeader(ch) {
   const notes = [];
   if (state.contentOk === false && state.hint) notes.push(state.hint);
   else if (state.contentOk && pageCount === 0) notes.push('还没有读到正文页块，请打开电子书阅读页并翻页。');
-  if (!hasKey()) notes.push('请先在设置里填 API key（分段预览不需要 key，调试 tab 里可以直接看）。');
+  if (!hasKey()) notes.push('请先在设置里填 API key（分段预览不需要 key，在设置页的"调试信息"里可以直接看）。');
   if (ch && state.errors.get(ch)) notes.push(`分析出错：${state.errors.get(ch)}`);
   if (state.ui.checklistError) notes.push(`生成清单失败：${state.ui.checklistError}`);
   const notice = $('notice');
@@ -671,7 +672,6 @@ function renderHeader(ch) {
   $('chk-auto').checked = Boolean(state.settings.autoAnalyze);
   $('chk-highlight').checked = Boolean(state.settings.highlight);
   $('chk-legend').checked = state.settings.legend !== false;
-  $('sel-scheme').value = currentScheme();
 }
 
 // 分析进度条：这一章已加载的正文段落里，有结果的算已分析，待分析的是 selectCandidates 选出来的。
@@ -733,17 +733,20 @@ function renderTabs() {
   }
 }
 
-// force 为 false 时不重画设置页，免得用户正在输入的内容被冲掉。
+// force 为 false 时不重画设置页，免得用户正在输入的内容被冲掉；
+// 但设置页里的调试信息展开着时，仍然只刷新它自己那一块（refreshDebug）。
 function renderPanel(force) {
   const panel = $('panel');
   const tab = state.ui.tab;
-  if (tab === 'settings' && !force) return;
+  if (tab === 'settings' && !force) {
+    refreshDebug();
+    return;
+  }
   const scrollTop = panel.scrollTop;
   const ch = currentChapter();
   let nodes;
   if (tab === 'paragraphs') nodes = paragraphsView(ch);
   else if (tab === 'points') nodes = pointsView(ch);
-  else if (tab === 'debug') nodes = debugView(ch);
   else nodes = settingsView();
   panel.replaceChildren(...nodes);
   panel.scrollTop = scrollTop;
@@ -1160,6 +1163,21 @@ function debugView(ch) {
   return out;
 }
 
+// 设置页里的调试信息：只刷新 debug-box 里的内容，不重画整个设置页，没保存的输入不会被冲掉。
+// 调试信息收起、设置页没有显示时什么都不做（收起时不构建调试内容）。刷新前后保持面板的滚动位置。
+// 调试里的按钮（导出样本、清除本章缓存）和每次渲染都走这里，不调用 renderPanel(true)。
+function refreshDebug() {
+  // debug-box 是设置页重画时才创建的节点，不在 sidepanel.html 里，所以不用 $() 按 id 取，用最近一次创建时记下的引用
+  const box = debugBoxEl;
+  if (!box || !box.isConnected || !state.ui.debugOpen || state.ui.tab !== 'settings') return;
+  const panel = $('panel');
+  const scrollTop = panel.scrollTop;
+  box.replaceChildren(...debugView(currentChapter()));
+  panel.scrollTop = scrollTop;
+}
+
+let debugBoxEl = null; // 设置页里装调试内容的容器（id 为 debug-box），settingsView 每次重画时更新
+
 function field(label, input, note) {
   return h('div', { class: 'field' }, h('label', { text: label }), input, note ? h('div', { class: 'note', text: note }) : null);
 }
@@ -1190,6 +1208,20 @@ function settingsView() {
       maxBatchChars: Number.isFinite(maxBatchChars) && maxBatchChars >= 200 ? maxBatchChars : DEFAULT_SETTINGS.maxBatchChars,
     };
   };
+
+  // 划线配色：改动后立即保存，不走下面的"保存"按钮。正文划线和图例由内容脚本监听设置变化，立刻重画。
+  // 设置里的值不在方案里（手动改过存储）时，currentScheme 会退回默认方案。
+  const schemeSel = h(
+    'select',
+    { class: 'ratio-select' },
+    LS.SCHEME_IDS.map((id) => h('option', { value: id, text: LS.SCHEMES[id].name })),
+  );
+  schemeSel.value = currentScheme();
+  schemeSel.addEventListener('change', (e) => {
+    saveSettings({ lineScheme: LS.resolveScheme(e.target.value) })
+      .then(() => scheduleRender())
+      .catch((err) => console.error('[dra] 保存设置出错', err));
+  });
 
   // 划线比例：改动后立即保存，不走下面的"保存"按钮。正文划线由内容脚本监听设置变化，立刻重画，不需要重新分析。
   // 设置里的值不在选项里（手动改过存储）时，下拉框显示默认的 20%。
@@ -1229,25 +1261,56 @@ function settingsView() {
     },
   });
 
+  // 调试信息：默认收起，展开状态记在 state.ui.debugOpen。内容放在 debug-box 里，由 refreshDebug 随渲染刷新；
+  // 收起时清空，不构建调试内容。
+  const debugBox = h('div', { id: 'debug-box' });
+  debugBoxEl = debugBox;
+  if (state.ui.debugOpen) debugBox.replaceChildren(...debugView(currentChapter()));
+  const debugFold = h(
+    'details',
+    {
+      class: 'fold',
+      open: state.ui.debugOpen,
+      ontoggle: (e) => {
+        const fold = e.target;
+        // 设置页已经被重画掉的旧节点，不再处理
+        if (!fold.isConnected) return;
+        // 重画设置页时按 debugOpen 设 open 属性也会触发一次 toggle，那时内容已经填好，不用再填
+        if (fold.open === state.ui.debugOpen && debugBox.childElementCount > 0) return;
+        state.ui.debugOpen = fold.open;
+        if (fold.open) refreshDebug();
+        else debugBox.replaceChildren();
+      },
+    },
+    h('summary', { text: '调试信息' }),
+    debugBox,
+  );
+
   return [
+    h('h3', { text: '显示' }),
+    field('划线配色', schemeSel, '改动立即生效。'),
+    field('划线比例', ratioSel, '正文划线字数大致不超过正文的这个比例，按批选出，重要度高的优先；改动立即生效，不需要重新分析。'),
+    h('h3', { text: '接口' }),
     field('API key', inputs.apiKey, '只保存在本机 chrome.storage.local。'),
     field('baseUrl', inputs.baseUrl, '换成别的域名时，需要在 manifest.json 的 host_permissions 里加上对应的域名。'),
     field('模型', inputs.model),
     h('datalist', { id: 'model-options' }, MODEL_OPTIONS.map((m) => h('option', { value: m }))),
     field('temperature', inputs.temperature),
     field('每批字数上限', inputs.maxBatchChars),
-    field('划线比例', ratioSel, '正文划线字数大致不超过正文的这个比例，按批选出，重要度高的优先；改动立即生效，不需要重新分析。'),
     h('div', { class: 'btn-row' }, saveBtn, testBtn),
     msg,
+    debugFold,
   ];
 }
 
 // ---------- 按钮 ----------
 
+// 导出样本和清除本章缓存两个按钮在设置页的调试信息里。它们只刷新调试信息那一块（refreshDebug），
+// 不调用 renderPanel(true)，否则会重画整个设置页，冲掉没保存的输入。
 async function onExport() {
   state.ui.exportErr = false;
   state.ui.exportMsg = '导出中…';
-  renderPanel(true);
+  refreshDebug();
   try {
     const r = await chrome.tabs.sendMessage(state.tab.id, { type: MSG.EXPORT });
     if (!r || !r.ok) throw new Error((r && r.error) || '内容脚本没有返回结果');
@@ -1256,7 +1319,7 @@ async function onExport() {
     state.ui.exportErr = true;
     state.ui.exportMsg = `导出失败：${err.message || err}`;
   }
-  renderPanel(true);
+  refreshDebug();
 }
 
 async function onClear() {
@@ -1266,11 +1329,11 @@ async function onClear() {
   // 侧边栏里不一定支持 confirm 弹窗，改成点两次确认：第一次只改按钮文字，5 秒内再点才清除。
   if (!state.ui.clearArmed) {
     state.ui.clearArmed = true;
-    renderPanel(true);
+    refreshDebug();
     setTimeout(() => {
       if (!state.ui.clearArmed) return;
       state.ui.clearArmed = false;
-      renderPanel(true);
+      refreshDebug();
     }, 5000);
     return;
   }
@@ -1340,12 +1403,6 @@ function init() {
   });
   $('chk-legend').addEventListener('change', async (e) => {
     await saveSettings({ legend: e.target.checked });
-    scheduleRender();
-  });
-  const scheme = $('sel-scheme');
-  scheme.replaceChildren(...LS.SCHEME_IDS.map((id) => h('option', { value: id, text: LS.SCHEMES[id].name })));
-  scheme.addEventListener('change', async (e) => {
-    await saveSettings({ lineScheme: LS.resolveScheme(e.target.value) });
     scheduleRender();
   });
   $('tabs').addEventListener('click', (e) => {

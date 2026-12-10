@@ -193,7 +193,7 @@ export function keySentences(p, result) {
   return out;
 }
 
-// 汇总一章的分析结果，给调试 tab 用。
+// 汇总一章的分析结果，给设置页里的"调试信息"用。
 // 返回 { analyzed, byLabel, byMark, byLevel, skippable, keyChars, chars, ratio }：
 //   analyzed：有结果的段落数；byLabel：各类段落数；skippable：可跳过的段落数
 //   byMark：{ claim, method, fact }，各类划线句的数量，按 spans 计，缺 type 或 type 未知的算 claim

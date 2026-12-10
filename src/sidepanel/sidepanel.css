@@ -165,14 +165,6 @@ input[type='number'] {
   margin: 2px 0;
 }
 
-.toggles select {
-  font: inherit;
-  padding: 1px 2px;
-  border: 1px solid #c4c7c5;
-  border-radius: 4px;
-  background: #fff;
-}
-
 .hint {
   color: #80868b;
   font-size: 11px;
@@ -350,7 +342,7 @@ h3 {
   position: relative;
 }
 
-/* 要点页里的折叠块（之后记下的、阅读中记下的全部） */
+/* 折叠块：要点页里的（之后记下的、阅读中记下的全部），设置页里的调试信息 */
 details.fold {
   margin: 8px 0 0;
 }
@@ -448,7 +440,7 @@ details > summary {
   color: #3c4043;
 }
 
-/* 设置里的划线比例下拉框，样式和顶部的配色下拉框一致 */
+/* 设置里的下拉框（划线配色、划线比例） */
 .field select {
   font: inherit;
   padding: 2px 4px;
