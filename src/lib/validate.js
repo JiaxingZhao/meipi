@@ -37,17 +37,23 @@ function toBool(value) {
   return undefined;
 }
 
+// 正整数：接受数字和数字字符串，其他一律不要。
+// 只转换 number 和 string 两种类型：Number(true) 是 1，Number(null) 是 0，不能直接套 Number()。
+function toPositiveInt(v) {
+  let n = NaN;
+  if (typeof v === 'number') n = v;
+  else if (typeof v === 'string' && /^\s*\d+\s*$/.test(v)) n = Number(v);
+  return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
 // 校验一个编号数组：接受数字和数字字符串，只保留 1 到 count 之间的整数，去重，升序。
 // 不是数组、count 不是正整数时返回空数组。
-// 只转换 number 和 string 两种类型：Number(true) 是 1，Number(null) 是 0，不能直接套 Number()。
 function toNumbers(value, count) {
   if (!Array.isArray(value) || !Number.isInteger(count) || count < 1) return [];
   const seen = new Set();
   for (const v of value) {
-    let n = NaN;
-    if (typeof v === 'number') n = v;
-    else if (typeof v === 'string' && /^\s*\d+\s*$/.test(v)) n = Number(v);
-    if (Number.isInteger(n) && n >= 1 && n <= count) seen.add(n);
+    const n = toPositiveInt(v);
+    if (n !== null && n <= count) seen.add(n);
   }
   return [...seen].sort((a, b) => a - b);
 }
@@ -55,14 +61,15 @@ function toNumbers(value, count) {
 // 校验 key，得到划线句的标注 [{ n, type, level }]，按 n 升序。
 //   key 是对象：按 claim、method、fact 的顺序处理三个编号数组（规则同 toNumbers），
 //     同一个编号出现在多类时，保留先处理到的那一类。对象里其他名字的键一律忽略。
-//     level 是重要度：编号在 top 数组里为 3，在 minor 数组里为 1，都不在为 2；同时在 top 和 minor 里按 3。
-//     top、minor 里出现、但不在任何类型数组里的编号直接忽略（它不是划线句）；top、minor 缺失或不是数组时当空数组。
+//     level 是重要度：编号在 minor 数组里为 1，否则为 2。minor 里出现、但不在任何类型数组里的编号直接忽略
+//     （它不是划线句）；minor 缺失或不是数组时当空数组。
+//     3 级的重点句不在这里给出：它按小节选，由 validateSectionTop 校验。v5 的提示词曾让模型在 key 里给 top，
+//     模型就算还给了 top，这里也一律忽略，level 只有 1 和 2。
 //   key 是数组：模型偶尔会沿用旧格式，全部当 claim，level 为 2。
 //   其他情况返回空数组。
 function toMarks(value, count) {
   if (Array.isArray(value)) return toNumbers(value, count).map((n) => ({ n, type: 'claim', level: 2 }));
   if (!value || typeof value !== 'object') return [];
-  const top = new Set(toNumbers(value.top, count));
   const minor = new Set(toNumbers(value.minor, count));
   const seen = new Set();
   const marks = [];
@@ -70,10 +77,46 @@ function toMarks(value, count) {
     for (const n of toNumbers(value[type], count)) {
       if (seen.has(n)) continue;
       seen.add(n);
-      marks.push({ n, type, level: top.has(n) ? 3 : minor.has(n) ? 1 : 2 });
+      marks.push({ n, type, level: minor.has(n) ? 1 : 2 });
     }
   }
   return marks.sort((a, b) => a.n - b.n);
+}
+
+// 校验小节重点 sectionTop，返回 [{ section, id, n }]。
+//   value：模型给的 sectionTop 原值，应当是 [{ id, n }] 的数组。
+//   sections：这次请求里列出的小节 [{ id, ids }]，id 是小节 id，ids 是小节里的正文段落 id。
+//   每一项必须同时满足：id 属于列出的某个小节的段落；n 是正整数（接受数字字符串，规则同 toNumbers）。
+//     n 是否在这一段的句子编号范围内，由写结果时对照段落的单元来判断，这里不知道单元数。
+//   重复的 (id, n) 去重；同一节最多保留 LIMITS.sectionTops 条，多出的按出现顺序丢弃（重复的不占名额）。
+//   结构不对（value 不是数组、元素不是对象）时丢弃那一项或返回空数组，不抛异常。
+//   section 是这一句所属小节的 id。同一个段落 id 出现在多个小节里时（不应该发生），归到先列出的那一节。
+export function validateSectionTop(value, sections) {
+  if (!Array.isArray(value)) return [];
+  const owner = new Map();
+  for (const s of Array.isArray(sections) ? sections : []) {
+    if (!s || !Array.isArray(s.ids)) continue;
+    for (const id of s.ids) if (typeof id === 'string' && !owner.has(id)) owner.set(id, s.id);
+  }
+  const out = [];
+  const seen = new Set();
+  const perSection = new Map();
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!owner.has(id)) continue;
+    const n = toPositiveInt(item.n);
+    if (n === null) continue;
+    const key = `${id}\n${n}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const section = owner.get(id);
+    const count = perSection.get(section) || 0;
+    if (count >= LIMITS.sectionTops) continue;
+    perSection.set(section, count + 1);
+    out.push({ section, id, n });
+  }
+  return out;
 }
 
 // 校验要点的段落 id 数组：只保留字符串，且在 allowed 集合里的，去重，保持原来的先后。
@@ -96,16 +139,18 @@ function pointText(value, max) {
 //   expectedIds：本批发送的段落 id。
 //   unitCounts：{ 段落id: 该段的单元数 }，用来限定 key 里编号的范围；缺省或没有这个 id 时 marks 为空数组。
 //   knownIds：这一章前面批次已经有结果的段落 id，可以不传。模型常会引用前面批次的段落，要点的 ids 里这些也保留。
-// 返回 { results: { id: { label, skippable, summary, reason, marks } }, missing, extra, keyPoints, terms }
+//   sections：这一批的请求里列出的小节 [{ id, ids }]，可以不传（没列出小节时）。sectionTop 按它校验。
+// 返回 { results: { id: { label, skippable, summary, reason, marks } }, missing, extra, keyPoints, terms, sectionTop }
 //   missing：expectedIds 里没有得到有效结果的 id（缺失、label 非法都算）。
 //   extra：返回里出现、但不在 expectedIds 里的 id（已丢弃）。
-//   marks：[{ n, type, level }]，n 是句子编号，type 是 claim、method、fact 之一，level 是重要度 1、2、3，
-//     按 n 升序，解析规则见 toMarks。
+//   marks：[{ n, type, level }]，n 是句子编号，type 是 claim、method、fact 之一，level 是重要度 1 或 2，
+//     按 n 升序，解析规则见 toMarks。3 级的重点句不在 marks 里给出，见 sectionTop。
 //   key 缺失或不合法不算这一段缺失，marks 给空数组；skippable 为 true 的段落 marks 一律为空数组。
 //   keyPoints：[{ point, ids }]。point 为空的丢弃，超过 LIMITS.keyPoint 的截断；
 //     ids 只保留本批 expectedIds 或 knownIds 里的，去重。过滤后为空（包括旧格式的字符串）时，
 //     ids 设为本批第一个段落的 id，否则这条要点在任何范围里都匹配不上，等于丢了。
-export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []) {
+//   sectionTop：[{ section, id, n }]，见 validateSectionTop。缺失或结构不对时是空数组。
+export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = [], sections = []) {
   const counts = unitCounts && typeof unitCounts === 'object' ? unitCounts : {};
   const expected = Array.from(expectedIds || []);
   const expectedSet = new Set(expected);
@@ -162,7 +207,9 @@ export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []
     }
   }
 
-  return { results, missing, extra, keyPoints, terms };
+  const sectionTop = validateSectionTop(value && value.sectionTop, sections);
+
+  return { results, missing, extra, keyPoints, terms, sectionTop };
 }
 
 // 校验要点清单。knownIds：本章已有结果的段落 id，paragraphIds 里只保留这些。

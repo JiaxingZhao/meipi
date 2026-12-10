@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseModelJson, validateBatch, validateChecklist, validateMerge } from '../src/lib/validate.js';
+import { parseModelJson, validateBatch, validateChecklist, validateMerge, validateSectionTop } from '../src/lib/validate.js';
+import { LIMITS } from '../src/lib/config.js';
 
 test('parseModelJson：空内容、全空白、非字符串都返回 empty', () => {
   assert.deepEqual(parseModelJson(''), { ok: false, error: 'empty' });
@@ -354,19 +355,14 @@ test('validateBatch：对象格式的 key 同样受 unitCounts 限制，且各�
   ]);
 });
 
-// ---------- top、minor 与重要度 level ----------
+// ---------- minor 与重要度 level ----------
 
-test('validateBatch：编号在 top 里 level 为 3，在 minor 里为 1，都不在为 2', () => {
-  assert.deepEqual(fullMarksOf({ claim: [1, 4], method: [3], fact: [2], top: [1], minor: [3] }, 4), [
-    { n: 1, type: 'claim', level: 3 },
+test('validateBatch：编号在 minor 里 level 为 1，不在为 2', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1, 4], method: [3], fact: [2], minor: [3] }, 4), [
+    { n: 1, type: 'claim', level: 2 },
     { n: 2, type: 'fact', level: 2 },
     { n: 3, type: 'method', level: 1 },
     { n: 4, type: 'claim', level: 2 },
-  ]);
-  // 只有 top、只有 minor 都可以
-  assert.deepEqual(fullMarksOf({ claim: [1, 2], top: [2] }, 2), [
-    { n: 1, type: 'claim', level: 2 },
-    { n: 2, type: 'claim', level: 3 },
   ]);
   assert.deepEqual(fullMarksOf({ fact: [1, 2], minor: [1] }, 2), [
     { n: 1, type: 'fact', level: 1 },
@@ -374,44 +370,153 @@ test('validateBatch：编号在 top 里 level 为 3，在 minor 里为 1，都�
   ]);
 });
 
-test('validateBatch：同时在 top 和 minor 里的编号按 3 级', () => {
-  assert.deepEqual(fullMarksOf({ claim: [1, 2], top: [1], minor: [1, 2] }, 2), [
-    { n: 1, type: 'claim', level: 3 },
-    { n: 2, type: 'claim', level: 1 },
+test('validateBatch：key 里的 top 一律忽略，模型就算给了也不会得到 3 级，level 只有 1 和 2', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1, 2], top: [1] }, 2), [
+    { n: 1, type: 'claim', level: 2 },
+    { n: 2, type: 'claim', level: 2 },
   ]);
+  // 同时在 top 和 minor 里：只看 minor
+  assert.deepEqual(fullMarksOf({ claim: [1, 2], top: [1, 2], minor: [1] }, 2).map((m) => m.level), [1, 2]);
+  // 只在 top 里、不在任何类型数组里的编号不会变成划线句
+  assert.deepEqual(fullMarksOf({ claim: [1], top: [1, 2] }, 3), [{ n: 1, type: 'claim', level: 2 }]);
+  assert.deepEqual(fullMarksOf({ top: [1] }, 3), []);
+  const all = fullMarksOf({ claim: [1, 2, 3], method: [4], fact: [5], top: [1, 2, 3, 4, 5], minor: [5] }, 5);
+  assert.ok(all.every((m) => m.level === 1 || m.level === 2));
 });
 
-test('validateBatch：top、minor 的编号规则同类型数组：数字字符串、去重、越界和非法值丢弃', () => {
-  const marks = fullMarksOf({ claim: [1, 2, 3], top: ['2', 2, 9, 0, -1, 1.5, null, true, 'x'], minor: [' 3 ', 3, 4] }, 3);
-  assert.deepEqual(marks.map((m) => m.level), [2, 3, 1]);
+test('validateBatch：minor 的编号规则同类型数组：数字字符串、去重、越界和非法值丢弃', () => {
+  const marks = fullMarksOf({ claim: [1, 2, 3], minor: ['2', 2, 9, 0, -1, 1.5, null, true, 'x', ' 3 '] }, 3);
+  assert.deepEqual(marks.map((m) => m.level), [2, 1, 1]);
 });
 
-test('validateBatch：只出现在 top 或 minor 里、不在任何类型数组里的编号被忽略，不会变成划线句', () => {
-  assert.deepEqual(fullMarksOf({ claim: [1], top: [1, 2], minor: [3] }, 3), [{ n: 1, type: 'claim', level: 3 }]);
-  assert.deepEqual(fullMarksOf({ top: [1], minor: [2] }, 3), []);
-  assert.deepEqual(fullMarksOf({ claim: [], method: [], fact: [], top: [1], minor: [2] }, 3), []);
+test('validateBatch：只出现在 minor 里、不在任何类型数组里的编号被忽略，不会变成划线句', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1], minor: [1, 2, 3] }, 3), [{ n: 1, type: 'claim', level: 1 }]);
+  assert.deepEqual(fullMarksOf({ minor: [2] }, 3), []);
+  assert.deepEqual(fullMarksOf({ claim: [], method: [], fact: [], minor: [2] }, 3), []);
 });
 
-test('validateBatch：top、minor 不是数组或缺失时当空数组，全部是 2 级', () => {
+test('validateBatch：minor 不是数组或缺失时当空数组，全部是 2 级', () => {
   for (const bad of [undefined, null, 1, 'abc', true, { 0: 1 }]) {
-    assert.deepEqual(fullMarksOf({ claim: [1, 2], top: bad, minor: bad }, 2).map((m) => m.level), [2, 2], String(bad));
+    assert.deepEqual(fullMarksOf({ claim: [1, 2], minor: bad }, 2).map((m) => m.level), [2, 2], String(bad));
   }
-  // 一个有效一个无效互不影响
-  assert.deepEqual(fullMarksOf({ claim: [1, 2], top: [1], minor: 'x' }, 2).map((m) => m.level), [3, 2]);
 });
 
-test('validateBatch：旧格式（没有 top 和 minor 的对象，或纯数组）全部是 2 级', () => {
+test('validateBatch：没有 minor 的对象，或纯数组，全部是 2 级', () => {
   assert.deepEqual(fullMarksOf({ claim: [1], method: [2], fact: [3] }, 3).map((m) => m.level), [2, 2, 2]);
   assert.deepEqual(fullMarksOf([1, 2], 3).map((m) => m.level), [2, 2]);
 });
 
-test('validateBatch：数组格式的 key 没有 top 和 minor 可用；对象里的 top、minor 不影响类型的优先级', () => {
-  // 同一个编号在多类里仍保留先处理到的类型，level 只由 top、minor 决定
-  assert.deepEqual(fullMarksOf({ fact: [1], method: [1], claim: [1], top: [1] }, 1), [{ n: 1, type: 'claim', level: 3 }]);
+test('validateBatch：同一个编号在多类里仍保留先处理到的类型，level 只由 minor 决定', () => {
+  assert.deepEqual(fullMarksOf({ fact: [1], method: [1], claim: [1], minor: [1] }, 1), [{ n: 1, type: 'claim', level: 1 }]);
 });
 
-test('validateBatch：skippable 为 true 的段落，有 top 也没有 marks', () => {
-  assert.deepEqual(fullMarksOf({ claim: [1], top: [1] }, 2, { label: 'filler', skippable: true }), []);
+test('validateBatch：skippable 为 true 的段落，有 minor 也没有 marks', () => {
+  assert.deepEqual(fullMarksOf({ claim: [1], minor: [1] }, 2, { label: 'filler', skippable: true }), []);
+});
+
+// ---------- sectionTop ----------
+
+// 列出的两个小节：S1 含 p1、p2、p3，S2 含 p4
+const SECTIONS = [
+  { id: 'p1', ids: ['p1', 'p2', 'p3'] },
+  { id: 'p4', ids: ['p4'] },
+];
+
+test('配置：每节最多保留 2 条小节重点', () => {
+  assert.equal(LIMITS.sectionTops, 2);
+});
+
+test('validateSectionTop：返回 [{ section, id, n }]，section 是这一句所属小节的 id，保持出现的先后', () => {
+  assert.deepEqual(
+    validateSectionTop([{ id: 'p4', n: 2 }, { id: 'p2', n: 1 }, { id: 'p3', n: 5 }], SECTIONS),
+    [
+      { section: 'p4', id: 'p4', n: 2 },
+      { section: 'p1', id: 'p2', n: 1 },
+      { section: 'p1', id: 'p3', n: 5 },
+    ],
+  );
+  assert.deepEqual(validateSectionTop([], SECTIONS), []);
+});
+
+test('validateSectionTop：id 不属于列出的任何小节的丢弃，包括不是字符串的 id', () => {
+  const got = validateSectionTop(
+    [{ id: 'p9', n: 1 }, { id: 'p2', n: 1 }, { id: 2, n: 1 }, { id: null, n: 1 }, { n: 1 }, { id: '', n: 1 }, { id: ' p4 ', n: 3 }],
+    SECTIONS,
+  );
+  assert.deepEqual(got, [
+    { section: 'p1', id: 'p2', n: 1 },
+    { section: 'p4', id: 'p4', n: 3 },
+  ]);
+  // 小节里没有段落、或者没有列出小节
+  assert.deepEqual(validateSectionTop([{ id: 'p1', n: 1 }], [{ id: 'p1', ids: [] }]), []);
+  assert.deepEqual(validateSectionTop([{ id: 'p1', n: 1 }], []), []);
+  assert.deepEqual(validateSectionTop([{ id: 'p1', n: 1 }], undefined), []);
+  assert.deepEqual(validateSectionTop([{ id: 'p1', n: 1 }], [null, { id: 'p1' }, { id: 'p1', ids: 'p1' }]), []);
+});
+
+test('validateSectionTop：n 必须是正整数，接受数字字符串，布尔、null、小数、0、负数、非数字都丢弃', () => {
+  const bad = [0, -1, 1.5, '1.5', '-1', 'x', '', null, true, false, NaN, Infinity, [1], {}, undefined];
+  assert.deepEqual(validateSectionTop(bad.map((n) => ({ id: 'p1', n })), SECTIONS), []);
+  assert.deepEqual(validateSectionTop([{ id: 'p1', n: '2' }, { id: 'p2', n: ' 3 ' }], SECTIONS).map((x) => x.n), [2, 3]);
+});
+
+test('validateSectionTop：同一个 (id, n) 去重，重复的不占名额', () => {
+  assert.deepEqual(
+    validateSectionTop([{ id: 'p1', n: 1 }, { id: 'p1', n: 1 }, { id: 'p1', n: '1' }, { id: 'p2', n: 4 }], SECTIONS),
+    [
+      { section: 'p1', id: 'p1', n: 1 },
+      { section: 'p1', id: 'p2', n: 4 },
+    ],
+  );
+  // 同一段的不同句子是不同的项
+  assert.deepEqual(validateSectionTop([{ id: 'p1', n: 1 }, { id: 'p1', n: 2 }], SECTIONS).length, 2);
+});
+
+test('validateSectionTop：每节最多 2 条，多出的按出现顺序丢弃，各节分别计数', () => {
+  const got = validateSectionTop(
+    [
+      { id: 'p1', n: 1 },
+      { id: 'p2', n: 1 },
+      { id: 'p3', n: 1 }, // 第 3 条，丢弃
+      { id: 'p4', n: 1 },
+      { id: 'p1', n: 9 }, // S1 已满，丢弃
+      { id: 'p4', n: 2 },
+      { id: 'p4', n: 3 }, // S2 已满，丢弃
+    ],
+    SECTIONS,
+  );
+  assert.deepEqual(got, [
+    { section: 'p1', id: 'p1', n: 1 },
+    { section: 'p1', id: 'p2', n: 1 },
+    { section: 'p4', id: 'p4', n: 1 },
+    { section: 'p4', id: 'p4', n: 2 },
+  ]);
+});
+
+test('validateSectionTop：结构不对时返回空数组或丢弃那一项，不抛异常', () => {
+  for (const bad of [undefined, null, 1, 'p1', true, {}, { id: 'p1', n: 1 }]) {
+    assert.deepEqual(validateSectionTop(bad, SECTIONS), [], String(bad));
+  }
+  assert.deepEqual(validateSectionTop([null, 1, 'p1', [], [['p1', 1]], undefined, { id: 'p1', n: 1 }], SECTIONS), [
+    { section: 'p1', id: 'p1', n: 1 },
+  ]);
+});
+
+test('validateBatch：返回里带 sectionTop，按第五个参数列出的小节校验；没有传小节或模型没给时是空数组', () => {
+  const value = {
+    paragraphs: [item('p1'), item('p2')],
+    sectionTop: [{ id: 'p2', n: 1 }, { id: 'p9', n: 1 }],
+  };
+  const r = validateBatch(value, ['p1', 'p2'], {}, [], SECTIONS);
+  assert.deepEqual(r.sectionTop, [{ section: 'p1', id: 'p2', n: 1 }]);
+  assert.deepEqual(validateBatch(value, ['p1', 'p2']).sectionTop, []);
+  assert.deepEqual(validateBatch(value, ['p1', 'p2'], {}, [], []).sectionTop, []);
+  assert.deepEqual(validateBatch({ paragraphs: [item('p1')] }, ['p1'], {}, [], SECTIONS).sectionTop, []);
+  assert.deepEqual(validateBatch({ paragraphs: [item('p1')], sectionTop: 'p1' }, ['p1'], {}, [], SECTIONS).sectionTop, []);
+  assert.deepEqual(validateBatch(null, ['p1'], {}, [], SECTIONS).sectionTop, []);
+  // 原有的参数含义不变
+  assert.deepEqual(r.results.p1.marks, []);
+  assert.deepEqual(r.missing, []);
 });
 
 // ---------- keyPoints 的 ids ----------

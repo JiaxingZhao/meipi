@@ -668,7 +668,7 @@ test('结果带 batch、marks、spans（带类型和重要度的四元组）、c
     handler: ({ ids }) => ({
       content: validContent(ids, {
         keys: {
-          // p0：类型的顺序和编号的顺序交错，结果要按编号排；top 和 minor 决定重要度
+          // p0：类型的顺序和编号的顺序交错，结果要按编号排；minor 决定 1 级，模型多给的 top 被忽略，所以没有 3 级
           p0: { claim: [3], method: [1], fact: [2], top: [3], minor: [1] },
           // p100：旧格式的数组，当成 claim，里面有越界和重复的编号
           p100: [2, 2, 9, 0],
@@ -696,12 +696,12 @@ test('结果带 batch、marks、spans（带类型和重要度的四元组）、c
     marks: [
       { n: 1, type: 'method', level: 1 },
       { n: 2, type: 'fact', level: 2 },
-      { n: 3, type: 'claim', level: 3 },
+      { n: 3, type: 'claim', level: 2 },
     ],
     spans: [
       [0, 9, 'method', 1],
       [9, 18, 'fact', 2],
-      [18, 27, 'claim', 3],
+      [18, 27, 'claim', 2],
     ],
     chars: 10, // 整段正文的字数
     keyChars: 24, // 三句各 8 个字
@@ -735,7 +735,7 @@ test('结果带 batch、marks、spans（带类型和重要度的四元组）、c
     spans: [
       [0, 9, 'method', 1],
       [9, 18, 'fact', 2],
-      [18, 27, 'claim', 3],
+      [18, 27, 'claim', 2],
     ],
   });
   assert.deepEqual(compact.p100.spans, [[109, 118, 'claim', 2]]);
