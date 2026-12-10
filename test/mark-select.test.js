@@ -127,7 +127,8 @@ test('刚好放得下的句子不会因为浮点误差被丢掉', () => {
 
 test('同一重要度下 label 的先后：core、evidence、example，其余最后', () => {
   // 五个段落各 100 字节，每段一句 10 字节的 2 级句。总长 500，比例 0.04 得预算 20：只放得下两句
-  const labels = [...LABEL_IDS].reverse(); // repeat、filler、example、evidence、core
+  // 五个有划线候选的 label，倒过来放：repeat、filler、example、evidence、core。heading 没有候选划线，不在这里
+  const labels = LABEL_IDS.filter((l) => l !== 'heading').reverse();
   const results = {};
   labels.forEach((label, i) => {
     results[`p${i}`] = para(i * 100, 100, [[0, 10, 2]], { label });
@@ -142,6 +143,8 @@ test('同一重要度下 label 的先后：core、evidence、example，其余最
   assert.deepEqual(keptLabels(0.1), labels);
   // config.js 里 LABELS 的前三个就是这个顺序
   assert.deepEqual(LABEL_IDS.slice(0, 3), ['core', 'evidence', 'example']);
+  // 小标题是最后一个 label，不在排序的前三个里
+  assert.equal(LABEL_IDS[LABEL_IDS.length - 1], 'heading');
 });
 
 test('label 缺失或未知的段落排在已知 label 之后', () => {

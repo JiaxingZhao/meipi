@@ -34,6 +34,8 @@
 //   它占用的长度同样从预算里扣掉。
 //
 // label 的 id 和顺序是 src/lib/config.js 里 LABELS 的副本，改动时必须同步（测试里有对照）。
+// 其中参与排序的只有前三个（LABEL_ORDER），其余 label 都排在最后，包括最末尾的 heading（插件没认出来的小标题，
+// 校验时 marks 被清空，没有候选划线），所以新增 heading 不需要改 LABEL_ORDER。
 // 默认比例 DEFAULT_RATIO 是设置默认值 DEFAULT_SETTINGS.markRatio 的副本，测试里也有对照。
 (function () {
   'use strict';

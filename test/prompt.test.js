@@ -29,7 +29,7 @@ test('SYSTEM_PROMPT 是固定字符串常量，包含必需的要素', () => {
   assert.equal(promptModule.SYSTEM_PROMPT, SYSTEM_PROMPT);
   // 不能带有未替换的模板变量
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT));
-  for (const label of ['core', 'evidence', 'example', 'filler', 'repeat']) {
+  for (const label of ['core', 'evidence', 'example', 'filler', 'repeat', 'heading']) {
     assert.ok(SYSTEM_PROMPT.includes(label), label);
   }
   for (const word of ['skippable', 'summary', 'reason', 'key', 'keyPoints', 'terms', 'overview', 'checklist', 'json']) {
@@ -117,8 +117,32 @@ test('要点清单消息是固定字符串', () => {
   assert.ok(a.includes('要点清单'));
 });
 
-test('PROMPT_VERSION 是 6', () => {
-  assert.equal(PROMPT_VERSION, 6);
+test('PROMPT_VERSION 是 7', () => {
+  assert.equal(PROMPT_VERSION, 7);
+});
+
+test('SYSTEM_PROMPT 说明 heading：插件没认出来的小标题带 id 发来，标 heading 时 skippable 填 false、summary 填原文、reason 和 key 都留空，列表条目不算小标题', () => {
+  const line = SYSTEM_PROMPT.split('\n').find((l) => l.trim().startsWith('heading：'));
+  assert.ok(line, '找得到 heading 这一项');
+  for (const word of [
+    '小标题',
+    '插件没认出来的小标题会带着 id 当作段落发过来',
+    '"决策树"',
+    '"为什么要复盘？"',
+    'skippable 填 false',
+    'summary 填标题原文',
+    'reason 填空字符串',
+    'key 里的四个数组都给空数组',
+    '列表里的条目、正文里单独成段的短句不是小标题，按正文判断',
+  ]) {
+    assert.ok(line.includes(word), word);
+  }
+  // 它排在五个原有 label 之后，仍属于 label 列表
+  const labelLines = SYSTEM_PROMPT.split('\n').filter((l) => /^ {2}(core|evidence|example|filler|repeat|heading)：/.test(l));
+  assert.deepEqual(labelLines.map((l) => l.trim().split('：')[0]), ['core', 'evidence', 'example', 'filler', 'repeat', 'heading']);
+  // 原来的标题行说明保留
+  assert.ok(SYSTEM_PROMPT.includes('标题行以"## "开头，没有 id，只作为上下文，不用输出'));
+  assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT), '仍然是固定常量，不含变量');
 });
 
 test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格式的 key，且仍然不含任何变量', () => {

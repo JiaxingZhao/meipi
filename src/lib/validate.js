@@ -146,6 +146,7 @@ function pointText(value, max) {
 //   marks：[{ n, type, level }]，n 是句子编号，type 是 claim、method、fact 之一，level 是重要度 1 或 2，
 //     按 n 升序，解析规则见 toMarks。3 级的重点句不在 marks 里给出，见 sectionTop。
 //   key 缺失或不合法不算这一段缺失，marks 给空数组；skippable 为 true 的段落 marks 一律为空数组。
+//   label 为 heading（插件没认出来的小标题）时：skippable 强制为 false，reason 为空字符串，marks 为空数组，summary 照常校验。
 //   keyPoints：[{ point, ids }]。point 为空的丢弃，超过 LIMITS.keyPoint 的截断；
 //     ids 只保留本批 expectedIds 或 knownIds 里的，去重。过滤后为空（包括旧格式的字符串）时，
 //     ids 设为本批第一个段落的 id，否则这条要点在任何范围里都匹配不上，等于丢了。
@@ -172,13 +173,16 @@ export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []
     let skippable = toBool(item.skippable);
     if (skippable === undefined) skippable = item.label === 'filler' || item.label === 'repeat';
     if (item.label === 'core') skippable = false; // 核心论点一律不可跳过
+    // 小标题不是正文：不可跳过（正文上不变淡），没有跳过理由，也不划线。模型给的 skippable、reason、key 一律不要。
+    const heading = item.label === 'heading';
+    if (heading) skippable = false;
 
     results[id] = {
       label: item.label,
       skippable,
       summary: toText(item.summary, LIMITS.summary),
-      reason: toText(item.reason, LIMITS.reason),
-      marks: skippable || !Object.hasOwn(counts, id) ? [] : toMarks(item.key, counts[id]),
+      reason: heading ? '' : toText(item.reason, LIMITS.reason),
+      marks: heading || skippable || !Object.hasOwn(counts, id) ? [] : toMarks(item.key, counts[id]),
     };
   }
 

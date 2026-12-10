@@ -101,13 +101,16 @@ export const LIMITS = {
   sectionTops: 2, // 每个小节最多保留几句重点句，和 prompt.js 里 SYSTEM_PROMPT 写的"最多 2 句"一致
 };
 
-// 五类标签。name 是界面上的中文名，color 是侧边栏卡片上的色块颜色。
+// 六类标签。name 是界面上的中文名，color 是侧边栏卡片上的色块颜色。
+// heading 是插件分段时没认出来的小标题（字号和正文一样），由模型标出；它不是正文，不画遮罩、不划线。
+// 侧边栏把它画成标题卡片，不显示色块，这里的颜色只是让每个标签都有 color 字段。
 export const LABELS = {
   core: { name: '核心论点', color: '#f5b400' },
   evidence: { name: '论据', color: '#4285f4' },
   example: { name: '案例', color: '#34a853' },
   filler: { name: '修饰过渡', color: '#9aa0a6' },
   repeat: { name: '重复', color: '#b0a090' },
+  heading: { name: '小标题', color: '#5f6368' },
 };
 export const LABEL_IDS = Object.keys(LABELS);
 

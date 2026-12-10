@@ -414,6 +414,60 @@ test('validateBatch：skippable 为 true 的段落，有 minor 也没有 marks',
   assert.deepEqual(fullMarksOf({ claim: [1], minor: [1] }, 2, { label: 'filler', skippable: true }), []);
 });
 
+// ---------- heading ----------
+
+test('validateBatch：label 为 heading 是合法的 label，summary 照常保留', () => {
+  const r = validateBatch(
+    { paragraphs: [item('p1', { label: 'heading', skippable: false, summary: '决策树', reason: '' })] },
+    ['p1'],
+    { p1: 1 },
+  );
+  assert.deepEqual(r.missing, []);
+  assert.deepEqual(r.results.p1, { label: 'heading', skippable: false, summary: '决策树', reason: '', marks: [] });
+});
+
+test('validateBatch：label 为 heading 时模型给了 key 也被清空，marks 是空数组', () => {
+  const r = validateBatch(
+    { paragraphs: [item('p1', { label: 'heading', summary: '决策树', key: { claim: [1], method: [2], fact: [], minor: [2] } })] },
+    ['p1'],
+    { p1: 3 },
+  );
+  assert.deepEqual(r.results.p1.marks, []);
+  // 旧格式的数组 key 也一样
+  const old = validateBatch({ paragraphs: [item('p1', { label: 'heading', key: [1, 2] })] }, ['p1'], { p1: 3 });
+  assert.deepEqual(old.results.p1.marks, []);
+});
+
+test('validateBatch：label 为 heading 时 skippable 给了 true（布尔或字符串）也被改成 false，缺失时也是 false', () => {
+  for (const skippable of [true, 'true', 'TRUE', undefined, 'maybe']) {
+    const r = validateBatch({ paragraphs: [item('p1', { label: 'heading', skippable })] }, ['p1'], { p1: 2 });
+    assert.equal(r.results.p1.skippable, false, String(skippable));
+  }
+});
+
+test('validateBatch：label 为 heading 时 reason 被置空，即使模型给了跳过理由', () => {
+  const r = validateBatch({ paragraphs: [item('p1', { label: 'heading', skippable: true, reason: '标题，无正文信息' })] }, ['p1']);
+  assert.equal(r.results.p1.reason, '');
+  assert.equal(r.results.p1.skippable, false);
+});
+
+test('validateBatch：heading 和其他 label 混在一批里，只有 heading 被清理', () => {
+  const r = validateBatch(
+    {
+      paragraphs: [
+        item('p1', { label: 'heading', skippable: true, reason: '标题', key: { claim: [1] } }),
+        item('p2', { label: 'evidence', key: { claim: [1] } }),
+        item('p3', { label: 'filler', skippable: true, reason: '过渡' }),
+      ],
+    },
+    ['p1', 'p2', 'p3'],
+    { p1: 1, p2: 1, p3: 1 },
+  );
+  assert.deepEqual(r.results.p1.marks, []);
+  assert.deepEqual(r.results.p2.marks, [{ n: 1, type: 'claim', level: 2 }]);
+  assert.deepEqual(r.results.p3, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', marks: [] });
+});
+
 // ---------- sectionTop ----------
 
 // 列出的两个小节：S1 含 p1、p2、p3，S2 含 p4

@@ -915,11 +915,11 @@ test('新建的 session 带当前的 promptVersion，并随 persist 写入存储
   assert.equal(emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }).promptVersion, PROMPT_VERSION);
   await analyzer.analyzePending(CH, paras(1));
   assert.equal(storage.map.get(SKEY).promptVersion, PROMPT_VERSION);
-  assert.equal(PROMPT_VERSION, 6);
+  assert.equal(PROMPT_VERSION, 7);
 });
 
-test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2、v0.6 的版本号 4、v0.8 的版本号 5 和其他版本号都一样', async () => {
-  for (const version of [undefined, 1, 2, 0, 3, 4, 5, '6', null]) {
+test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2、v0.6 的版本号 4、v0.8 的版本号 5、v0.9 的版本号 6 和其他版本号都一样', async () => {
+  for (const version of [undefined, 1, 2, 0, 3, 4, 5, 6, '6', '7', null]) {
     const storage = mockStorage();
     const old = {
       bookKey: BOOK,
@@ -1109,7 +1109,7 @@ test('summarizeResults：已分析段数、各类段数、各类划线句数、�
   };
   const r = summarizeResults(results);
   assert.equal(r.analyzed, 6);
-  assert.deepEqual(r.byLabel, { core: 1, evidence: 2, example: 1, filler: 1, repeat: 1 });
+  assert.deepEqual(r.byLabel, { core: 1, evidence: 2, example: 1, filler: 1, repeat: 1, heading: 0 });
   assert.deepEqual(r.byMark, { claim: 1, method: 2, fact: 3 });
   assert.equal(r.skippable, 3);
   assert.equal(r.chars, 400);
@@ -1151,7 +1151,7 @@ test('summarizeResults：没有带 chars 的结果时占比为 null，空输入�
       [r.analyzed, r.skippable, r.chars, r.keyChars, r.ratio],
       [0, 0, 0, 0, null],
     );
-    assert.deepEqual(r.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0 });
+    assert.deepEqual(r.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0, heading: 0 });
     assert.deepEqual(r.byMark, { claim: 0, method: 0, fact: 0 });
   }
   // chars 为 0 的结果不会造成除零
@@ -1159,7 +1159,7 @@ test('summarizeResults：没有带 chars 的结果时占比为 null，空输入�
   // 未知的 label 不计入各类，但仍算已分析
   const odd = summarizeResults({ p0: { label: 'bogus', skippable: false, chars: 10, keyChars: 5 } });
   assert.equal(odd.analyzed, 1);
-  assert.deepEqual(odd.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0 });
+  assert.deepEqual(odd.byLabel, { core: 0, evidence: 0, example: 0, filler: 0, repeat: 0, heading: 0 });
 });
 
 // ---------- 术语缓存（整本书一份） ----------
