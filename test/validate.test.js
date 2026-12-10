@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseModelJson, validateBatch, validateChecklist } from '../src/lib/validate.js';
+import { parseModelJson, validateBatch, validateChecklist, validateMerge } from '../src/lib/validate.js';
 
 test('parseModelJson：空内容、全空白、非字符串都返回 empty', () => {
   assert.deepEqual(parseModelJson(''), { ok: false, error: 'empty' });
@@ -25,7 +25,7 @@ function item(id, extra = {}) {
 test('validateBatch：正常返回', () => {
   const value = {
     paragraphs: [item('p1', { label: 'core' }), item('p2', { label: 'filler', skippable: true, reason: '过渡' })],
-    keyPoints: ['要点一'],
+    keyPoints: [{ point: '要点一', ids: ['p1'] }],
     terms: [{ term: '术语', explain: '解释' }],
   };
   const r = validateBatch(value, ['p1', 'p2']);
@@ -33,7 +33,7 @@ test('validateBatch：正常返回', () => {
   assert.deepEqual(r.extra, []);
   assert.deepEqual(r.results.p1, { label: 'core', skippable: false, summary: '概括', reason: '', marks: [] });
   assert.deepEqual(r.results.p2, { label: 'filler', skippable: true, summary: '概括', reason: '过渡', marks: [] });
-  assert.deepEqual(r.keyPoints, ['要点一']);
+  assert.deepEqual(r.keyPoints, [{ point: '要点一', ids: ['p1'] }]);
   assert.deepEqual(r.terms, [{ term: '术语', explain: '解释' }]);
 });
 
@@ -100,11 +100,11 @@ test('validateBatch：summary 截断到 80 字，reason 截断到 60 字，且�
   assert.ok(!emoji.results.p1.summary.includes('�'));
 });
 
-test('validateBatch：keyPoints 只保留非空字符串，terms 只保留 term 和 explain 都非空的项', () => {
+test('validateBatch：keyPoints 只保留 point 非空的项（字符串当旧格式），terms 只保留 term 和 explain 都非空的项', () => {
   const r = validateBatch(
     {
       paragraphs: [],
-      keyPoints: ['  有效  ', '', '   ', 3, null, { a: 1 }, '另一条'],
+      keyPoints: ['  有效  ', '', '   ', 3, null, { a: 1 }, { point: '  ' }, { point: 5 }, [], '另一条'],
       terms: [
         { term: '甲', explain: '解释甲' },
         { term: '', explain: '没有词' },
@@ -116,7 +116,11 @@ test('validateBatch：keyPoints 只保留非空字符串，terms 只保留 term 
     },
     [],
   );
-  assert.deepEqual(r.keyPoints, ['有效', '另一条']);
+  // 没有本批段落时没有兜底的 id，ids 为空
+  assert.deepEqual(r.keyPoints, [
+    { point: '有效', ids: [] },
+    { point: '另一条', ids: [] },
+  ]);
   assert.deepEqual(r.terms, [{ term: '甲', explain: '解释甲' }]);
 });
 
@@ -343,4 +347,96 @@ test('validateBatch：对象格式的 key 同样受 unitCounts 限制，且各�
     { n: 3, type: 'claim' },
     { n: 4, type: 'fact' },
   ]);
+});
+
+// ---------- keyPoints 的 ids ----------
+
+function pointsOf(keyPoints, expected, known) {
+  return validateBatch({ paragraphs: [], keyPoints }, expected, {}, known).keyPoints;
+}
+
+test('validateBatch：keyPoints 的 ids 只保留本批的 id 和 knownIds 里的，去重，保持先后', () => {
+  const got = pointsOf(
+    [
+      { point: '甲', ids: ['p3', 'p1', 'p9', 'p3', 'p2'] }, // p9 不认识
+      { point: '乙', ids: ['p1'] },
+    ],
+    ['p1', 'p2'],
+    ['p3'],
+  );
+  assert.deepEqual(got, [
+    { point: '甲', ids: ['p3', 'p1', 'p2'] },
+    { point: '乙', ids: ['p1'] },
+  ]);
+  // knownIds 可以是 Set，也可以不传
+  assert.deepEqual(pointsOf([{ point: '甲', ids: ['p3'] }], ['p1'], new Set(['p3'])), [{ point: '甲', ids: ['p3'] }]);
+  assert.deepEqual(pointsOf([{ point: '甲', ids: ['p3', 'p1'] }], ['p1'], undefined), [{ point: '甲', ids: ['p1'] }]);
+});
+
+test('validateBatch：keyPoints 的 ids 过滤后为空时，记在本批第一个段落上', () => {
+  const expected = ['p10', 'p20'];
+  const got = pointsOf(
+    [
+      { point: '全是错的', ids: ['p99', 'x'] },
+      { point: '没有 ids 字段' },
+      { point: 'ids 不是数组', ids: 'p20' },
+      { point: 'ids 是空数组', ids: [] },
+      { point: 'ids 里不是字符串', ids: [20, null, true, {}] },
+      { point: '旧格式也一样' },
+    ],
+    expected,
+    [],
+  );
+  assert.deepEqual(
+    got.map((k) => k.ids),
+    [['p10'], ['p10'], ['p10'], ['p10'], ['p10'], ['p10']],
+  );
+  // 旧数据里的字符串
+  assert.deepEqual(pointsOf(['旧格式的字符串'], expected, []), [{ point: '旧格式的字符串', ids: ['p10'] }]);
+  // 有 knownIds 但都不在其中时同样兜底；兜底的数组不是共享的
+  const two = pointsOf([{ point: 'a' }, { point: 'b' }], expected, ['p1']);
+  two[0].ids.push('p20');
+  assert.deepEqual(two[1].ids, ['p10']);
+});
+
+test('validateBatch：keyPoints 的 point 截断到 60 个字，先 trim', () => {
+  const got = pointsOf([{ point: '  ' + '字'.repeat(70) + '  ', ids: ['p1'] }, { point: '😀'.repeat(61), ids: ['p1'] }], ['p1'], []);
+  assert.equal(Array.from(got[0].point).length, 60);
+  assert.equal(Array.from(got[1].point).length, 60);
+  assert.ok(!got[1].point.includes('�'));
+});
+
+test('validateBatch：keyPoints 不是数组时为空数组，不抛异常', () => {
+  for (const bad of [undefined, null, 'x', 5, { point: 'a' }]) {
+    assert.deepEqual(pointsOf(bad, ['p1'], []), [], String(bad));
+  }
+});
+
+test('validateMerge：ids 只保留 knownIds 里的，去重；point 为空的丢弃，过长的截断', () => {
+  const got = validateMerge(
+    {
+      points: [
+        { point: '  甲  ', ids: ['p1', 'p9', 'p2', 'p1'] },
+        { point: '   ', ids: ['p1'] },
+        { ids: ['p1'] },
+        { point: '乙', ids: 'p1' },
+        { point: '丙' },
+        { point: '长'.repeat(70), ids: ['p2'] },
+        null,
+        'x',
+      ],
+    },
+    ['p1', 'p2'],
+  );
+  assert.deepEqual(got.map((k) => k.point), ['甲', '乙', '丙', '长'.repeat(60)]);
+  assert.deepEqual(got.map((k) => k.ids), [['p1', 'p2'], [], [], ['p2']]);
+  // knownIds 可以是 Set
+  assert.deepEqual(validateMerge({ points: [{ point: '甲', ids: ['p1'] }] }, new Set(['p1'])), [{ point: '甲', ids: ['p1'] }]);
+});
+
+test('validateMerge：结构不对时返回空数组，不抛异常', () => {
+  for (const bad of [null, undefined, 5, 'x', [], {}, { points: 'x' }, { points: {} }, { keyPoints: [{ point: 'a' }] }]) {
+    assert.deepEqual(validateMerge(bad, ['p1']), [], JSON.stringify(bad));
+  }
+  assert.deepEqual(validateMerge({ points: [{ point: 'a', ids: ['p1'] }] }, undefined), [{ point: 'a', ids: [] }]);
 });

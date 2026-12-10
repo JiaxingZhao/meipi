@@ -72,15 +72,35 @@ function toMarks(value, count) {
   return marks.sort((a, b) => a.n - b.n);
 }
 
+// 校验要点的段落 id 数组：只保留字符串，且在 allowed 集合里的，去重，保持原来的先后。
+function toIds(value, allowed) {
+  const ids = [];
+  if (Array.isArray(value)) {
+    for (const id of value) {
+      if (typeof id === 'string' && allowed.has(id) && !ids.includes(id)) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+// 一条要点的文字：只接受字符串，先 trim 再截断。
+function pointText(value, max) {
+  return typeof value === 'string' ? truncate(value.trim(), max) : '';
+}
+
 // 校验一批段落的返回。
 //   expectedIds：本批发送的段落 id。
 //   unitCounts：{ 段落id: 该段的单元数 }，用来限定 key 里编号的范围；缺省或没有这个 id 时 marks 为空数组。
+//   knownIds：这一章前面批次已经有结果的段落 id，可以不传。模型常会引用前面批次的段落，要点的 ids 里这些也保留。
 // 返回 { results: { id: { label, skippable, summary, reason, marks } }, missing, extra, keyPoints, terms }
 //   missing：expectedIds 里没有得到有效结果的 id（缺失、label 非法都算）。
 //   extra：返回里出现、但不在 expectedIds 里的 id（已丢弃）。
 //   marks：[{ n, type }]，n 是句子编号，type 是 claim、method、fact 之一，按 n 升序，解析规则见 toMarks。
 //   key 缺失或不合法不算这一段缺失，marks 给空数组；skippable 为 true 的段落 marks 一律为空数组。
-export function validateBatch(value, expectedIds, unitCounts = {}) {
+//   keyPoints：[{ point, ids }]。point 为空的丢弃，超过 LIMITS.keyPoint 的截断；
+//     ids 只保留本批 expectedIds 或 knownIds 里的，去重。过滤后为空（包括旧格式的字符串）时，
+//     ids 设为本批第一个段落的 id，否则这条要点在任何范围里都匹配不上，等于丢了。
+export function validateBatch(value, expectedIds, unitCounts = {}, knownIds = []) {
   const counts = unitCounts && typeof unitCounts === 'object' ? unitCounts : {};
   const expected = Array.from(expectedIds || []);
   const expectedSet = new Set(expected);
@@ -116,9 +136,14 @@ export function validateBatch(value, expectedIds, unitCounts = {}) {
 
   const keyPoints = [];
   if (value && Array.isArray(value.keyPoints)) {
+    const allowed = new Set([...expected, ...Array.from(knownIds || [])]);
+    const fallback = expected.length ? [expected[0]] : [];
     for (const k of value.keyPoints) {
-      const text = typeof k === 'string' ? k.trim() : '';
-      if (text) keyPoints.push(text);
+      const isObject = k && typeof k === 'object' && !Array.isArray(k);
+      const point = pointText(isObject ? k.point : k, LIMITS.keyPoint);
+      if (!point) continue;
+      const ids = isObject ? toIds(k.ids, allowed) : [];
+      keyPoints.push({ point, ids: ids.length ? ids : [...fallback] });
     }
   }
 
@@ -156,4 +181,21 @@ export function validateChecklist(value, knownIds) {
     }
   }
   return { overview, checklist };
+}
+
+// 校验中途整理的返回 { points: [{ point, ids }] }，返回 [{ point, ids }]。
+// point 为空的丢弃，超过 LIMITS.keyPoint 的截断；ids 只保留 knownIds（输入里出现过的段落 id）里的，去重。
+// 没有任何 id 可保留时 ids 为空数组，这条仍然保留：整理结果在"本章"页里整条显示，不需要靠 ids 匹配。
+export function validateMerge(value, knownIds) {
+  const known = new Set(Array.from(knownIds || []));
+  const points = [];
+  if (value && Array.isArray(value.points)) {
+    for (const item of value.points) {
+      if (!item || typeof item !== 'object') continue;
+      const point = pointText(item.point, LIMITS.keyPoint);
+      if (!point) continue;
+      points.push({ point, ids: toIds(item.ids, known) });
+    }
+  }
+  return points;
 }

@@ -8,6 +8,9 @@ import {
   BATCH_TAIL,
   buildBatchMessage,
   buildChecklistMessage,
+  buildMergeMessage,
+  MERGE_PROMPT,
+  KNOWN_TERMS_HEAD,
 } from '../src/lib/prompt.js';
 import { validateBatch } from '../src/lib/validate.js';
 import { MARK_TYPES, MARK_TYPE_IDS } from '../src/lib/config.js';
@@ -112,8 +115,8 @@ test('要点清单消息是固定字符串', () => {
   assert.ok(a.includes('要点清单'));
 });
 
-test('PROMPT_VERSION 是 3', () => {
-  assert.equal(PROMPT_VERSION, 3);
+test('PROMPT_VERSION 是 4', () => {
+  assert.equal(PROMPT_VERSION, 4);
 });
 
 test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格式的 key，且仍然不含任何变量', () => {
@@ -206,4 +209,106 @@ test('单元文字里的换行也被压成空格，保证一段一行', () => {
     paragraphs: [{ id: 'p1', kind: 'text', text: '', units: [{ start: 0, end: 9, text: '甲\n乙。' }] }],
   });
   assert.equal(msg, '[p1] {1}甲 乙。\n' + BATCH_TAIL);
+});
+
+test('SYSTEM_PROMPT 的示例 json：keyPoints 是 { point, ids } 对象数组，能通过 validateBatch', () => {
+  const line = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"paragraphs"'));
+  const example = JSON.parse(line);
+  assert.deepEqual(example.keyPoints, [{ point: '……', ids: ['p8426'] }]);
+  const r = validateBatch(example, ['p8426'], { p8426: 3 });
+  assert.deepEqual(r.keyPoints, [{ point: '……', ids: ['p8426'] }]);
+  assert.ok(SYSTEM_PROMPT.includes('只能是本批发送的 id'));
+  assert.ok(SYSTEM_PROMPT.includes('已解释过的术语'));
+  assert.ok(!SYSTEM_PROMPT.includes('"keyPoints":["……"]'), '旧格式的示例已经删掉');
+});
+
+test('knownTerms 为空、缺失时，消息和原来逐字相同', () => {
+  const args = { bookTitle: '示例之书', chapterId: 'Section13.xhtml', paragraphs, isFirstTurn: true };
+  const plain = buildBatchMessage(args);
+  assert.equal(buildBatchMessage({ ...args, knownTerms: [] }), plain);
+  assert.equal(buildBatchMessage({ ...args, knownTerms: undefined }), plain);
+  assert.equal(buildBatchMessage({ ...args, knownTerms: ['', '  '] }), plain);
+  assert.ok(!plain.includes(KNOWN_TERMS_HEAD));
+});
+
+test('knownTerms 不为空时，名单行在段落之后、结尾句之前', () => {
+  const msg = buildBatchMessage({
+    bookTitle: 'x',
+    chapterId: 'c',
+    paragraphs: paragraphs.slice(1),
+    knownTerms: ['贝叶斯定理（Bayes theorem）', 'GDP', '边际效用'],
+  });
+  assert.equal(
+    msg,
+    [
+      '[p110] 第一段的文字。',
+      '[p200] 第二段的文字。',
+      '以下术语前面已经解释过，这一批不要再放进 terms：贝叶斯定理（Bayes theorem）、GDP、边际效用',
+      BATCH_TAIL,
+    ].join('\n'),
+  );
+  // 名单行不会被当成段落行
+  assert.deepEqual(
+    msg.split('\n').filter((l) => l.startsWith('[')).length,
+    2,
+  );
+  // 补充轮：说明在最前面，名单仍然在结尾句之前
+  const sup = buildBatchMessage({ bookTitle: 'x', chapterId: 'c', paragraphs: paragraphs.slice(1), isSupplement: true, knownTerms: ['甲'] });
+  assert.ok(sup.startsWith(SUPPLEMENT_NOTE));
+  assert.ok(sup.endsWith(`${KNOWN_TERMS_HEAD}甲\n${BATCH_TAIL}`));
+  // 术语名里的换行被压成空格，不会破坏一行一个名单
+  const nl = buildBatchMessage({ bookTitle: 'x', chapterId: 'c', paragraphs: paragraphs.slice(1), knownTerms: ['甲\n乙'] });
+  assert.ok(nl.includes('：甲 乙\n'));
+});
+
+test('SYSTEM_PROMPT 里没有已解释术语的名单，名单只在 user 消息里', () => {
+  assert.ok(!SYSTEM_PROMPT.includes(KNOWN_TERMS_HEAD));
+  assert.ok(!SYSTEM_PROMPT.includes('已经解释过，这一批'));
+  const withTerms = buildBatchMessage({ bookTitle: 'x', chapterId: 'c', paragraphs, knownTerms: ['甲'] });
+  assert.ok(withTerms.includes(KNOWN_TERMS_HEAD));
+});
+
+test('MERGE_PROMPT 是固定常量，不含变量，明确要求 json 并给出示例', () => {
+  assert.equal(typeof MERGE_PROMPT, 'string');
+  assert.equal(promptModule.MERGE_PROMPT, MERGE_PROMPT);
+  assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(MERGE_PROMPT));
+  // json 输出模式要求提示词里出现 json 这个词
+  assert.ok(MERGE_PROMPT.includes('输出 json'));
+  const line = MERGE_PROMPT.split('\n').find((l) => l.startsWith('{"points"'));
+  assert.ok(line, '找得到示例行');
+  assert.deepEqual(JSON.parse(line), { points: [{ point: '……', ids: ['p8426'] }] });
+  assert.ok(MERGE_PROMPT.includes('最多 5 条'));
+  assert.ok(MERGE_PROMPT.includes('不超过 40 个字'));
+  assert.ok(MERGE_PROMPT.includes('只能取自用户给出的 id'));
+});
+
+test('buildMergeMessage：上次整理的结果和新记下的要点各一段，每条一行，id 放在括号里', () => {
+  const msg = buildMergeMessage({
+    previous: [{ point: '旧一', ids: ['p10', 'p20'] }, { point: '旧二', ids: [] }],
+    added: [{ point: '新一', ids: ['p300'] }, { point: '新二\n换行', ids: ['p400', 'p500'] }],
+  });
+  assert.equal(
+    msg,
+    [
+      '上次整理的结果：',
+      '1. 旧一（p10、p20）',
+      '2. 旧二（）',
+      '',
+      '之后新记下的要点：',
+      '1. 新一（p300）',
+      '2. 新二 换行（p400、p500）',
+      '',
+      '请按要求输出 json。',
+    ].join('\n'),
+  );
+});
+
+test('buildMergeMessage：没有上次整理时写"没有"；消息里没有行首的 [p…] 和"要点清单"，不会被当成批次或清单请求', () => {
+  const msg = buildMergeMessage({ previous: [], added: [{ point: '新', ids: ['p1'] }] });
+  assert.ok(msg.startsWith('上次整理的结果：\n（没有）\n'));
+  assert.ok(!/^\[p\d+\]/m.test(msg));
+  assert.ok(!msg.includes('要点清单'));
+  assert.ok(msg.includes('json'));
+  // 缺省参数不报错
+  assert.ok(buildMergeMessage().includes('（没有）'));
 });

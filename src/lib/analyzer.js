@@ -47,7 +47,12 @@ function normalizeSession(stored, base) {
   s.messages = Array.isArray(s.messages) ? s.messages : [];
   s.results = s.results && typeof s.results === 'object' ? s.results : {};
   s.failures = s.failures && typeof s.failures === 'object' ? s.failures : {};
-  s.keyPoints = Array.isArray(s.keyPoints) ? s.keyPoints : [];
+  // 要点是 [{ point, ids }]，不符合这个格式的条目丢掉（同一个 promptVersion 里不应该出现，只是防御）
+  s.keyPoints = Array.isArray(s.keyPoints)
+    ? s.keyPoints
+        .filter((k) => k && typeof k.point === 'string' && k.point)
+        .map((k) => ({ point: k.point, ids: Array.isArray(k.ids) ? k.ids.filter((id) => typeof id === 'string') : [] }))
+    : [];
   s.terms = Array.isArray(s.terms) ? s.terms : [];
   s.usage = { ...zeroUsage(), ...(s.usage || {}) };
   s.batches = Array.isArray(s.batches) ? s.batches : [];
@@ -75,6 +80,20 @@ function sumUsage(a, b) {
     promptMiss: a.promptMiss + b.promptMiss,
     completion: a.completion + b.completion,
   };
+}
+
+// 把要点 [{ point, ids }] 合并进 list：文字相同的是同一条，ids 取并集，不同的追加在后面。直接修改 list。
+export function mergeKeyPoints(list, incoming) {
+  for (const kp of incoming || []) {
+    const ids = Array.isArray(kp.ids) ? kp.ids : [];
+    const same = list.find((x) => x.point === kp.point);
+    if (same) {
+      for (const id of ids) if (!same.ids.includes(id)) same.ids.push(id);
+    } else {
+      list.push({ point: kp.point, ids: [...new Set(ids)] });
+    }
+  }
+  return list;
 }
 
 function unitsOf(p) {
@@ -353,7 +372,8 @@ export function createAnalyzer({
       return;
     }
 
-    const v = validateBatch(parsed.value, ids, unitCounts);
+    // 模型常会让要点引用前面批次的段落，这些 id 也算有效（此时本批的结果还没写进 session.results）
+    const v = validateBatch(parsed.value, ids, unitCounts, Object.keys(session.results));
     const okIds = Object.keys(v.results);
     if (okIds.length === 0) {
       markFailed(session, ids);
@@ -387,7 +407,7 @@ export function createAnalyzer({
       };
     }
     markFailed(session, v.missing);
-    for (const k of v.keyPoints) if (!session.keyPoints.includes(k)) session.keyPoints.push(k);
+    mergeKeyPoints(session.keyPoints, v.keyPoints);
     for (const t of v.terms) if (!session.terms.some((x) => x.term === t.term)) session.terms.push(t);
     pushLog(session, { ...logBase, ok: true, error: v.missing.length ? `有 ${v.missing.length} 段缺失，下次重试` : null });
     await persist(session);

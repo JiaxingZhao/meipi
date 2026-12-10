@@ -72,6 +72,7 @@ export const ANALYZE = {
 export const LIMITS = {
   summary: 80,
   reason: 60,
+  keyPoint: 60, // 要点的文字，提示词要求不超过 40 字，这里是宽松的上限
 };
 
 // 五类标签。name 是界面上的中文名，color 是侧边栏卡片上的色块颜色。

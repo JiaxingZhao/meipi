@@ -5,7 +5,7 @@
 // 提示词格式的版本号。改动 SYSTEM_PROMPT 或段落行格式时要加一。
 // session 里会记下它，版本不一致的旧会话在读取时丢弃：
 // 旧对话历史是旧格式，和新提示词混用会让模型照着旧格式输出 key（比如编号数组，或者没有 key）。
-export const PROMPT_VERSION = 3;
+export const PROMPT_VERSION = 4;
 
 export const SYSTEM_PROMPT = `你是读书助理，帮读者判断书中每个段落的作用，并划出每段的关键句，让读者可以放心跳过不重要的段落，只读划线的句子也不漏掉要点。
 用户会分批发送一本书某一章的段落，每段以 [段落id] 开头，段落里每个句子前面有花括号编号，如 {1}、{2}，编号从 1 开始。标题行以"## "开头，没有 id，只作为上下文，不用输出。
@@ -25,17 +25,28 @@ export const SYSTEM_PROMPT = `你是读书助理，帮读者判断书中每个�
   fact：事实，数据、研究结果、案例里的关键事实
   类型按每个句子自己的内容判断，不按段落的 label，同一段里可以同时有观点句和方法句。每一类可以有多个编号，可以不连续；同一个编号只能出现在一类里；没有的类给空数组，一句都不划时三类都给空数组。划线的标准是只读划线的句子就能抓住这一段的要点：结论、判断、定义、关键数据、可操作的做法优先；铺垫、过渡、例子的经过、重复的话不划。skippable 为 true 的段落不划，三类都给空数组；段落里没有编号时，三类也都给空数组。全章划线的字数大约占正文的五分之一，宁少勿多。
 另外输出：
-- keyPoints：这一批段落里新出现的要点，每条不超过 40 个字；没有就给空数组。
-- terms：这一批里读者可能不熟悉的术语或人名及解释，解释不超过 60 个字；没有就给空数组。
+- keyPoints：这一批段落里新出现的要点，每条不超过 40 个字；每条带 ids，是这条要点出自的段落 id 数组，至少一个，只能是本批发送的 id；没有要点就给空数组。
+- terms：这一批里读者可能不熟悉的术语或人名及解释，解释不超过 60 个字；用户消息里列出的"已解释过的术语"不要再输出；没有就给空数组。
 判断时要结合本章前面已经发过的段落。
 输出必须是 json，格式如下：
-{"paragraphs":[{"id":"p8426","label":"core","skippable":false,"summary":"……","reason":"","key":{"claim":[1],"method":[3],"fact":[]}}],"keyPoints":["……"],"terms":[{"term":"……","explain":"……"}]}
+{"paragraphs":[{"id":"p8426","label":"core","skippable":false,"summary":"……","reason":"","key":{"claim":[1],"method":[3],"fact":[]}}],"keyPoints":[{"point":"……","ids":["p8426"]}],"terms":[{"term":"……","explain":"……"}]}
 paragraphs 必须包含本次发送的每一个段落 id，只能包含这些 id，顺序和发送顺序一致。
 如果用户要求生成本章要点清单，改为输出 json：
 {"overview":"本章概要，不超过 120 字","checklist":[{"point":"要点，不超过 40 字","paragraphIds":["p8426"]}]}`;
 
 export const SUPPLEMENT_NOTE = '以下段落位于本章前面已发送内容之前，是补充加载的。';
 export const BATCH_TAIL = '请按要求输出 json。';
+
+// 已解释过的术语名单的开头。名单随每批变化，所以放在每批的 user 消息里，不能放进 SYSTEM_PROMPT。
+export const KNOWN_TERMS_HEAD = '以下术语前面已经解释过，这一批不要再放进 terms：';
+
+// 中途整理要点用的提示词，单独一次请求，不走章节对话。固定常量，不拼任何变量。
+// 请求用了 json 输出模式，提示词里必须出现"json"这个词，并给出输出示例。
+export const MERGE_PROMPT = `你是读书助理。用户会给你一章书里读者已经读过的要点：上次整理的结果（可能没有），加上之后新记下的要点。每条要点后面括号里是它出自的段落 id，id 里的数字是段落在本章里的位置，数字越小越靠前。
+请把它们整理成这一章到目前为止的要点：意思重复的合并，次要的去掉，最多 5 条，每条不超过 40 个字，按在本章里出现的先后排序。
+每条要点带 ids，是这条要点出自的段落 id 数组，只能取自用户给出的 id。
+输出 json，格式如下：
+{"points":[{"point":"……","ids":["p8426"]}]}`;
 
 const CHECKLIST_MESSAGE =
   '请根据本章目前已发送的全部段落，生成本章要点清单，按要求输出 json：{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}。';
@@ -58,17 +69,43 @@ function paragraphLine(p) {
 //   paragraphs：这一批的段落（含标题段），按顺序；标题行以两个井号加空格开头，没有 id。
 //   isFirstTurn：本章会话的第一轮，开头加书名和章节。
 //   isSupplement：补充轮，开头加说明。
-export function buildBatchMessage({ bookTitle, chapterId, paragraphs, isFirstTurn = false, isSupplement = false }) {
+//   knownTerms：整本书里已经解释过、并且出现在这一批正文里的术语名（字符串数组）。
+//     不为空时，在段落之后、结尾句之前加一行名单；为空时消息和没有这个参数时逐字相同。
+export function buildBatchMessage({
+  bookTitle,
+  chapterId,
+  paragraphs,
+  isFirstTurn = false,
+  isSupplement = false,
+  knownTerms = [],
+}) {
   let head = '';
   if (isFirstTurn) head += `书名：${bookTitle ?? ''}\n章节：${chapterId ?? ''}\n\n`;
   if (isSupplement) head += `${SUPPLEMENT_NOTE}\n\n`;
   const body = (paragraphs || [])
     .map((p) => (p.kind === 'heading' ? `## ${oneLine(p.text)}` : paragraphLine(p)))
     .join('\n');
-  return `${head}${body}\n${BATCH_TAIL}`;
+  const known = Array.isArray(knownTerms) ? knownTerms.map((t) => oneLine(t).trim()).filter(Boolean) : [];
+  const knownLine = known.length ? `${KNOWN_TERMS_HEAD}${known.join('、')}\n` : '';
+  return `${head}${body}\n${knownLine}${BATCH_TAIL}`;
 }
 
 // 要点清单请求。固定字符串。
 export function buildChecklistMessage() {
   return CHECKLIST_MESSAGE;
+}
+
+// 中途整理的 user 消息。
+//   previous：上次整理的结果 [{ point, ids }]，可以为空。
+//   added：之后新记下的要点 [{ point, ids }]。
+// 每条要点一行，段落 id 放在行末的括号里。行首不能是 [p…]，也不要出现"要点清单"：
+// 前者是批次消息的段落行格式，后者是清单请求的标记，测试里的 mock 和日志都靠它们区分请求类型。
+export function buildMergeMessage({ previous = [], added = [] } = {}) {
+  const line = (kp, i) => {
+    const ids = Array.isArray(kp.ids) ? kp.ids.filter((id) => typeof id === 'string' && id) : [];
+    return `${i + 1}. ${oneLine(kp.point)}（${ids.join('、')}）`;
+  };
+  const prev = (previous || []).length ? previous.map(line).join('\n') : '（没有）';
+  const add = (added || []).map(line).join('\n');
+  return `上次整理的结果：\n${prev}\n\n之后新记下的要点：\n${add}\n\n请按要求输出 json。`;
 }
