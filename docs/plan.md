@@ -44,7 +44,7 @@ div.reader-book-wrapper
 
 ### 2.2 DeepSeek API（2026-12-09 查过官方文档）
 
-v0.17 起模型服务商可选，DeepSeek 仍是默认，请求不变；智谱 GLM 见第 24 节。
+v0.17 起模型服务商可选，DeepSeek 仍是默认，请求不变；智谱 GLM 见第 24 节，v0.18 加的通义千问见第 25 节。
 
 - 接口：`POST https://api.deepseek.com/chat/completions`，格式和 OpenAI 兼容。请求头 `Authorization: Bearer <key>`。
 - 模型名：默认 `deepseek-flash`（DeepSeek-V4.1-Flash），也可以选 `deepseek-v4-pro`。不要写成 `deepseek-chat`。
@@ -1394,6 +1394,8 @@ covered 为什么看总数、不只看连续的一段：留后的那一页在下
 
 ## 24. v0.17：接入智谱 GLM
 
+v0.18 在这套服务商框架里加了第三个服务商（通义千问），见第 25 节。
+
 ### 24.1 目的
 
 原来只接了 DeepSeek。v0.17 加一个服务商选项：DeepSeek（默认，行为完全不变）或智谱 GLM。两个服务商都是 OpenAI 兼容接口，差别在地址、模型名、思考和 JSON 输出的参数、价格和 usage 字段。
@@ -1463,3 +1465,56 @@ analyzer.js：`usageOf` 的命中数改成 `prompt_cache_hit_tokens ?? prompt_to
 - 保存后往后翻页：批次日志里第二批起"命中"大于 0，"输出"一列带"（思考 N）"，费用按"官方价""¥"估算；glm-5.1 这类表里没有的模型不显示费用。
 - glm-5.2、glm-4.7-flash 下模型返回的 json 能被解析（带代码块或前后说明时也行），没有大量"JSON 解析失败"的批次。
 - 老用户升级后（设置里只有 apiKey、baseUrl、model）打开设置页，服务商是 DeepSeek，原来的 key、地址、模型不变，不需要重新填。
+
+## 25. v0.18：接入通义千问（阿里云百炼）
+
+### 25.1 目的
+
+v0.17 做了服务商框架（providers.js、设置页的服务商下拉框、manifest 测试检查 baseUrl 被 host_permissions 覆盖）。v0.18 在这个框架里加第三个服务商：通义千问，走阿里云百炼的 OpenAI 兼容接口。框架本身不动，DeepSeek 和 GLM 的请求体和测试断言都不变。
+
+### 25.2 百炼接口的事实（2026-12 查的官方文档 help.aliyun.com/zh/model-studio，没有实际调用过）
+
+- 地址：OpenAI 兼容，`POST <baseUrl>/chat/completions`，请求头 `Authorization: Bearer <key>`。北京地域推荐的地址是 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`（WorkspaceId 在控制台"业务空间详情"里看）；旧地址 `https://dashscope.aliyuncs.com/compatible-mode/v1` 仍可用，不需要 WorkspaceId。API key 按地域区分，北京的 key 调别的地域会 401。
+- 思考：混合模型用请求体顶层的 `enable_thinking`（布尔）开关。qwen-flash、qwen-plus 默认关；qwen3.x、qwen4-max 默认开，都可以用 `enable_thinking: false` 关掉。
+- JSON：`response_format: { type: 'json_object' }` 支持；system 或 user 消息里必须出现 "JSON" 字样（不区分大小写，我们的提示词里有 json）。qwen-flash、qwen-plus、qwen-max 只在非思考模式下支持结构化输出，我们本来就关思考。
+- temperature 范围 [0, 2)，取不到 2。
+- usage：`usage.prompt_tokens_details.cached_tokens` 是命中缓存的输入 token（`normalizeUsage` 已经认这个字段）。隐式缓存自动开启，按前缀匹配，输入至少 1024 token 才可能命中；命中部分一般按输入价的 20% 计，qwen3.8 系列、qwen4-max 另有比例，文档没给具体数。
+- finish_reason 截断时是 length。思考内容在 `reasoning_content`（我们关思考，不涉及）。
+- 价格（北京地域，元 / 百万 token，输入 0 到 128K 一档）：qwen3.8-flash 输入 0.8、输出 2.7（开通后 90 天内有 100 万 token 免费额度）；qwen-flash 输入 0.15、输出 1.5；qwen3.7-plus 输入 2、输出 8；qwen-plus 输入 0.8、非思考输出 2；qwen-max（只有非思考）输入 2.4、输出 9.6；qwen4-max 输入 10、输出 30。
+
+### 25.3 设计
+
+providers.js（`test/providers.test.js`）：
+
+- `PROVIDERS.qwen`：地址是旧的 `dashscope.aliyuncs.com` 兼容模式地址（不需要业务空间 ID，业务空间地址由用户自己填进 baseUrl）；默认模型 `qwen3.8-flash`；候选模型 qwen3.8-flash、qwen-flash、qwen3.7-plus、qwen-plus、qwen-max、qwen4-max，每个都有价格；货币 ¥；`defaultPrice` 是 null（表里没有的模型不估算费用）；`priceNote` 是"按官方价（输入 128K 以内一档）"。缓存命中价都按输入价的 20% 估算，价格表上方的注释写明了这一点（包括 qwen3.8 系列和 qwen4-max）。
+- `requestOptions('qwen', model)`：模型名先 trim、转小写。
+  - 以 `qwen` 开头：body 是 `enable_thinking: false` 加 `response_format: json_object`，max_tokens 不加余量，temperature 上限 1.9，超时 120 秒。
+  - 其他模型（百炼上也能调 glm、deepseek、kimi 等，空模型名也走这一支）：body 为空，思考和 JSON 输出都用模型默认，靠提示词要求输出 json；max_tokens 多 8000，temperature 上限 1.9，超时 180 秒。不对这些模型传 `enable_thinking: false`，是因为有的模型只能思考，传 false 会请求失败（比如百炼上的 glm-5.3）。
+  - temperature 上限取 1.9 而不是 2，因为文档的范围是 [0, 2)。
+- 请求体字段顺序沿用 `chatJson` 现有的拼法：model、messages、`...body`、max_tokens、temperature、stream。DeepSeek 和 GLM 的请求体字符串不变。
+- `normalizeUsage` 的代码不用改，注释里补上"智谱和百炼"。
+
+manifest.json：host_permissions 加 `https://dashscope.aliyuncs.com/*` 和 `https://*.cn-beijing.maas.aliyuncs.com/*`（业务空间地址）。`test/manifest.test.js` 原有的检查（每个服务商的默认 baseUrl 被覆盖）自动包含 qwen，另外加一条：默认地址和任意业务空间地址都被覆盖，别的地域（cn-shanghai）和别的域名不被覆盖。
+
+设置页：服务商下拉框、key 输入框的提示、模型候选列表、模型说明、temperature 上限本来就按 `PROVIDER_IDS`、`PROVIDERS`、`requestOptions` 生成，加了 qwen 之后不用改代码，只更新了几处写着"两个服务商"的注释。切到通义千问时：baseUrl 是百炼地址，模型是 qwen3.8-flash，key 提示是"百炼的 API key（sk-…）"，模型输入框下面出现说明（qwen 开头的模型关思考、qwen-flash 最便宜、key 按地域区分、业务空间地址怎么填），temperature 上限是 1.9，表单里超过 1.9 的值一起截到 1.9。
+
+测试：providers.test.js 加 qwen 的默认值和价格表（命中价是输入价的 20%）、`requestOptions` 的两支（含大小写、首尾空格、空模型名）以及 qwen 开头的模型名只在 qwen 服务商下才走千问的参数、`priceOf`、`normalizeUsage` 认百炼的 `cached_tokens`、`normalizeSettings`、在三个服务商之间来回切换各自的 key 不丢（`switchProvider`）、`settingsFromForm`（地址和模型留空、temperature 截到 1.9）。chatJson 和 testConnection 的 mock fetch 测试放在 deepseek.test.js（mockFetch、okBody 等辅助函数在那里），检查 URL、请求头和请求体字符串。原有测试里只改了两处：`PROVIDER_IDS` 那条断言加上 `'qwen'`（服务商多了一个，这条必然要改），以及"只有 glm 有模型说明"那条测试的标题（断言不变，标题不再成立）。
+
+### 25.4 已知限制
+
+- 只在单测里 mock 过，没有实际调用过百炼接口：请求参数是按 2026-12 查的文档写的，第一次连真实接口时要看测试连接和批次日志。
+- 缓存命中价是按输入价的 20% 估的，qwen3.8 系列和 qwen4-max 的实际比例官方另列，所以这几个模型的命中部分费用可能有出入。
+- manifest 的 host_permissions 只覆盖百炼北京地域的两种地址。用业务空间地址要自己把 baseUrl 改成 `https://<业务空间ID>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`；别的地域（新加坡、美国等）的地址要自己在 manifest.json 的 host_permissions 里加域名，key 也要用对应地域的。
+- 百炼上的非 qwen 模型按"用模型默认"处理：可能会思考（慢、思考 token 按输出计费），可能不支持 json_object（靠提示词和宽松解析）。max_tokens 会加 8000（默认 6000 变成 14000），超过某个模型允许的上限时接口会报错，这时要换成 qwen 开头的模型。
+- 名字以 qwen 开头但只能思考的模型（比如 qwen3 的 thinking 专用型号）也会收到 `enable_thinking: false`；这类模型可能不接受关闭思考而请求失败（没有查证）。候选列表里没有这类模型，手动填写才会遇到。
+- 隐式缓存要求输入至少 1024 token；每次请求都带着整章的对话历史，一般够，但一章的第一批和很短的请求不会命中。
+- temperature 是各服务商共用的一个设置；切到通义千问时超过 1.9 的值会被截到 1.9（表单里也一起截），切回 DeepSeek 不会恢复。
+- 本章累计 usage 里如果换过服务商，费用估算全部按现在的服务商和模型的价格算，是粗略值。
+
+### 25.5 要在浏览器里验证的点
+
+- 在别的服务商下填好 key 保存，再切到通义千问：key、baseUrl、模型变成空 key、百炼地址、`qwen3.8-flash`，模型下面出现说明，temperature 上限变 1.9；切回去，原来的 key、地址、模型还在。
+- 通义千问的"测试连接"成功；key 不对时错误信息里有 401 和接口返回的说明；北京的 key 用在别的地域的地址上也是 401。
+- 保存后往后翻页：批次日志里第二批起"命中"大于 0，"输出"一列没有"（思考 N）"，费用按"官方价（输入 128K 以内一档）""¥"估算；表里没有的模型（比如 qwen-turbo）不显示费用；没有大量"JSON 解析失败"的批次。
+- 换成 qwen-flash、qwen-plus 等其他候选模型，测试连接都成功；填一个百炼上的非 qwen 模型（比如 deepseek-v3）也能连通。
+- 业务空间地址：把 baseUrl 改成 `https://<业务空间ID>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`，测试连接成功。
