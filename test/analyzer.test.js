@@ -63,7 +63,8 @@ function mockStorage() {
 }
 
 // 内容故意带上奇怪的空白，这样任何"parse 后再 stringify"的做法都会让 assistant 内容发生变化。
-function validContent(ids, { omit = [], label = 'evidence', keys = {} } = {}) {
+// sectionTop 默认给空数组，和提示词要求的一样（没有列出小节时给空数组）；传 null 时整个键不写，模拟模型漏写。
+function validContent(ids, { omit = [], label = 'evidence', keys = {}, sectionTop = [] } = {}) {
   const obj = {
     paragraphs: ids
       .filter((id) => !omit.includes(id))
@@ -77,6 +78,7 @@ function validContent(ids, { omit = [], label = 'evidence', keys = {} } = {}) {
       })),
     keyPoints: [{ point: '要点 ' + ids[0], ids: [ids[0]] }],
     terms: [],
+    ...(sectionTop === null ? {} : { sectionTop }),
   };
   return '  \n' + JSON.stringify(obj, null, 2).replace(/":/g, '" :') + '\n\n';
 }
@@ -1496,7 +1498,7 @@ test('生成清单失败时不写入 chapterEnd 和 covered，原来的清单保
 
 // 带 sectionTop 的批次返回。keys 同 validContent；sectionTop 为 undefined 时不给这个字段。
 function sectionContent(ids, { keys = {}, sectionTop, omit = [] } = {}) {
-  const obj = JSON.parse(validContent(ids, { keys, omit }));
+  const obj = JSON.parse(validContent(ids, { keys, omit, sectionTop: null }));
   if (sectionTop !== undefined) obj.sectionTop = sectionTop;
   return JSON.stringify(obj);
 }
@@ -1542,6 +1544,56 @@ test('小节在一批里结束：消息里列出它（在段落之后、结尾�
   assert.deepEqual([log.sections, log.tops, log.ok], [1, 1, true]);
   // 消息历史里存的是带小节名单的 user 消息，下一次请求的前缀与它逐字相同
   assert.equal(session.messages[0].content, last);
+});
+
+test('批次里列出了小节、返回里却整个没有 sectionTop：不记为处理过，记一次失败，之后再列出来', async () => {
+  const { analyzer, client, storage } = setup({
+    handler: ({ ids, last }) =>
+      isSectionRequest(last)
+        ? { content: '{"sectionTop":[{"id":"p200","n":2}]}' }
+        : { content: sectionContent(ids, { keys: { p200: { claim: [2] } } }) }, // 漏写 sectionTop
+  });
+  await analyzer.analyzePending(CH, twoSections());
+  // 第一次是批次（列出甲），漏写后甲没有记为处理过，同一轮结束时单独请求再列一次
+  assert.equal(client.calls.length, 2);
+  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「甲」：p100 到 p200']);
+  assert.ok(isSectionRequest(client.calls[1].last));
+  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「甲」：p100 到 p200']);
+  const session = storage.map.get(SKEY);
+  assert.equal(session.sectionTopFailures.p100, 1);
+  assert.deepEqual(session.sectionTops.p100.picks, [['p200', 2]]);
+  assert.deepEqual(session.results.p200.spans[0][3], 3);
+  const batchLog = session.batches[0];
+  assert.deepEqual([batchLog.ok, batchLog.tops], [true, 0]);
+  assert.ok(batchLog.error.includes('sectionTop'), batchLog.error);
+});
+
+test('批次和单独请求都没有给 sectionTop：失败次数到上限后按"没有重点"记下，不再列出', async () => {
+  const { analyzer, client, storage } = setup({
+    handler: ({ ids, last }) => (isSectionRequest(last) ? { content: '{"other":1}' } : { content: sectionContent(ids) }),
+  });
+  await analyzer.analyzePending(CH, twoSections());
+  assert.equal(client.calls.length, 2);
+  const session = storage.map.get(SKEY);
+  assert.equal(session.sectionTopFailures.p100, 2);
+  assert.deepEqual(session.sectionTops.p100.picks, []);
+  // 再跑一轮不再列出甲
+  await analyzer.analyzePending(CH, twoSections());
+  assert.equal(client.calls.length, 2);
+});
+
+test('重点句要插入到前面分析过的段落，但那一段的文字在分析之后变了：不插入', async () => {
+  const { analyzer, storage } = setup({
+    handler: ({ ids }) => ({ content: sectionContent(ids, { keys: { p100: { claim: [1] } }, sectionTop: ids.includes('p400') ? [{ id: 'p100', n: 2 }] : [] }) }),
+  });
+  // 第一次只加载到甲：甲是最后一节，没有结束
+  await analyzer.analyzePending(CH, [heading(0, '甲'), withUnits(para(1)), withUnits(para(2))]);
+  // 第二次 p100 的文字变长了（比如后面的页加载进来），同时出现了乙，甲结束
+  const longer = withUnits(para(1, { text: '第01段的文字内容，后面又加载了一些字。' }));
+  await analyzer.analyzePending(CH, [heading(0, '甲'), longer, withUnits(para(2)), heading(3, '乙'), withUnits(para(4))]);
+  const session = storage.map.get(SKEY);
+  assert.deepEqual(session.results.p100.marks, [{ n: 1, type: 'claim', level: 2 }]);
+  assert.deepEqual(session.sectionTops.p100.picks, []);
 });
 
 test('没有小节可列时消息和以前逐字相同：不带小节名单，日志的 sections 和 tops 为 0', async () => {
@@ -1669,7 +1721,7 @@ test('章节切换（includeTrailing）时已经没有待分析的段落：发�
     handler: ({ ids, last }) =>
       isSectionRequest(last)
         ? { content: '{"sectionTop":[{"id":"p500","n":3}]}' }
-        : { content: sectionContent(ids, { keys: { p500: { claim: [3] } } }) },
+        : { content: sectionContent(ids, { keys: { p500: { claim: [3] } }, sectionTop: [] }) }, // 批次里列出的甲：没有重点
   });
   const list = twoSections();
   await analyzer.analyzePending(CH, list); // 乙是最后一节，还没结束

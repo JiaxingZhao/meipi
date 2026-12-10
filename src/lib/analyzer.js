@@ -464,8 +464,8 @@ export function createAnalyzer({
   //   2. 没有这一项，但是段落的单元可以从 paragraphs 里拿到、编号在范围内、而且这一段不可跳过：
   //      插入一个新的 mark { n, type: 'claim', level: 3 } 和对应的 span，按编号排序，keyChars 同步增加；
   //   3. 都不满足就忽略。
-  // 第 2 种情况用的是现在的单元：段落末尾如果在分析之后又加载变长了，模型看到的编号可能和现在的单元对不上，
-  // 最坏的结果是标到了相邻的一句，不会越界。
+  // 第 2 种情况用的是现在的单元，所以要求段落的字数和分析时记下的 chars 相同：段落末尾如果在分析之后又加载变长了，
+  // 切出来的单元可能和模型当时看到的编号对不上，这时不插入，免得标到相邻的一句。
   function applyPick(session, byId, id, n) {
     const r = Object.hasOwn(session.results, id) ? session.results[id] : null;
     if (!r) return false;
@@ -480,7 +480,8 @@ export function createAnalyzer({
     }
     if (r.skippable !== false) return false;
     const p = byId.get(id);
-    const unit = p ? unitsOf(p)[n - 1] : null;
+    if (!p || !Number.isFinite(r.chars) || Array.from(p.text).length !== r.chars) return false;
+    const unit = unitsOf(p)[n - 1];
     if (!unit) return false;
     let i = marks.findIndex((m) => m.n > n);
     if (i < 0) i = marks.length;
@@ -620,8 +621,17 @@ export function createAnalyzer({
     if (addTerms(session.chapterId, v.terms)) await persistTerms();
     // 本批的结果写完之后再应用 sectionTop：重点句可能在本批的段落里，也可能在前面批次的段落里（改的是前面那一批的结果）。
     // 本批缺失的段落（v.missing）下次重试时，它所在的小节已经记为处理过，不会再选；缺失很少见，不为它特殊处理。
-    const tops = applySectionTops(session, ctx, listed, v.sectionTop);
-    pushLog(session, { ...logBase, tops, ok: true, error: v.missing.length ? `有 ${v.missing.length} 段缺失，下次重试` : null });
+    // 列出了小节、但返回里整个没有 sectionTop 数组：模型多半是漏写了这个键，不是认为这些小节没有重点，
+    // 所以不记为处理过，只记一次失败，下一批再列出来。给了空数组才算"没有重点"。
+    let tops = 0;
+    let note = v.missing.length ? `有 ${v.missing.length} 段缺失，下次重试` : null;
+    if (listed.length > 0 && !Array.isArray(parsed.value && parsed.value.sectionTop)) {
+      countSectionFailures(session, listed);
+      note = note ? `${note}；返回里没有 sectionTop 数组` : '返回里没有 sectionTop 数组，下次再列出这些小节';
+    } else {
+      tops = applySectionTops(session, ctx, listed, v.sectionTop);
+    }
+    pushLog(session, { ...logBase, tops, ok: true, error: note });
     await persist(session);
   }
 
@@ -632,6 +642,16 @@ export function createAnalyzer({
   // 达到 ANALYZE.maxFailures 次后按"没有重点"记进 sectionTops，不再重试。
   // 接口或网络错误同批次一样向上抛、不计失败次数，否则 key 填错时两次机会会白白用完。
   // 每次 runOnce 最多发一次，最多列 ANALYZE.maxSectionsPerBatch 节。
+  // 列出的小节这次没有拿到 sectionTop：各记一次失败，达到 ANALYZE.maxFailures 次后按"没有重点"记进 sectionTops。
+  // 没到上限的小节不记进 sectionTops，下一批或下一次单独请求会再列出它们。
+  function countSectionFailures(session, listed) {
+    for (const s of listed) {
+      const n = (session.sectionTopFailures[s.id] || 0) + 1;
+      session.sectionTopFailures[s.id] = n;
+      if (n >= ANALYZE.maxFailures) session.sectionTops[s.id] = { picks: [], at: now() };
+    }
+  }
+
   async function sectionTopRequest(session, flow, ctx) {
     if (isStale(session) || session.messages.length === 0) return;
     const listed = readyFor(session, ctx, []);
@@ -661,11 +681,7 @@ export function createAnalyzer({
     else if (!parsed.ok) error = parsed.error === 'empty' ? '返回内容为空' : '返回内容不是合法的 json';
     else if (!parsed.value || !Array.isArray(parsed.value.sectionTop)) error = '返回里没有 sectionTop 数组';
     if (error) {
-      for (const s of listed) {
-        const n = (session.sectionTopFailures[s.id] || 0) + 1;
-        session.sectionTopFailures[s.id] = n;
-        if (n >= ANALYZE.maxFailures) session.sectionTops[s.id] = { picks: [], at: now() };
-      }
+      countSectionFailures(session, listed);
       pushLog(session, { ...logBase, tops: 0, ok: false, error });
       await persist(session);
       return;

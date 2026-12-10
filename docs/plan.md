@@ -932,7 +932,7 @@ v4 还没有在用户的浏览器里用过，但为了安全仍然升到 5。
 - `toMarks` 不再处理 key.top：模型就算还给了也忽略，重要度只有 1 和 2。
 - `validateSectionTop(value, sections)` 返回 `[{ section, id, n }]`：id 必须属于列出的某个小节，n 必须是正整数，重复的 (id, n) 去重，每节最多保留 `LIMITS.sectionTops`（2）条，结构不对时返回空数组。`validateBatch` 的第五个参数是这次请求列出的小节，返回里加 sectionTop。
 - session 增加 `sectionTops: { 小节id: { picks: [[段落id, 句子编号]], at } }`，有记录的小节就是处理过了，picks 只记真正标上的句子；`sectionTopFailures: { 小节id: 次数 }`。
-- 应用 sectionTop 在本批结果写完之后：找 results 里这一段 marks 中编号相同的一项，把它和对应的 span 都改成 3 级；没有这一项，但段落的单元拿得到、编号在范围内、段落不可跳过，就插入一个 `{ n, type: 'claim', level: 3 }` 的 mark 和对应的 span，按编号排序，keyChars 同步增加；都不满足就忽略。之后这次列出的所有小节都记进 sectionTops，即使模型什么也没给。
+- 应用 sectionTop 在本批结果写完之后：找 results 里这一段 marks 中编号相同的一项，把它和对应的 span 都改成 3 级；没有这一项，但段落的单元拿得到、编号在范围内、段落不可跳过，并且段落字数和分析时记下的 chars 相同（文字没变，编号才对得上），就插入一个 `{ n, type: 'claim', level: 3 }` 的 mark 和对应的 span，按编号排序，keyChars 同步增加；都不满足就忽略。之后这次列出的所有小节都记进 sectionTops，即使给的是空数组。返回里整个没有 sectionTop 键时不算结论（多半是模型漏写了），只给列出的小节各记一次失败，下次再列出，失败次数到上限后才按"没有重点"记下。
 
 ### 16.5 请求时机
 
