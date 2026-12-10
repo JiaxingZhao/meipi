@@ -87,6 +87,8 @@ export const ANALYZE = {
   maxKnownTerms: 50, // 每批的 user 消息里最多列这么多个已解释过的术语
   mergeThreshold: 8, // 一章里看过的、还没整理的要点攒到这么多条，自动整理一次"到目前为止"
   checklistMinPoints: 3, // 读到章末时，这一章看过的要点超过这么多条才自动整理全章
+  sectionMaxChars: 3000, // 一个小节的正文超过这么多字，就在这之后切开，后面算新的一节（重点句按小节选，见 sections.js）
+  maxSectionsPerBatch: 4, // 每次请求（批次或单独的小节重点请求）最多列这么多个已结束的小节，多出的留到下一次
 };
 
 // 校验时的截断长度（字符数），以及中途整理结果的条数上限。
@@ -95,6 +97,7 @@ export const LIMITS = {
   reason: 60,
   keyPoint: 60, // 要点的文字，提示词要求不超过 40 字，这里是宽松的上限
   mergePoints: 5, // 中途整理最多保留几条，和 prompt.js 里 MERGE_PROMPT 写的"最多 5 条"一致
+  sectionTops: 2, // 每个小节最多保留几句重点句，和 prompt.js 里 SYSTEM_PROMPT 写的"最多 2 句"一致
 };
 
 // 五类标签。name 是界面上的中文名，color 是侧边栏卡片上的色块颜色。
