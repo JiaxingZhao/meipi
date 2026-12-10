@@ -1,7 +1,10 @@
 // 全局常量。侧边栏、analyzer、测试共用这一份。
 // content.js 是 classic script，不能 import 本文件，
-// 所以存储 key 前缀、消息类型名、页块 id 正则、高亮样式和划线类型 id 在 content.js 里各有一份副本。
+// 所以存储 key 前缀、消息类型名、页块 id 正则、遮罩和竖条的样式在 content.js 里各有一份副本。
 // 改动这里的这些值时，必须同步修改 content.js 里对应的常量。
+// 划线的颜色、线型、线宽没有副本：它们只在 src/content/line-style.js 里定义（globalThis.DraLineStyle），
+// content.js、侧边栏、阅读页图例都从那里读。其中划线类型的 id（claim、method、fact）是下面 MARK_TYPE_IDS 的副本，
+// 配色方案的 id 存在设置的 lineScheme 里，默认值要在 line-style.js 的 SCHEME_IDS 里。
 // 阅读速度相关的两个 classic script 也是同样的情况：
 // 下面的 PACE 是 pace-core.js 里 PACE 的参考副本，以 pace-core.js 为准；
 // pace.js 里的存储 key 前缀是 paceKey 的副本。改动时必须同步。
@@ -91,20 +94,10 @@ export const MARK_TYPES = {
 };
 export const MARK_TYPE_IDS = ['claim', 'method', 'fact'];
 
-// 正文高亮样式的参考定义（content.js 里有一份副本，以那份为准）。
+// 正文高亮里遮罩和竖条的样式（content.js 里有一份副本，以那份为准）。
 // 只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落用页面背景色遮罩变淡并加灰色竖条。
-// 段落整体不画线。关键句的线型由类型决定（见 MARK_TYPES）：claim 实线，method 波浪线，fact 虚线，颜色相同。
-// 标注"倍"的尺寸以这一行的字号的倍数计，不写死像素。
+// 关键句下划线的颜色和线型取决于类型（见 MARK_TYPES）和配色方案，定义在 src/content/line-style.js，这里没有副本。
 export const HIGHLIGHT = {
-  keyLine: { rgb: '214,120,0', opacity: 0.85 }, // 划线颜色，三种线型共用
-  keyLineDrop: 0.2, // 线（波浪线除外）的中心在基线下方多远，倍
-  lineWidth: 0.08, // claim 实线和 fact 虚线的线宽，倍
-  dash: 0.3, // fact 虚线里每一段实线的长度，倍
-  dashGap: 0.2, // fact 虚线里每两段实线之间的空白，倍
-  wavyWidth: 0.07, // method 波浪线的线宽，倍
-  wavyAmp: 0.1, // 波浪线的振幅，波峰和波谷偏离中心线的距离，倍
-  wavyWave: 0.45, // 波浪线的波长，倍
-  wavyDrop: 0.1, // 波浪线的中心线比另外两种再往下多远，避免波峰碰到字，倍
   veilOpacity: 0.6,
   skipBar: { rgb: '128,128,128', opacity: 0.45 },
   barWidth: 2,
@@ -134,4 +127,5 @@ export const DEFAULT_SETTINGS = {
   maxBatchChars: 4000,
   autoAnalyze: true,
   highlight: true,
+  lineScheme: 'red', // 划线配色方案，取值见 src/content/line-style.js 的 SCHEME_IDS
 };

@@ -4,8 +4,9 @@
 //
 // 本文件不能 import src/lib/config.js，下面的常量是 config.js 里同名定义的副本：
 //   PREFIX / SETTINGS_KEY / RESULT_PREFIX、MSG、PAGE_ID_RE、HIGHLIGHT
-// 另外，划线类型的 id（claim、method、fact，即 config.js 的 MARK_TYPE_IDS）也写在下面的 addMark 里。
 // 改动 config.js 里的这些值时，必须同步修改这里。
+// 划线的颜色、线型、线宽和几何参数不在这里：它们全部来自 line-style.js 的 globalThis.DraLineStyle
+// （manifest 里排在本文件前面），config.js 里没有副本。
 (function () {
   'use strict';
 
@@ -22,19 +23,10 @@
   const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
   // 正文上只分两档：每段的关键句（结果里的 spans）画下划线；可跳过的段落变淡。
   // 段落整体不画线，论据、案例、核心论点的类别看侧边栏。
-  // 关键句按类型用三种线型：claim 实线，method 波浪线，fact 虚线；颜色三种都一样，只靠线型区分。
+  // 关键句按类型（claim 观点、method 方法、fact 事实）画线，颜色和线型由设置里的配色方案决定（见 line-style.js）。
   // 不用底色填充，因为阅读器有白、米黄、护眼绿等多种背景，填充色叠上去容易发脏。
-  // 下面标注"倍"的尺寸都以这一行的字号 fs 的倍数计，不写死像素。
+  // 这里只留遮罩和竖条的参数。
   const HIGHLIGHT = {
-    keyLine: { rgb: '214,120,0', opacity: 0.85 }, // 划线颜色，三种线型共用
-    keyLineDrop: 0.2, // 线（波浪线除外）的中心在基线下方多远，倍
-    lineWidth: 0.08, // claim 实线和 fact 虚线的线宽，倍
-    dash: 0.3, // fact 虚线里每一段实线的长度，倍
-    dashGap: 0.2, // fact 虚线里每两段实线之间的空白，倍
-    wavyWidth: 0.07, // method 波浪线的线宽，倍
-    wavyAmp: 0.1, // 波浪线的振幅，波峰和波谷偏离中心线的距离，倍
-    wavyWave: 0.45, // 波浪线的波长，倍
-    wavyDrop: 0.1, // 波浪线的中心线比另外两种再往下多远，避免波峰碰到字，倍
     veilOpacity: 0.6, // 可跳过段落的遮罩不透明度，遮罩颜色取页面背景色
     skipBar: { rgb: '128,128,128', opacity: 0.45 },
     barWidth: 2,
@@ -53,8 +45,13 @@
   let timer = null;
   let observer = null;
 
+  // 划线配色方案的样式来源。没有它时（manifest 顺序不对）不画线，其余功能照常。
+  const LS = globalThis.DraLineStyle;
+  if (!LS) console.warn('[dra] 没找到 DraLineStyle，line-style.js 需要排在 content.js 前面，正文不画线');
+
   // 高亮相关状态
   let highlightOn = true;
+  let lineScheme = LS ? LS.DEFAULT_SCHEME : null; // 当前配色方案 id，只由设置里的 lineScheme 决定
   let drawn = new WeakSet(); // 已画过高亮的 svg。页块重新出现时 svg 是新元素，自然会重画
   const resultCache = new Map(); // result key -> 结果对象，或 null（没有结果）
   const resultLoading = new Set();
@@ -258,52 +255,41 @@
     return String(Math.round(n * 100) / 100);
   }
 
-  // 只有描边的 svg 元素（line 或 path）。颜色用属性设置，理由同 addRect。
-  function strokeEl(tag, width) {
+  // 只有描边的 svg 元素（line 或 path）。st 是 DraLineStyle.typeStyle 的返回值。颜色用属性设置，理由同 addRect。
+  function strokeEl(tag, width, st) {
     const el = document.createElementNS(SVG_NS, tag);
     el.setAttribute('fill', 'none');
-    el.setAttribute('stroke', `rgb(${HIGHLIGHT.keyLine.rgb})`);
-    el.setAttribute('stroke-opacity', String(HIGHLIGHT.keyLine.opacity));
+    el.setAttribute('stroke', `rgb(${st.rgb})`);
+    el.setAttribute('stroke-opacity', String(st.opacity));
     el.setAttribute('stroke-width', fmt(width));
     return el;
   }
 
-  // 波浪线的 path：从 x0 画到 x1，中心线在 yc，振幅 amp，波长 wave，都是 svg 用户单位。
-  // 一个半波长用一段二次贝塞尔：第一段用 Q，后面每段用 T，T 的控制点自动取上一段控制点关于
-  // 当前点的镜像，所以波峰和波谷交替出现。
-  // 二次贝塞尔曲线中点离两端点连线的距离，是控制点离连线距离的一半，
-  // 所以控制点要偏离中心线 2 倍振幅，波峰波谷才是 amp。
-  // 段数取 round(总宽 / 半波长)，至少一段，波长保持不变，终点落在 x1 前后四分之一波长以内。
-  // 不把最后一段截短到刚好落在 x1：T 的控制点只取决于上一段，截短会让最后一段变形。
-  function wavyPath(x0, x1, yc, amp, wave) {
-    const half = wave / 2;
-    const n = Math.max(1, Math.round((x1 - x0) / half));
-    let d = `M${fmt(x0)} ${fmt(yc)}Q${fmt(x0 + half / 2)} ${fmt(yc + 2 * amp)} ${fmt(x0 + half)} ${fmt(yc)}`;
-    for (let i = 2; i <= n; i++) d += `T${fmt(x0 + half * i)} ${fmt(yc)}`;
-    return d;
-  }
-
   // 在一行上画一条划线。l 是 lineRects 算出的行：划线范围在这一行的左右端 minX、maxX，基线 base，字号 fs。
-  // type：claim 实线，method 波浪线，fact 虚线；没有或未知时按 claim 画。
+  // 颜色、线型、线宽由当前配色方案按 type 决定（DraLineStyle.typeStyle）：实线和虚线用 line，波浪线用 path；
+  // type 没有或未知时按 claim 画。
   // 尺寸全部按这一行的字号算。stroke-dasharray 和 path 的坐标都写无单位的数，
   // 即 svg 用户单位，和 text 的 x、y、font-size 在同一个坐标系里。
   // 读不到字号（0 或 NaN）时没法算尺寸，这一行不画；否则 0 半波长会让波浪线的段数变成无穷大。
   function addMark(parent, l, type) {
+    if (!LS) return;
     const fs = l.fs;
     if (!Number.isFinite(fs) || !(fs > 0) || !(l.maxX > l.minX)) return;
-    const y = l.base + fs * HIGHLIGHT.keyLineDrop;
-    if (type === 'method') {
-      const path = strokeEl('path', fs * HIGHLIGHT.wavyWidth);
-      path.setAttribute('d', wavyPath(l.minX, l.maxX, y + fs * HIGHLIGHT.wavyDrop, fs * HIGHLIGHT.wavyAmp, fs * HIGHLIGHT.wavyWave));
+    const st = LS.typeStyle(lineScheme, type);
+    const geo = LS.GEOMETRY;
+    const y = l.base + fs * geo.keyLineDrop;
+    if (st.line === 'wavy') {
+      const path = strokeEl('path', fs * st.width, st);
+      path.setAttribute('d', LS.wavyPath(l.minX, l.maxX, y + fs * geo.wavyDrop, fs * geo.wavyAmp, fs * geo.wavyWave));
       parent.appendChild(path);
       return;
     }
-    const line = strokeEl('line', fs * HIGHLIGHT.lineWidth);
+    const line = strokeEl('line', fs * st.width, st);
     line.setAttribute('x1', fmt(l.minX));
     line.setAttribute('y1', fmt(y));
     line.setAttribute('x2', fmt(l.maxX));
     line.setAttribute('y2', fmt(y));
-    if (type === 'fact') line.setAttribute('stroke-dasharray', `${fmt(fs * HIGHLIGHT.dash)} ${fmt(fs * HIGHLIGHT.dashGap)}`);
+    if (st.line === 'dashed') line.setAttribute('stroke-dasharray', `${fmt(fs * geo.dash)} ${fmt(fs * geo.dashGap)}`);
     parent.appendChild(line);
   }
 
@@ -418,6 +404,7 @@
       }
     }
     over.setAttribute('data-bg', bg);
+    over.setAttribute('data-scheme', lineScheme || '');
 
     const styleEl = svg.querySelector(':scope > style');
     if (styleEl) styleEl.after(under);
@@ -438,7 +425,8 @@
   }
 
   function drawAll(book, blocks) {
-    // 切换阅读主题后背景色会变，记在遮罩层上，变了就重画
+    // 切换阅读主题后背景色会变，切换配色方案后线的样式会变，都记在遮罩层上，变了就重画。
+    // 方案要记在层上，不能只靠清空 drawn：init 里第一次 scan 早于设置读回来，那时画的是默认方案。
     const bg = blocks.length ? pageBackground(blocks[0].el) : '255,255,255';
     for (const b of blocks) {
       const svg = b.el.querySelector('svg');
@@ -454,7 +442,8 @@
         continue;
       }
       const over = svg.querySelector(':scope > g.dra-over');
-      if (drawn.has(svg) && over && over.getAttribute('data-bg') === bg) continue;
+      const upToDate = drawn.has(svg) && over && over.getAttribute('data-bg') === bg && over.getAttribute('data-scheme') === (lineScheme || '');
+      if (upToDate) continue;
       drawLayers(svg, result, bg);
       drawn.add(svg);
     }
@@ -570,24 +559,30 @@
     return false; // 都是同步响应
   }
 
+  // 把设置里和划线有关的两项（highlight 开关、lineScheme 配色方案）读进来，有变化时返回 true。
+  // lineScheme 缺失或未知时按默认方案处理。
+  function applySettings(s) {
+    const on = !s || s.highlight !== false;
+    const scheme = LS ? LS.resolveScheme(s && s.lineScheme) : null;
+    const changed = on !== highlightOn || scheme !== lineScheme;
+    highlightOn = on;
+    lineScheme = scheme;
+    return changed;
+  }
+
   function onStorageChanged(changes, area) {
     if (area !== 'local') return;
     let dirty = false;
     for (const key of Object.keys(changes)) {
       if (key === SETTINGS_KEY) {
-        const v = changes[key].newValue;
-        const on = !v || v.highlight !== false;
-        if (on !== highlightOn) {
-          highlightOn = on;
-          dirty = true;
-        }
+        if (applySettings(changes[key].newValue)) dirty = true;
       } else if (key.startsWith(RESULT_PREFIX)) {
         resultCache.set(key, changes[key].newValue || null);
         dirty = true;
       }
     }
     if (dirty) {
-      drawn = new WeakSet(); // 结果或开关变化：清空已画记录，全部重画
+      drawn = new WeakSet(); // 结果、开关或配色方案变化：清空已画记录，全部重画
       schedule();
     }
   }
@@ -597,8 +592,7 @@
     chrome.storage.onChanged.addListener(onStorageChanged);
     Promise.resolve(chrome.storage.local.get(SETTINGS_KEY))
       .then((obj) => {
-        const s = obj && obj[SETTINGS_KEY];
-        highlightOn = !s || s.highlight !== false;
+        applySettings(obj && obj[SETTINGS_KEY]);
         schedule();
       })
       .catch(() => {});
