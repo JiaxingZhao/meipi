@@ -1,5 +1,6 @@
 // 内容脚本（classic script，整个文件包在 IIFE 里）。
-// 职责：在阅读器左下角"当前阅读至37%"后面接一段阅读速度和剩余时间的文字，并把统计记录存进 chrome.storage.local。
+// 职责：在阅读器左下角"当前阅读至37%"后面接一段阅读速度和剩余时间的文字，并把统计记录存进 chrome.storage.local；
+// 同时负责同一行右侧的划线图例（图例的几何和 DOM 在 legend.js 的 DraLegend，什么时候显示、什么时候重新定位由这里决定）。
 // 当前位置由 content.js 调用 globalThis.DraPaceSink.onPosition(bookKey, visiblePageIds) 提供
 // （可见页和书 key 的判定只有 content.js 那一份，这里不再自己算）；计算在 pace-core.js 的 DraPace 里。
 // 本文件只管 DOM 和存储，不调用任何接口，不依赖侧边栏是否打开。
@@ -7,9 +8,10 @@
 // 位置不走 document 上的 DOM 事件：document 和页面主世界共享，页面自己的脚本也能派发同名事件，
 // 伪造 bookKey 往存储里写任意 key，污染统计。内容脚本的 globalThis 在隔离世界里，页面脚本访问不到。
 //
-// manifest 里的顺序是 pace-core.js、pace.js、content.js：content.js 加载时会同步扫描并上报一次位置，
-// 那时 DraPaceSink 必须已经注册，否则第一屏的位置会丢，要等第一次翻页才开始统计。
-// 下面的 PREFIX 是 config.js 里 paceKey 的前缀副本，改动 config.js 时必须同步修改这里。
+// manifest 里的顺序是 line-style.js、pace-core.js、legend.js、pace.js、content.js：
+// content.js 加载时会同步扫描并上报一次位置，那时 DraPaceSink 必须已经注册，否则第一屏的位置会丢，要等第一次翻页才开始统计；
+// 图例要用到 line-style.js 和 legend.js，它们必须排在本文件前面（缺少时只是没有图例，速度文字照常）。
+// 下面的 PREFIX 是 config.js 里 STORAGE_PREFIX 的副本（paceKey 和 SETTINGS_KEY 都用它），改动 config.js 时必须同步修改这里。
 (function () {
   'use strict';
 
@@ -19,7 +21,12 @@
     return;
   }
 
+  const legend = globalThis.DraLegend;
+  const lineStyle = globalThis.DraLineStyle;
+  if (!legend || !lineStyle) console.warn('[dra] 没找到 DraLegend 或 DraLineStyle，没有阅读页图例');
+
   const PREFIX = 'dra:v1:';
+  const SETTINGS_KEY = PREFIX + 'settings'; // config.js 里同名常量的副本
   const MAX_KEY_LEN = 200; // 书 key 的长度上限，超过的位置一律忽略
   const SPAN_CLASS = 'dra-pace'; // content.js 的 MutationObserver 也按这个类名忽略自己的变动
   const MARKER = '当前阅读至';
@@ -27,6 +34,7 @@
   const MAX_LEVELS = 3; // 找宿主时，从文本节点的父元素算起最多看这么多层
   const DEBOUNCE_MS = 200; // DOM 变动后重新显示的去抖间隔
   const SAVE_INTERVAL_MS = 5000; // 两次写存储的最短间隔
+  const SETTLE_MS = 350; // 翻页后再重新定位一次图例的延迟，等翻页动画结束
 
   let bookKey = null; // 当前书
   let tracker = null; // 当前书的追踪器；这本书的存储记录还没读回来之前为 null
@@ -42,6 +50,13 @@
   let renderTimer = null;
   let saveTimer = null;
   let lastSaveAt = 0;
+  // 图例相关状态
+  let settingsLoaded = false; // 设置还没读回来时不显示图例，免得用户关掉图例后每次刷新都闪一下
+  let legendOn = true; // 设置里 highlight 和 legend 都没有关
+  let legendScheme = lineStyle ? lineStyle.DEFAULT_SCHEME : null;
+  let visibleIds = []; // 最近一次收到的可见页 id，图例用它取页面区域
+  let layoutRaf = null;
+  let settleTimer = null;
   let dirty = false; // 追踪器里有还没写进存储的数据
   let stopped = false;
 
@@ -147,11 +162,13 @@
     }
     if (!tracker) {
       removeSpan(); // 换书后新书的记录还没读回来，不能留着上一本书的文字
+      updateLegend(false); // 图例不依赖速度统计
       return;
     }
     const h = getHost();
     if (!h) {
       removeSpan();
+      if (legend) legend.remove(); // 没有宿主就没有图例，不必再去找一遍宿主
       return;
     }
     const pct = parsePct(h);
@@ -166,11 +183,60 @@
     const text = core.formatPace(tracker.summary(pct), pct);
     ensureSpan(h);
     if (span.textContent !== text) span.textContent = text;
+    updateLegend(false);
   }
 
   function scheduleRender() {
     if (renderTimer !== null) clearTimeout(renderTimer);
     renderTimer = setTimeout(render, DEBOUNCE_MS);
+  }
+
+  // ---------- 图例 ----------
+
+  // 同时满足才显示：找得到宿主、设置里 highlight 和 legend 都没有关、有 DraLegend 和 DraLineStyle；否则移除。
+  // cachedOnly 为 true 时只用缓存的宿主，找不到也不去重新找、不移除（滚动和缩放时调用得很频繁，
+  // 重新找宿主要遍历整个 body；宿主丢了由 render 处理）。
+  // 图例出错不能影响速度文字，所以整个包在 try 里。
+  function updateLegend(cachedOnly) {
+    if (!legend || !lineStyle || stopped) return;
+    try {
+      const h = cachedOnly ? (host && host.isConnected ? host : null) : getHost();
+      if (cachedOnly && !h) return;
+      if (!h || !settingsLoaded || !legendOn) {
+        legend.remove();
+        return;
+      }
+      const paceSpan = span && span.isConnected && h.contains(span) ? span : null;
+      legend.update({ host: h, paceSpan, pageIds: visibleIds, scheme: legendScheme });
+    } catch (err) {
+      console.warn('[dra] 图例出错', err);
+    }
+  }
+
+  // 滚动和缩放时重新定位，用 requestAnimationFrame 节流，一帧最多一次。
+  function scheduleLayout() {
+    if (stopped || layoutRaf !== null) return;
+    layoutRaf = requestAnimationFrame(() => {
+      layoutRaf = null;
+      if (stopped) return;
+      if (!alive()) {
+        stop();
+        return;
+      }
+      updateLegend(true);
+    });
+  }
+
+  function applySettings(s) {
+    settingsLoaded = true;
+    legendOn = !s || (s.highlight !== false && s.legend !== false);
+    legendScheme = lineStyle ? lineStyle.resolveScheme(s && s.lineScheme) : null;
+  }
+
+  function onStorageChanged(changes, area) {
+    if (stopped || area !== 'local' || !changes[SETTINGS_KEY]) return;
+    applySettings(changes[SETTINGS_KEY].newValue);
+    updateLegend(false);
   }
 
   // ---------- 存储 ----------
@@ -253,8 +319,16 @@
       return;
     }
     if (key !== bookKey) switchBook(key);
+    visibleIds = ids.slice();
+    // 翻页有动画时，这一刻页块可能还在移动，过一会儿再定位一次
+    if (settleTimer !== null) clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      updateLegend(true);
+    }, SETTLE_MS);
     if (!tracker) {
       pendingIds = ids.slice();
+      updateLegend(false);
       return;
     }
     feed(ids);
@@ -293,16 +367,44 @@
     if (saveTimer !== null) clearTimeout(saveTimer);
     renderTimer = null;
     saveTimer = null;
+    if (layoutRaf !== null) cancelAnimationFrame(layoutRaf);
+    if (settleTimer !== null) clearTimeout(settleTimer);
+    layoutRaf = null;
+    settleTimer = null;
     if (globalThis.DraPaceSink === sink) delete globalThis.DraPaceSink;
     document.removeEventListener('visibilitychange', onVisibility);
     window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('scroll', scheduleLayout, true);
+    window.removeEventListener('resize', scheduleLayout);
+    try {
+      chrome.storage.onChanged.removeListener(onStorageChanged);
+    } catch (e) {
+      // 扩展被重新加载后 chrome.storage 可能已经不可用，忽略
+    }
     removeSpan(); // 扩展被重新加载或卸载后，旧脚本留下的文字不会再更新，撤掉它
+    if (legend) legend.remove(); // 图例同理
   }
 
   function init() {
     globalThis.DraPaceSink = sink;
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);
+    // scroll 要用 capture：阅读器的滚动容器不一定是 window，scroll 事件不冒泡，只有捕获阶段才收得到
+    window.addEventListener('scroll', scheduleLayout, { capture: true, passive: true });
+    window.addEventListener('resize', scheduleLayout);
+
+    // 图例要看设置里的 highlight、legend、lineScheme。先监听变化，再读一次当前值；
+    // 监听先收到了变化，就不再用读回来的值覆盖它。
+    chrome.storage.onChanged.addListener(onStorageChanged);
+    Promise.resolve()
+      .then(() => chrome.storage.local.get(SETTINGS_KEY))
+      .then((obj) => (obj && obj[SETTINGS_KEY]) || null)
+      .catch(() => null)
+      .then((s) => {
+        if (stopped || settingsLoaded) return;
+        applySettings(s);
+        updateLegend(false);
+      });
 
     // 观察整个 body，不只是宿主：阅读器更新百分比时可能整个替换宿主元素，挂在旧宿主上的观察器就失效了。
     observer = new MutationObserver((mutations) => {

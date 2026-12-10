@@ -490,17 +490,25 @@
     timer = setTimeout(scan, DEBOUNCE_MS);
   }
 
-  // 只由自己的高亮层，或 pace.js 的速度文字（.dra-pace）造成的 DOM 变动不需要重新扫描。
+  // 只由自己的高亮层，或 pace.js 的速度文字和阅读页图例（legend.js，两者都带 .dra-pace 类名）造成的 DOM 变动不需要重新扫描。
   function isOwnLayerNode(node) {
     return node.nodeType === 1 && node.classList && node.classList.contains('dra-layer');
   }
   function isPaceNode(node) {
     return node.nodeType === 1 && node.classList && node.classList.contains('dra-pace');
   }
+  // 节点本身或它的某个祖先带 .dra-pace。
+  function inPaceNode(node) {
+    const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+    return Boolean(el && el.closest && el.closest('.dra-pace'));
+  }
   function isOwnMutation(m) {
+    // 属性变动：图例每次重新定位都会改它自己的 style，而下面的观察器正好在看 style，
+    // 所以目标在 .dra-pace 里面（含自身）的属性变动要算自己的，否则每次滚动都会触发一次重新扫描
+    if (m.type === 'attributes') return inPaceNode(m.target);
     if (m.type !== 'childList') return false;
-    // pace.js 改写速度文字时，变动发生在 .dra-pace 里面（换掉里面的文字节点），变动的目标就是它
-    if (isPaceNode(m.target)) return true;
+    // pace.js 改写速度文字、图例重建内部元素时，变动发生在 .dra-pace 里面，变动的目标是它或它的后代
+    if (inPaceNode(m.target)) return true;
     const nodes = [...m.addedNodes, ...m.removedNodes];
     return nodes.length > 0 && nodes.every((n) => isOwnLayerNode(n) || isPaceNode(n));
   }

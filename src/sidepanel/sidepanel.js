@@ -365,6 +365,7 @@ function renderHeader(ch) {
   $('btn-checklist').textContent = state.ui.checklistBusy ? '生成中…' : '生成本章清单';
   $('chk-auto').checked = Boolean(state.settings.autoAnalyze);
   $('chk-highlight').checked = Boolean(state.settings.highlight);
+  $('chk-legend').checked = state.settings.legend !== false;
   $('sel-scheme').value = currentScheme();
 }
 
@@ -828,6 +829,10 @@ function init() {
   });
   $('chk-highlight').addEventListener('change', async (e) => {
     await saveSettings({ highlight: e.target.checked });
+    scheduleRender();
+  });
+  $('chk-legend').addEventListener('change', async (e) => {
+    await saveSettings({ legend: e.target.checked });
     scheduleRender();
   });
   const scheme = $('sel-scheme');
