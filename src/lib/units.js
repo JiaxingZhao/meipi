@@ -89,7 +89,10 @@ function splitSentences(chars) {
 // 第 2 步：把一个长句在逗号、冒号处切成分句，标点留在前一分句末尾，
 // 再从左往右贪心合并：当前块加上下一个分句不超过 maxChars 就合并，否则另起一块。
 // 单个分句本身超长时就让它超长。
-function splitLong(chars, a, b, maxChars) {
+// 第 3 步紧接在后面，只在这一个长句的块之间做：字数少于 minClauseChars 的块并入前一块，
+// 第一块太短时并入后一块。合并之后可以超过 maxChars，宁可长一点，也不留读不懂的半句。
+// minClauseChars 为 0 时这一步什么都不做。
+function splitLong(chars, a, b, maxChars, minClauseChars) {
   const clauses = [];
   let begin = a;
   for (let i = a; i < b; i++) {
@@ -106,7 +109,7 @@ function splitLong(chars, a, b, maxChars) {
     if (last && lenOf(chars, last[0], cb) <= maxChars) last[1] = cb;
     else blocks.push([ca, cb]);
   }
-  return blocks;
+  return mergeShort(chars, blocks, minClauseChars);
 }
 
 function isBlankRange(chars, a, b) {
@@ -128,7 +131,8 @@ function mergeBlank(chars, units) {
   return out;
 }
 
-// 第 3 步：字数少于 minChars 的单元并入前一个单元；没有前一个（第一个单元太短）时并入后一个。
+// 第 3 步和第 5 步共用：字数少于 minChars 的单元并入前一个单元；没有前一个（第一个单元太短）时并入后一个。
+// 第 3 步传入的是同一个长句的块和 minClauseChars，第 5 步传入的是全段的单元和 minChars。
 function mergeShort(chars, units, minChars) {
   const out = [];
   for (const [a, b] of units) {
@@ -145,17 +149,19 @@ function mergeShort(chars, units, minChars) {
 // 切句。规则按顺序执行：
 //   1. 按句末标点切（。！？；!?; 和省略号，连续的省略号当一个整体，后面紧跟的收尾符号归入这一句）
 //   2. 字数超过 maxChars 的句子，在逗号、冒号处切成分句再贪心合并
-//   4. 只有空白的单元并入相邻单元（放在第 3 步前面做，这样 minChars 为 0 时也成立）
-//   3. 字数少于 minChars 的单元并入前一个单元，没有前一个时并入后一个
-// 没有任何句末标点的段落整段是一个句子，同样走第 2 步。空输入和全是空白的输入返回 []。
+//   3. 同一个长句切出来的块之间，字数少于 minClauseChars 的块并入前一块，没有前一块时并入后一块
+//      （不跨句子；合并后可以超过 maxChars；opts 里没有 minClauseChars 时按 0 处理，不做这一步）
+//   4. 只有空白的单元并入相邻单元（放在第 5 步前面做，这样 minChars 为 0 时也成立）
+//   5. 字数少于 minChars 的单元并入前一个单元，没有前一个时并入后一个（这一步跨句子）
+// 没有任何句末标点的段落整段是一个句子，同样走第 2、3 步。空输入和全是空白的输入返回 []。
 export function splitUnits(chars, opts = SENTENCE) {
   if (!Array.isArray(chars) || chars.length === 0) return [];
   if (isBlankRange(chars, 0, chars.length)) return [];
-  const { maxChars, minChars } = opts;
+  const { maxChars, minChars, minClauseChars = 0 } = opts;
 
   let units = [];
   for (const [a, b] of splitSentences(chars)) {
-    if (lenOf(chars, a, b) > maxChars) units.push(...splitLong(chars, a, b, maxChars));
+    if (lenOf(chars, a, b) > maxChars) units.push(...splitLong(chars, a, b, maxChars, minClauseChars));
     else units.push([a, b]);
   }
   units = mergeBlank(chars, units);

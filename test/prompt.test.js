@@ -117,8 +117,36 @@ test('要点清单消息是固定字符串', () => {
   assert.ok(a.includes('要点清单'));
 });
 
-test('PROMPT_VERSION 是 7', () => {
-  assert.equal(PROMPT_VERSION, 7);
+test('PROMPT_VERSION 是 8', () => {
+  assert.equal(PROMPT_VERSION, 8);
+});
+
+test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须单独读得懂，半句要么同一句一起划要么都不划；sectionTop 的重点句也一样', () => {
+  const keyRule = SYSTEM_PROMPT.split('\n').find((l) => l.includes('很长的句子会被切成几个编号'));
+  assert.ok(keyRule, '找得到 key 里的新规则');
+  for (const word of [
+    '每个划线的编号必须单独读得懂',
+    '如果一个编号只是半句',
+    '离开同一句里的其他编号就读不懂',
+    '"这是一条规律。"',
+    '就把同一句的这几个编号一起划，或者都不划',
+    '前一个编号以逗号或冒号结尾',
+  ]) {
+    assert.ok(keyRule.includes(word), word);
+  }
+  // 新规则在 key 说明里：排在"划线的标准"之后、"另外输出"之前
+  const lines = SYSTEM_PROMPT.split('\n');
+  const iRule = lines.indexOf(keyRule);
+  assert.ok(lines.findIndex((l) => l.includes('划线的标准是')) < iRule);
+  assert.ok(iRule < lines.findIndex((l) => l.startsWith('另外输出')));
+
+  const topRule = SYSTEM_PROMPT.split('\n').find((l) => l.includes('重点句同样要单独读得懂'));
+  assert.ok(topRule, '找得到 sectionTop 里的新规则');
+  const iTop = lines.indexOf(topRule);
+  assert.ok(lines.findIndex((l) => l.trim().startsWith('- sectionTop：')) < iTop);
+  assert.ok(iTop < lines.findIndex((l) => l.includes('{"id":"p26931","n":1}')));
+
+  assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT), '仍然是固定常量，不含变量');
 });
 
 test('SYSTEM_PROMPT 说明 heading：插件没认出来的小标题带 id 发来，标 heading 时 skippable 填 false、summary 填原文、reason 和 key 都留空，列表条目不算小标题', () => {

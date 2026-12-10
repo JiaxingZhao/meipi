@@ -19,7 +19,7 @@ const texts = (units) => units.map((u) => u.text);
 const len = (s) => Array.from(s).length;
 
 test('SENTENCE 的默认阈值', () => {
-  assert.deepEqual(SENTENCE, { maxChars: 40, minChars: 8 });
+  assert.deepEqual(SENTENCE, { maxChars: 80, minChars: 8, minClauseChars: 20 });
 });
 
 test('按句末标点切分：。！？；!?; 都算，start 和 end 是单元里真实字的 offset', () => {
@@ -75,33 +75,36 @@ test('省略号：连续的省略号当一个整体，后面的收尾符号一�
   assert.deepEqual(texts(raw), ['这件事情说来话长……', '后来的事情大家都知道了。']);
 });
 
+// 下面几条长句测试是按 maxChars 为 40 设计的，显式传旧阈值（不带 minClauseChars），保留它们验证的切分和合并规则。
+const OLD_OPTS = { maxChars: 40, minChars: 8 };
+
 test('长句：在逗号、冒号处切成分句，再从左往右贪心合并，每块不超过 maxChars', () => {
   // 每个分句 13 个字（12 个字加一个逗号），最后一个分句以句号结尾
   const clause = (end) => '甲乙丙丁戊己庚辛壬癸子丑' + end;
   const text = clause('，') + clause('，') + clause('，') + clause('，') + clause('。'); // 65 字
   assert.equal(len(text), 65);
-  const units = splitUnits(toChars(text));
+  const units = splitUnits(toChars(text), OLD_OPTS);
   // 13 + 13 + 13 = 39 不超过 40，再加一个 13 就是 52，另起一块
   assert.deepEqual(units.map((u) => len(u.text)), [39, 26]);
   assert.equal(units.map((u) => u.text).join(''), text);
   assert.ok(units[0].text.endsWith('，'), '标点留在前一分句末尾');
   assert.ok(units[1].text.endsWith('。'));
-  assert.ok(units.every((u) => len(u.text) <= SENTENCE.maxChars));
+  assert.ok(units.every((u) => len(u.text) <= OLD_OPTS.maxChars));
 });
 
 test('长句：合并的边界是刚好等于 maxChars 可以合并，多一个字就不行', () => {
   const body = (n, end) => '甲乙丙丁戊己庚辛壬癸'.repeat(5).slice(0, n - 1) + end;
   // 20 + 20 = 40，刚好等于上限，合并
-  const equal = splitUnits(toChars(body(20, '，') + body(20, '，') + body(20, '。')));
+  const equal = splitUnits(toChars(body(20, '，') + body(20, '，') + body(20, '。')), OLD_OPTS);
   assert.deepEqual(equal.map((u) => len(u.text)), [40, 20]);
   // 20 + 21 = 41，不合并；21 + 20 = 41，也不合并
-  const over = splitUnits(toChars(body(20, '，') + body(21, '，') + body(20, '。')));
+  const over = splitUnits(toChars(body(20, '，') + body(21, '，') + body(20, '。')), OLD_OPTS);
   assert.deepEqual(over.map((u) => len(u.text)), [20, 21, 20]);
 });
 
 test('长句：冒号和半角逗号冒号也能切分', () => {
   const part = (end) => '甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉'.slice(0, 19) + end; // 20 个字
-  const units = splitUnits(toChars(part(':') + part(',') + part('：') + part('。')));
+  const units = splitUnits(toChars(part(':') + part(',') + part('：') + part('。')), OLD_OPTS);
   assert.deepEqual(units.map((u) => len(u.text)), [40, 40]);
   assert.ok(units[0].text.endsWith(','));
   assert.ok(units[1].text.endsWith('。'));
@@ -109,21 +112,92 @@ test('长句：冒号和半角逗号冒号也能切分', () => {
 
 test('长句：没有任何句末标点的段落整段是一个句子，照样按逗号切', () => {
   const part = '甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉'.slice(0, 19) + '，'; // 20 个字
-  const units = splitUnits(toChars(part.repeat(4)));
+  const units = splitUnits(toChars(part.repeat(4)), OLD_OPTS);
   assert.deepEqual(units.map((u) => len(u.text)), [40, 40]);
 });
 
 test('长句：单个分句本身超长时就让它超长，没有逗号的长句不切', () => {
   const longClause = '甲乙丙丁戊己庚辛壬癸'.repeat(5); // 50 个字，没有任何标点
-  const noPunct = splitUnits(toChars(longClause + '。'));
+  const noPunct = splitUnits(toChars(longClause + '。'), OLD_OPTS);
   assert.equal(noPunct.length, 1);
   assert.equal(len(noPunct[0].text), 51);
 
   // 第一个分句 50 字超长，保持完整；后面的分句各自合并
-  const mixed = splitUnits(toChars(longClause + '，' + '后面是一个普通的分句，' + '最后一个分句结束了。'));
+  const mixed = splitUnits(toChars(longClause + '，' + '后面是一个普通的分句，' + '最后一个分句结束了。'), OLD_OPTS);
   assert.equal(len(mixed[0].text), 51);
   assert.equal(mixed.length, 2);
   assert.equal(mixed[1].text, '后面是一个普通的分句，最后一个分句结束了。');
+});
+
+// ---------- 长句切开后不留半句（minClauseChars）----------
+
+// n 个没有任何标点的字
+const filler = (n) => '甲乙丙丁戊己庚辛壬癸'.repeat(Math.ceil(n / 10)).slice(0, n);
+const SHOT = '对短期交易者来说，止损应该近一些，而长期交易的止损可以宽松很多，这是一条交易规律。';
+
+test('minClauseChars：用户截图里的 41 字长句，默认阈值下是一个单元，不再只剩"这是一条交易规律。"', () => {
+  assert.equal(len(SHOT), 41);
+  const units = splitUnits(toChars(SHOT, { start: 100 }));
+  assert.deepEqual(texts(units), [SHOT]);
+  assert.deepEqual([units[0].start, units[0].end], [100, 100 + 41 * 3]);
+});
+
+test('minClauseChars：旧阈值（不带 minClauseChars）会把同一句切成 32 字和 9 字，带上之后 9 字的尾巴并回前一块，结果超过 maxChars 也可以', () => {
+  const before = splitUnits(toChars(SHOT), { maxChars: 40, minChars: 8 });
+  assert.deepEqual(before.map((u) => len(u.text)), [32, 9]);
+  const after = splitUnits(toChars(SHOT), { maxChars: 40, minChars: 8, minClauseChars: 20 });
+  assert.deepEqual(texts(after), [SHOT]);
+  assert.ok(len(after[0].text) > 40);
+});
+
+test('minClauseChars：第一个块太短（没有前一个块）时并入后一个块', () => {
+  const text = filler(12) + '，' + filler(69) + '。'; // 13 字加 70 字，合起来 83 字，超过 maxChars 80
+  assert.equal(len(text), 83);
+  // 不带 minClauseChars 时 13 + 70 超过 80，各自一块
+  assert.deepEqual(splitUnits(toChars(text), { maxChars: 80, minChars: 8 }).map((u) => len(u.text)), [13, 70]);
+  // 默认阈值：13 字的第一块并入后一块
+  const units = splitUnits(toChars(text, { start: 10 }));
+  assert.deepEqual(texts(units), [text]);
+  assert.deepEqual([units[0].start, units[0].end], [10, 10 + 83 * 3]);
+});
+
+test('minClauseChars：块刚好等于 minClauseChars 时不合并，少一个字就合并', () => {
+  const long = filler(69) + '，'; // 70 字
+  // 尾块 20 字：70 + 20 = 90 超过 maxChars，两块；20 不少于 minClauseChars，不合并
+  const tail20 = splitUnits(toChars(long + filler(19) + '。'));
+  assert.deepEqual(tail20.map((u) => len(u.text)), [70, 20]);
+  // 尾块 19 字：并回前一块，89 字
+  const tail19 = splitUnits(toChars(long + filler(18) + '。'));
+  assert.deepEqual(tail19.map((u) => len(u.text)), [89]);
+  // 第一块也一样：20 字不合并，19 字并入后一块
+  const head20 = splitUnits(toChars(filler(19) + '，' + filler(69) + '。'));
+  assert.deepEqual(head20.map((u) => len(u.text)), [20, 70]);
+  const head19 = splitUnits(toChars(filler(18) + '，' + filler(69) + '。'));
+  assert.deepEqual(head19.map((u) => len(u.text)), [89]);
+});
+
+test('minClauseChars：只在同一个长句内部合并，不跨句子；短的独立句子只受 minChars 管', () => {
+  const shortSentence = filler(11) + '。'; // 12 字，不少于 minChars（8），少于 minClauseChars（20）
+  // 后面跟一个长句，两个块各 45 字
+  const longSentence = filler(44) + '，' + filler(44) + '。'; // 90 字
+  const units = splitUnits(toChars(shortSentence + longSentence));
+  assert.deepEqual(units.map((u) => len(u.text)), [12, 45, 45]);
+  assert.equal(units[0].text, shortSentence);
+
+  // 长句的第一块太短时，并入它自己的后一块，不会往前并进那个短句
+  const shortHead = filler(12) + '，' + filler(69) + '。'; // 13 字加 70 字
+  const mixed = splitUnits(toChars(shortSentence + shortHead));
+  assert.deepEqual(mixed.map((u) => len(u.text)), [12, 83]);
+  assert.equal(mixed[0].text, shortSentence);
+
+  // 短句在长句后面也一样：长句最后一块够长，短句不会并进长句
+  const after = splitUnits(toChars(longSentence + shortSentence));
+  assert.deepEqual(after.map((u) => len(u.text)), [45, 45, 12]);
+});
+
+test('minClauseChars：没有这一项或为 0 时不做这一步，和旧行为一致', () => {
+  assert.deepEqual(splitUnits(toChars(SHOT), { maxChars: 40, minChars: 8, minClauseChars: 0 }).map((u) => len(u.text)), [32, 9]);
+  assert.deepEqual(splitUnits(toChars(SHOT), { maxChars: 40, minChars: 8, minClauseChars: undefined }).map((u) => len(u.text)), [32, 9]);
 });
 
 test('字数少于 minChars 的单元并进前一个单元', () => {
@@ -232,13 +306,17 @@ test('各单元按顺序排列，互不重叠，合起来覆盖全部非空白�
     '“你怎么看？”他问。“我觉得可以。”对方回答……' +
     '于是事情就这样定下来了！好。';
   const chars = toChars(text, { start: 50, jumps: { 3: 11, 40: 5 } });
-  const units = splitUnits(chars);
-  assert.ok(units.length >= 3);
-  for (let i = 0; i < units.length; i++) {
-    assert.ok(units[i].start < units[i].end);
-    if (i > 0) assert.ok(units[i].start >= units[i - 1].end);
-    assert.equal(units[i].text, units[i].text.trim());
+  // 默认阈值，以及让长句切开再合并半句（minClauseChars）真正发生的阈值
+  const optsList = [SENTENCE, { maxChars: 40, minChars: 8, minClauseChars: 20 }, { maxChars: 15, minChars: 8, minClauseChars: 10 }];
+  for (const opts of optsList) {
+    const units = splitUnits(chars, opts);
+    assert.ok(units.length >= 3, JSON.stringify(opts));
+    for (let i = 0; i < units.length; i++) {
+      assert.ok(units[i].start < units[i].end);
+      if (i > 0) assert.ok(units[i].start >= units[i - 1].end);
+      assert.equal(units[i].text, units[i].text.trim());
+    }
+    const covered = units.map((u) => u.text).join('');
+    assert.equal(covered.replace(/\s/g, ''), text.replace(/\s/g, ''), JSON.stringify(opts));
   }
-  const covered = units.map((u) => u.text).join('');
-  assert.equal(covered.replace(/\s/g, ''), text.replace(/\s/g, ''));
 });
