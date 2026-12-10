@@ -741,3 +741,67 @@ config.js 新增 `SENTENCE = { maxChars: 40, minChars: 8 }`。
 ### 13.10 README
 
 工作方式补上要点范围、自动整理和术语缓存；存储补上 terms、seen 两个 key；目录补上 points.js；验证步骤补上要点页的检查；已知待验证项补上 chapterEnded 的预加载依赖。
+
+## 14. v0.7 阅读速度只在前台时计时
+
+目标：只有阅读页在前台、没被别的应用挡住时才计阅读速度。切到别的页面、切到别的应用、锁屏、电脑休眠时，计时自动暂停。
+v0.4 只看 `document.visibilityState`，切标签页和最小化已经会暂停，切到别的应用、锁屏和休眠没有处理。
+
+### 14.1 计时条件
+
+`active = 页面可见 && 窗口有焦点 && 没有锁屏`。三个来源：
+
+- 页面可见：`document.visibilityState`，pace.js 自己监听 `visibilitychange`（同 v0.4）。
+- 窗口有焦点：看阅读页所在的 Chrome 窗口是不是当前的焦点窗口，不看页面本身有没有焦点。点侧边栏、点地址栏时页面会失去焦点，但用户仍在读书，不能暂停；切到别的应用、或者切到别的 Chrome 窗口时暂停。
+- 没有锁屏：`chrome.idle` 的状态只认 `locked`。`idle`（一段时间没有键鼠操作）不算暂停，读一屏几分钟不碰键盘鼠标很正常。
+
+窗口焦点和锁屏只有后台脚本能收到事件，所以由 background.js 监听、发消息给阅读页。
+
+### 14.2 后台和阅读页之间的消息
+
+- manifest 的 permissions 加 `idle`。
+- background.js 在顶层同步注册（service worker 的要求）：
+  - `chrome.windows.onFocusChanged`：参数是焦点窗口 id，切到别的应用时是 `WINDOW_ID_NONE`（-1）。锁屏状态用 `chrome.idle.queryState(60)` 补上。
+  - `chrome.idle.onStateChanged`：参数是 `active`、`idle`、`locked`。焦点窗口用 `chrome.windows.getLastFocused()` 补上，`focused ? id : WINDOW_ID_NONE`。
+  - 补齐另一半状态后，对 `chrome.tabs.query({ url: 'https://*.dedao.cn/*' })` 查到的每个标签页发 `{ type: 'dra:attention', focused, locked }`，`focused` 是这个标签页所在的窗口是不是焦点窗口。没有内容脚本的标签页会报错，忽略。事件按到达顺序串行处理，避免先发生的事件后发出消息，让阅读页收到过期的状态；另一半状态查不到时这次不发。
+  - `chrome.runtime.onMessage`：阅读页刚加载时发 `{ type: 'dra:attention?' }`，后台按 `sender.tab.windowId` 回复同样格式的状态；查不到时回 `null`。只回应本扩展内容脚本发来的询问（`sender.id` 等于本扩展 id，且有 `sender.tab`），其他消息返回 false，不影响 content.js 发给侧边栏的位置和页数据。
+  - 现有的 `setPanelBehavior` 逻辑不动。
+- "给定标签页所在窗口、焦点窗口 id 和 idle 状态，算出消息"是纯函数 `attentionMessage`，放在 `src/lib/attention.js`（ES module，不碰 chrome），background.js import，node 测试直接测。内容脚本不能 import，pace.js 里有两个消息类型字符串的副本，测试对照检查。
+- pace.js 的 `chrome.runtime.onMessage` 监听只处理 `type` 为 `dra:attention` 的消息：`sender.id` 必须等于 `chrome.runtime.id`，`focused` 和 `locked` 必须是布尔值，否则忽略。其他消息不处理、不调用 `sendResponse`、返回 false，不影响 content.js 自己的消息处理。
+- 询问的回复比后台推来的状态晚到时，回复是旧的，丢弃。问不到（报错、没回复、格式不对）时保持默认值：`focused = true`、`locked = false`，这样插件出问题时行为和 v0.6 一样。
+
+### 14.3 休眠
+
+电脑休眠时页面里的定时器也停了，没有事件可以收，只能事后发现。
+
+- 计时期间（active 为真）pace.js 每 5 秒记一次时间 `lastBeat`（心跳）；active 变为假时停掉心跳。
+- 距离上次心跳超过 30 秒就判定休眠过：先 `tracker.setHidden(true, lastBeat)`，在上次心跳的时间点暂停，再 `tracker.setHidden(false, now)`，从现在恢复，中间那段不计。
+- active 由假变真时把 `lastBeat` 重置为现在。暂停期间心跳停了，不重置的话恢复后的第一次检查会把暂停的那段误判成休眠。
+- 休眠检查（`checkGap`）不只在心跳里做：醒来后第一个到达的事件可能是翻页、可见性变化，或者后台的锁屏、焦点消息（合盖时的锁屏事件醒来才处理）。这些事件处理前都先检查一次，否则追踪器会按现在的时间暂停或结算上一屏，把休眠的那段算进去，之后心跳停了也就查不出来。
+- 心跳间隔 5 秒和休眠阈值 30 秒是 pace.js 里的常量，不放进 pace-core.js 的 `PACE`（config.js 里有它的参考副本）。
+- 心跳期间页面在前台，浏览器不会限流定时器；暂停期间不跑心跳。
+
+### 14.4 文件
+
+- `src/content/pace-core.js`：`setHidden(value, at)` 增加可选参数 `at`（毫秒时间戳），缺省或不是有限数字时用 `now()`。暂停时累计到 `at` 为止（`Math.max(0, at - startedAt)`，`at` 早于这一屏开始时加 0），恢复时从 `at` 开始计。重复设置同一个值仍然没有效果。其他统计逻辑不动。
+- `src/content/pace.js`：状态 `visible`、`focused`、`locked` 汇总成 `active`，`active` 变化时调用 `tracker.setHidden(!active)`；tracker 刚建好时也用 `!active` 初始化；心跳和休眠检查；消息监听和询问。状态真的变化时用 `console.info` 打一行日志：`[dra] 计时暂停：窗口失去焦点`（原因可以是页面不可见、窗口失去焦点、屏幕已锁定，多个用顿号连接）、`[dra] 计时恢复`、`[dra] 检测到休眠 N 秒，这段不计`。`stop()` 时清掉心跳定时器，解绑 `chrome.runtime.onMessage` 监听。
+- `src/background.js`、`src/lib/attention.js`、`manifest.json`：见 14.2。
+
+### 14.5 测试
+
+- pace-core：`setHidden(true, at)` 暂停在过去的时间点，之后那段不计；`setHidden(false, at)` 从 `at` 开始计；`at` 早于这一屏开始时加 0；`at` 缺省或不是数字时用现在；同一个值重复设置时带不带 `at` 都没有效果；原有测试全部通过。
+- attention：焦点窗口就是阅读页所在窗口时 `focused` 为 true；`WINDOW_ID_NONE`、别的窗口、阅读页所在窗口未知时为 false；`locked` 只在 `locked` 状态为 true；pace.js 里的消息类型字符串与 attention.js 一致。background.js 用假的 chrome 对象驱动：监听同步注册、焦点和锁屏变化各自补齐另一半状态、每个阅读页收到自己的状态、发消息报错不影响其他标签页、另一半状态查不到时不发、事件按顺序处理、询问的回复和对其他消息及来源不对的询问的处理。
+- pace.js 用假的 document、chrome、时钟和定时器加载：基线、窗口失去焦点、锁屏、页面不可见、几个原因叠加、一开始就不可见、追踪器还没建好时暂停、休眠（心跳先发现，或者翻页、可见性变化、后台消息先到）、间隔不到 30 秒不算休眠、不可信的消息、询问的各种回复、迟到的回复、`stop()` 之后没有残留的监听和定时器。
+- manifest：permissions 含 `idle`；content_scripts 的顺序不变；后台脚本 import 的文件都存在。
+
+### 14.6 要在浏览器里验证的点
+
+- 切到别的应用、锁屏、合盖后，阅读页的 Console 里应该看到暂停和恢复的日志，休眠后看到"检测到休眠"。
+- `windows.onFocusChanged` 在有的平台上，切换 Chrome 窗口时会先给一次 `WINDOW_ID_NONE` 再给新窗口 id，日志里会出现一对很短的暂停和恢复，不影响统计。
+- 分离出来的 DevTools 是单独的窗口：点进去时阅读页所在的窗口失去焦点，计时暂停。需要在 Console 里看日志时，把 DevTools 停靠在阅读页所在的窗口里。
+- 合盖时的 `locked` 事件有可能醒来才到，这种情况靠休眠检查兜底。
+- service worker 被回收后，事件能不能把它重新唤醒、阅读页的询问能不能正常得到回复。
+
+### 14.7 README
+
+验证步骤补一条：切到别的应用、锁屏、合盖后，Console 里应该看到暂停和恢复的日志；目录里 background.js 的说明、新增 attention.js。
