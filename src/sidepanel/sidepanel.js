@@ -1,5 +1,5 @@
 // 侧边栏：界面 + 调度。
-// 内容脚本通过消息上报页数据，这里按章节在内存里保存、分段，再交给 analyzer 调用 DeepSeek。
+// 内容脚本通过消息上报页数据，这里按章节在内存里保存、分段，再交给 analyzer 调用模型接口（DeepSeek 或智谱 GLM，见设置里的服务商）。
 // 分析结果写进 chrome.storage.local，内容脚本自己读取并画高亮，两边不互相发消息。
 // 所有来自书里的文字都用 textContent 渲染，不使用 innerHTML。
 
@@ -11,7 +11,6 @@ import {
   LABELS,
   MARK_TYPES,
   MARK_TYPE_IDS,
-  MODEL_OPTIONS,
   POINTS_SCOPES,
   POINTS_SCOPE_IDS,
   seenKey,
@@ -21,6 +20,16 @@ import { sectionTopStatus } from '../lib/sections.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chapterComparator, orderLoadedPages, heldIds, pagesOf, refillDecision } from '../lib/refill.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
+import {
+  PROVIDERS,
+  PROVIDER_IDS,
+  resolveProvider,
+  priceOf,
+  requestOptions,
+  normalizeSettings,
+  switchProvider,
+  settingsFromForm,
+} from '../lib/providers.js';
 import {
   pageOrder,
   compareChapters,
@@ -58,9 +67,6 @@ const SEEN_SAVE_DEBOUNCE_MS = 1000; // 看过的段落写回存储的去抖
 const SEEN_MARK_DEBOUNCE_MS = 150; // 页数据到达后补记看过的段落的去抖（页数据是一页一条消息，不能每条都重新分段）
 const CONSOLIDATE_DEBOUNCE_MS = 1000; // 自动整理的检查去抖
 
-// 非高峰时段价格，美元 / 每百万 token。高峰时段翻倍，这里只做粗略估算。
-const PRICE = { miss: 0.15, hit: 0.003, out: 0.6 };
-
 const state = {
   tab: { id: null, url: '' },
   book: null,
@@ -78,7 +84,7 @@ const state = {
   prevChapterAtEnd: false, // 离开 prevChapter 时，可见页里有没有它已知的最后一页（从目录跳走时没有）
   pageSeq: new Map(), // 页 id -> 收到这一页的先后序号，章末判断要用
   pageSeqNext: 0,
-  settings: { ...DEFAULT_SETTINGS },
+  settings: normalizeSettings(null, DEFAULT_SETTINGS),
   analyzers: new Map(), // bookKey -> analyzer
   refillTimer: null, // 补齐式分析的防抖定时器，全书一个
   refillForce: false, // 防抖期间有没有收到要求强制补齐的调用
@@ -171,10 +177,11 @@ const storage = {
   },
 };
 
-// analyzer 用的 client：模型、地址、key、temperature 每次请求时从当前设置里取。
+// analyzer 用的 client：服务商、模型、地址、key、temperature 每次请求时从当前设置里取。
 function client(req) {
   const s = state.settings;
   return chatJson({
+    provider: s.provider,
     baseUrl: s.baseUrl,
     apiKey: s.apiKey,
     model: s.model,
@@ -204,8 +211,7 @@ function currentAnalyzer() {
 }
 
 async function loadSettings() {
-  const stored = await storage.get(SETTINGS_KEY);
-  state.settings = { ...DEFAULT_SETTINGS, ...(stored && typeof stored === 'object' ? stored : {}) };
+  state.settings = normalizeSettings(await storage.get(SETTINGS_KEY), DEFAULT_SETTINGS);
 }
 
 async function saveSettings(patch) {
@@ -1259,14 +1265,17 @@ function debugView(ch) {
   out.push(h('h3', { text: '本章累计 usage' }));
   const u = session.usage;
   const total = u.promptHit + u.promptMiss;
-  const cost = (u.promptMiss * PRICE.miss + u.promptHit * PRICE.hit + u.completion * PRICE.out) / 1e6;
+  // 费用按当前服务商和模型的价格估算（本章累计里如果换过服务商，全部按现在的价格算）；表里没有这个模型时不估算
+  const provider = resolveProvider(state.settings.provider);
+  const price = priceOf(provider, state.settings.model);
+  const cost = price ? (u.promptMiss * price.miss + u.promptHit * price.hit + u.completion * price.out) / 1e6 : null;
   out.push(
     h('div', {
       class: 'msg',
       text:
         `请求 ${u.requests} 次 · 输入命中 ${u.promptHit} / 未命中 ${u.promptMiss}` +
         `（命中率 ${total ? Math.round((u.promptHit / total) * 100) : 0}%） · 输出 ${u.completion}` +
-        ` · 按非高峰价估算约 $${cost.toFixed(4)}`,
+        (cost === null ? '' : ` · ${PROVIDERS[provider].priceNote}估算约 ${price.currency}${cost.toFixed(4)}`),
     }),
   );
 
@@ -1370,7 +1379,8 @@ function debugView(ch) {
             Number.isFinite(b.sections) ? `${b.sections} 节 ${b.tops || 0} 句` : '', // 这次请求里列出了几节、应用了几句重点句
             b.usage ? b.usage.promptHit : '',
             b.usage ? b.usage.promptMiss : '',
-            b.usage ? b.usage.completion : '',
+            // 思考模型的输出里包含思考用掉的 token，大于 0 时单列出来
+            b.usage ? (b.usage.reasoning > 0 ? `${b.usage.completion}（思考 ${b.usage.reasoning}）` : b.usage.completion) : '',
             b.ok ? (b.error ? `成功（${b.error}）` : '成功') : `失败：${b.error || ''}`,
           ],
         })),
@@ -1402,30 +1412,73 @@ function field(label, input, note) {
 
 function settingsView() {
   const s = state.settings;
+  // 表单当前选的服务商，和设置页里暂存的各服务商设置（切换服务商时把表单里的值记进来，不立即保存，点"保存"才写入）。
+  // 表单里的 apiKey、baseUrl、模型始终是当前选的服务商的值。
+  let formProvider = resolveProvider(s.provider);
+  let draftProfiles = { ...s.profiles };
   const inputs = {
-    apiKey: h('input', { type: 'password', value: s.apiKey, autocomplete: 'off', placeholder: 'sk-…' }),
+    provider: h(
+      'select',
+      { class: 'ratio-select' },
+      PROVIDER_IDS.map((id) => h('option', { value: id, text: PROVIDERS[id].name })),
+    ),
+    apiKey: h('input', { type: 'password', value: s.apiKey, autocomplete: 'off' }),
     baseUrl: h('input', { type: 'text', value: s.baseUrl }),
     model: h('input', { type: 'text', value: s.model, list: 'model-options' }),
-    temperature: h('input', { type: 'number', value: String(s.temperature), step: '0.1', min: '0', max: '2' }),
+    temperature: h('input', { type: 'number', value: String(s.temperature), step: '0.1', min: '0' }),
     maxBatchChars: h('input', { type: 'number', value: String(s.maxBatchChars), step: '100', min: '200' }),
   };
+  inputs.provider.value = formProvider;
+  // 模型输入框的候选列表和说明、key 输入框的提示、temperature 的上限，都随服务商变化，切换时原地更新，不重画设置页
+  const modelList = h('datalist', { id: 'model-options' });
+  const modelNote = h('div', { class: 'note' });
+  const applyProvider = () => {
+    const p = PROVIDERS[formProvider];
+    inputs.apiKey.placeholder = p.keyPlaceholder;
+    modelList.replaceChildren(...p.models.map((m) => h('option', { value: m })));
+    modelNote.textContent = p.modelNote;
+    modelNote.hidden = !p.modelNote;
+    const max = requestOptions(formProvider, inputs.model.value).maxTemperature;
+    inputs.temperature.max = String(max);
+    // 切到上限更低的服务商时，表单里超过上限的值一起截下来，免得显示的和保存的不一样
+    if (Number(inputs.temperature.value) > max) inputs.temperature.value = String(max);
+  };
+  applyProvider();
+  inputs.provider.addEventListener('change', (e) => {
+    const next = resolveProvider(e.target.value);
+    const r = switchProvider({
+      profiles: draftProfiles,
+      from: formProvider,
+      to: next,
+      form: { apiKey: inputs.apiKey.value, baseUrl: inputs.baseUrl.value, model: inputs.model.value },
+    });
+    draftProfiles = r.profiles;
+    formProvider = next;
+    inputs.apiKey.value = r.form.apiKey;
+    inputs.baseUrl.value = r.form.baseUrl;
+    inputs.model.value = r.form.model;
+    applyProvider();
+  });
   const msg = h('div', { class: 'msg' });
   const showMsg = (text, isErr) => {
     msg.className = 'msg' + (isErr ? ' err' : '');
     msg.textContent = text;
   };
 
-  const read = () => {
-    const temperature = Number(inputs.temperature.value);
-    const maxBatchChars = Math.round(Number(inputs.maxBatchChars.value));
-    return {
-      apiKey: inputs.apiKey.value.trim(),
-      baseUrl: inputs.baseUrl.value.trim() || DEFAULT_SETTINGS.baseUrl,
-      model: inputs.model.value.trim() || DEFAULT_SETTINGS.model,
-      temperature: Number.isFinite(temperature) && temperature >= 0 && temperature <= 2 ? temperature : DEFAULT_SETTINGS.temperature,
-      maxBatchChars: Number.isFinite(maxBatchChars) && maxBatchChars >= 200 ? maxBatchChars : DEFAULT_SETTINGS.maxBatchChars,
-    };
-  };
+  // 表单里的值换算成要保存的设置字段（含 provider 和 profiles）；"测试连接"也用它，所以测的是表单里选的服务商。
+  const read = () =>
+    settingsFromForm(
+      {
+        provider: formProvider,
+        apiKey: inputs.apiKey.value,
+        baseUrl: inputs.baseUrl.value,
+        model: inputs.model.value,
+        temperature: inputs.temperature.value,
+        maxBatchChars: inputs.maxBatchChars.value,
+      },
+      draftProfiles,
+      DEFAULT_SETTINGS,
+    );
 
   // 划线配色：改动后立即保存，不走下面的"保存"按钮。正文划线和图例由内容脚本监听设置变化，立刻重画。
   // 设置里的值不在方案里（手动改过存储）时，currentScheme 会退回默认方案。
@@ -1509,10 +1562,11 @@ function settingsView() {
     field('划线配色', schemeSel, '改动立即生效。'),
     field('划线比例', ratioSel, '正文划线字数大致不超过正文的这个比例，按批选出，重要度高的优先；改动立即生效，不需要重新分析。'),
     h('h3', { text: '接口' }),
+    field('服务商', inputs.provider, '切换后下面的 API key、baseUrl、模型会换成该服务商各自保存的；点"保存"才生效。'),
     field('API key', inputs.apiKey, '只保存在本机 chrome.storage.local。'),
     field('baseUrl', inputs.baseUrl, '换成别的域名时，需要在 manifest.json 的 host_permissions 里加上对应的域名。'),
-    field('模型', inputs.model),
-    h('datalist', { id: 'model-options' }, MODEL_OPTIONS.map((m) => h('option', { value: m }))),
+    h('div', { class: 'field' }, h('label', { text: '模型' }), inputs.model, modelNote),
+    modelList,
     field('temperature', inputs.temperature),
     field('每批字数上限', inputs.maxBatchChars),
     h('div', { class: 'btn-row' }, saveBtn, testBtn),
@@ -1645,7 +1699,7 @@ function init() {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[SETTINGS_KEY]) return;
-    state.settings = { ...DEFAULT_SETTINGS, ...(changes[SETTINGS_KEY].newValue || {}) };
+    state.settings = normalizeSettings(changes[SETTINGS_KEY].newValue, DEFAULT_SETTINGS);
     scheduleRender();
   });
 

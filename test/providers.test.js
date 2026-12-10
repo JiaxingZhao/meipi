@@ -1,7 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PROVIDERS, PROVIDER_IDS, resolveProvider, requestOptions, priceOf, normalizeUsage } from '../src/lib/providers.js';
-import { DEFAULT_BASE_URL, DEFAULT_MODEL, MODEL_OPTIONS } from '../src/lib/config.js';
+import {
+  PROVIDERS,
+  PROVIDER_IDS,
+  resolveProvider,
+  requestOptions,
+  priceOf,
+  normalizeUsage,
+  normalizeSettings,
+  switchProvider,
+  settingsFromForm,
+} from '../src/lib/providers.js';
+import { DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SETTINGS, MODEL_OPTIONS } from '../src/lib/config.js';
 
 test('服务商表：deepseek 沿用原来的地址、模型和候选模型，glm 用智谱的 paas/v4 地址', () => {
   assert.deepEqual(PROVIDER_IDS, ['deepseek', 'glm']);
@@ -180,4 +190,204 @@ test('normalizeUsage：命中数比 prompt_tokens 还大时，未命中数不会
 
 test('normalizeUsage：raw 不是对象时返回空对象', () => {
   for (const raw of [undefined, null, 5, 'x', true, []]) assert.deepEqual(normalizeUsage(raw), {}, String(raw));
+});
+
+// ---------- 设置里的服务商 ----------
+
+test('默认设置：服务商是 deepseek，地址和模型就是 deepseek 的，profiles 是空对象', () => {
+  assert.equal(DEFAULT_SETTINGS.provider, 'deepseek');
+  assert.equal(DEFAULT_SETTINGS.baseUrl, PROVIDERS.deepseek.baseUrl);
+  assert.equal(DEFAULT_SETTINGS.model, PROVIDERS.deepseek.model);
+  assert.deepEqual(DEFAULT_SETTINGS.profiles, {});
+});
+
+test('服务商表：priceNote 和 modelNote（只有 glm 有模型说明）', () => {
+  assert.equal(PROVIDERS.deepseek.priceNote, '按非高峰价');
+  assert.equal(PROVIDERS.glm.priceNote, '按官方价');
+  assert.equal(PROVIDERS.deepseek.modelNote, '');
+  assert.ok(PROVIDERS.glm.modelNote.includes('glm-5.3') && PROVIDERS.glm.modelNote.includes('glm-4.7-flash'));
+});
+
+test('normalizeSettings：v0.16 及以前的设置（没有 provider、profiles）升级后，原来的 key、地址、模型原样成为 deepseek 的 profile', () => {
+  const stored = {
+    apiKey: 'sk-old',
+    baseUrl: 'https://proxy.example.com/v1',
+    model: 'deepseek-v4-pro',
+    temperature: 0.5,
+    maxBatchChars: 3000,
+    autoAnalyze: false,
+    pointsScope: 'chapter',
+  };
+  const s = normalizeSettings(stored, DEFAULT_SETTINGS);
+  assert.equal(s.provider, 'deepseek');
+  assert.equal(s.apiKey, 'sk-old');
+  assert.equal(s.baseUrl, 'https://proxy.example.com/v1');
+  assert.equal(s.model, 'deepseek-v4-pro');
+  assert.deepEqual(s.profiles, { deepseek: { apiKey: 'sk-old', baseUrl: 'https://proxy.example.com/v1', model: 'deepseek-v4-pro' } });
+  // 其他字段不动
+  assert.deepEqual([s.temperature, s.maxBatchChars, s.autoAnalyze, s.pointsScope], [0.5, 3000, false, 'chapter']);
+  assert.equal(s.highlight, DEFAULT_SETTINGS.highlight);
+  // 传进去的对象不被修改
+  assert.ok(!('provider' in stored) && !('profiles' in stored));
+});
+
+test('normalizeSettings：没有存过设置（undefined、null、数组、字符串）时是默认设置，deepseek 空 key', () => {
+  for (const stored of [undefined, null, [], 'x', 5]) {
+    const s = normalizeSettings(stored, DEFAULT_SETTINGS);
+    assert.equal(s.provider, 'deepseek');
+    assert.deepEqual(s.profiles, { deepseek: { apiKey: '', baseUrl: DEFAULT_BASE_URL, model: DEFAULT_MODEL } });
+    assert.equal(s.apiKey, '');
+    assert.equal(s.temperature, DEFAULT_SETTINGS.temperature);
+  }
+});
+
+test('normalizeSettings：不认识的 provider 按 deepseek；profiles 不是对象时当空', () => {
+  for (const provider of ['openai', '', null, 7, 'constructor']) {
+    assert.equal(normalizeSettings({ provider, apiKey: 'k' }, DEFAULT_SETTINGS).provider, 'deepseek', String(provider));
+  }
+  for (const profiles of [null, [], 'x', 5, undefined]) {
+    const s = normalizeSettings({ apiKey: 'k', profiles }, DEFAULT_SETTINGS);
+    assert.deepEqual(s.profiles, { deepseek: { apiKey: 'k', baseUrl: DEFAULT_BASE_URL, model: DEFAULT_MODEL } }, String(profiles));
+  }
+});
+
+test('normalizeSettings：glm 是当前服务商时，顶层的 key、地址、模型是 glm 的，deepseek 的 profile 保留', () => {
+  const stored = {
+    provider: 'glm',
+    apiKey: 'glm-key',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    model: 'glm-5.2',
+    profiles: {
+      deepseek: { apiKey: 'sk-d', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' },
+      glm: { apiKey: 'glm-key', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2' },
+    },
+  };
+  const s = normalizeSettings(stored, DEFAULT_SETTINGS);
+  assert.equal(s.provider, 'glm');
+  assert.deepEqual([s.apiKey, s.baseUrl, s.model], ['glm-key', 'https://open.bigmodel.cn/api/paas/v4', 'glm-5.2']);
+  assert.deepEqual(s.profiles, stored.profiles);
+});
+
+test('normalizeSettings：当前服务商的 profile 以顶层的值为准；存储里缺地址或模型时用该服务商的默认值，不借用 deepseek 的', () => {
+  const s = normalizeSettings(
+    { provider: 'glm', apiKey: 'glm-key', profiles: { glm: { apiKey: 'stale', baseUrl: 'https://stale', model: 'stale' } } },
+    DEFAULT_SETTINGS,
+  );
+  assert.deepEqual([s.apiKey, s.baseUrl, s.model], ['glm-key', PROVIDERS.glm.baseUrl, PROVIDERS.glm.model]);
+  assert.deepEqual(s.profiles.glm, { apiKey: 'glm-key', baseUrl: PROVIDERS.glm.baseUrl, model: PROVIDERS.glm.model });
+});
+
+test('normalizeSettings：profiles 里不认识的服务商、结构不对的项被丢掉；每项只留三个字段，缺的用默认值', () => {
+  const s = normalizeSettings(
+    { apiKey: 'k', profiles: { glm: { apiKey: 'g', junk: 1 }, openai: { apiKey: 'o' }, deepseek: null, constructor: {} } },
+    DEFAULT_SETTINGS,
+  );
+  assert.deepEqual(Object.keys(s.profiles).sort(), ['deepseek', 'glm']);
+  assert.deepEqual(s.profiles.glm, { apiKey: 'g', baseUrl: PROVIDERS.glm.baseUrl, model: PROVIDERS.glm.model });
+});
+
+test('normalizeSettings：每次返回新的 profiles，不会改到默认设置里共用的那一个', () => {
+  const a = normalizeSettings({ apiKey: 'k1' }, DEFAULT_SETTINGS);
+  a.profiles.glm = { apiKey: 'leak', baseUrl: 'x', model: 'y' };
+  a.profiles.deepseek.apiKey = 'leak';
+  assert.deepEqual(DEFAULT_SETTINGS.profiles, {});
+  const b = normalizeSettings({ apiKey: 'k2' }, DEFAULT_SETTINGS);
+  assert.deepEqual(Object.keys(b.profiles), ['deepseek']);
+  assert.equal(b.profiles.deepseek.apiKey, 'k2');
+  // 整理一遍再整理一遍，结果不变
+  assert.deepEqual(normalizeSettings(b, DEFAULT_SETTINGS), b);
+});
+
+test('switchProvider：旧服务商的表单值记进 profiles，新服务商没设置过时用默认地址和模型、空 key', () => {
+  const r = switchProvider({
+    profiles: { deepseek: { apiKey: 'old', baseUrl: 'https://old', model: 'old' } },
+    from: 'deepseek',
+    to: 'glm',
+    form: { apiKey: ' sk-typed ', baseUrl: 'https://proxy.example.com', model: 'deepseek-v4-pro' },
+  });
+  assert.deepEqual(r.profiles, { deepseek: { apiKey: 'sk-typed', baseUrl: 'https://proxy.example.com', model: 'deepseek-v4-pro' } });
+  assert.deepEqual(r.form, { apiKey: '', baseUrl: PROVIDERS.glm.baseUrl, model: PROVIDERS.glm.model });
+});
+
+test('switchProvider：新服务商设置过时，表单换成它的值；来回切换不点保存，看到的是切走前表单里的值', () => {
+  let profiles = {
+    deepseek: { apiKey: 'sk-d', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' },
+    glm: { apiKey: 'glm-saved', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' },
+  };
+  // 在 deepseek 的表单里改了 key 和模型，切到 glm
+  let r = switchProvider({ profiles, from: 'deepseek', to: 'glm', form: { apiKey: 'sk-edited', baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-pro' } });
+  assert.deepEqual(r.form, { apiKey: 'glm-saved', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' });
+  profiles = r.profiles;
+  // 在 glm 的表单里改了 key，切回 deepseek
+  r = switchProvider({ profiles, from: 'glm', to: 'deepseek', form: { apiKey: 'glm-edited', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' } });
+  assert.deepEqual(r.form, { apiKey: 'sk-edited', baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-pro' });
+  assert.equal(r.profiles.glm.apiKey, 'glm-edited');
+});
+
+test('switchProvider：传进去的 profiles 不被修改；不认识的服务商按 deepseek；profiles 不是对象也行', () => {
+  const profiles = { deepseek: { apiKey: 'a', baseUrl: 'b', model: 'c' } };
+  const frozen = structuredClone(profiles);
+  switchProvider({ profiles, from: 'deepseek', to: 'glm', form: { apiKey: 'x', baseUrl: '', model: '' } });
+  assert.deepEqual(profiles, frozen);
+  const r = switchProvider({ profiles: null, from: 'nope', to: 'glm', form: { apiKey: 'x', baseUrl: '', model: '' } });
+  assert.deepEqual(r.profiles, { deepseek: { apiKey: 'x', baseUrl: DEFAULT_BASE_URL, model: DEFAULT_MODEL } });
+});
+
+const baseForm = { provider: 'deepseek', apiKey: ' sk-1 ', baseUrl: ' https://api.deepseek.com ', model: ' deepseek-flash ', temperature: '0.3', maxBatchChars: '4000' };
+
+test('settingsFromForm：去掉首尾空格，profiles 里所选服务商那一项和表单一致，另一个服务商的 profile 保留', () => {
+  const other = { apiKey: 'glm-saved', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' };
+  const p = settingsFromForm(baseForm, { glm: other }, DEFAULT_SETTINGS);
+  assert.deepEqual(p, {
+    provider: 'deepseek',
+    apiKey: 'sk-1',
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-flash',
+    temperature: 0.3,
+    maxBatchChars: 4000,
+    profiles: { glm: other, deepseek: { apiKey: 'sk-1', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' } },
+  });
+});
+
+test('settingsFromForm：地址和模型留空时用所选服务商的默认值（选 glm 时不会回退到 deepseek 的地址）', () => {
+  const p = settingsFromForm({ ...baseForm, provider: 'glm', baseUrl: '  ', model: '' }, {}, DEFAULT_SETTINGS);
+  assert.equal(p.provider, 'glm');
+  assert.equal(p.baseUrl, PROVIDERS.glm.baseUrl);
+  assert.equal(p.model, PROVIDERS.glm.model);
+  assert.deepEqual(p.profiles.glm, { apiKey: 'sk-1', baseUrl: PROVIDERS.glm.baseUrl, model: PROVIDERS.glm.model });
+  const d = settingsFromForm({ ...baseForm, baseUrl: '', model: '' }, {}, DEFAULT_SETTINGS);
+  assert.deepEqual([d.baseUrl, d.model], [DEFAULT_BASE_URL, DEFAULT_MODEL]);
+});
+
+test('settingsFromForm：temperature 不合法用默认值，超过服务商上限截到上限（deepseek 2，glm 1），0 保留', () => {
+  const t = (provider, temperature) => settingsFromForm({ ...baseForm, provider, temperature }, {}, DEFAULT_SETTINGS).temperature;
+  assert.strictEqual(t('deepseek', '0'), 0);
+  assert.strictEqual(t('deepseek', ''), 0);
+  assert.strictEqual(t('deepseek', '1.5'), 1.5);
+  assert.strictEqual(t('deepseek', '3'), 2);
+  assert.strictEqual(t('glm', '0.7'), 0.7);
+  assert.strictEqual(t('glm', '1.5'), 1);
+  assert.strictEqual(t('glm', '1'), 1);
+  for (const bad of ['-1', 'abc', undefined, NaN]) {
+    assert.strictEqual(t('deepseek', bad), DEFAULT_SETTINGS.temperature, String(bad));
+    assert.strictEqual(t('glm', bad), DEFAULT_SETTINGS.temperature, String(bad));
+  }
+});
+
+test('settingsFromForm：每批字数不到 200 或不是数字用默认值，小数四舍五入；不认识的服务商按 deepseek', () => {
+  const m = (v) => settingsFromForm({ ...baseForm, maxBatchChars: v }, {}, DEFAULT_SETTINGS).maxBatchChars;
+  assert.equal(m('199'), DEFAULT_SETTINGS.maxBatchChars);
+  assert.equal(m(''), DEFAULT_SETTINGS.maxBatchChars);
+  assert.equal(m('abc'), DEFAULT_SETTINGS.maxBatchChars);
+  assert.equal(m('200'), 200);
+  assert.equal(m('2500.6'), 2501);
+  assert.equal(settingsFromForm({ ...baseForm, provider: 'nope' }, {}, DEFAULT_SETTINGS).provider, 'deepseek');
+});
+
+test('settingsFromForm 的结果经过 normalizeSettings 不变（保存后再读出来是同一份设置）', () => {
+  for (const provider of PROVIDER_IDS) {
+    const patch = settingsFromForm({ ...baseForm, provider }, { deepseek: { apiKey: 'd', baseUrl: 'https://d', model: 'm' } }, DEFAULT_SETTINGS);
+    const saved = { ...DEFAULT_SETTINGS, ...patch };
+    assert.deepEqual(normalizeSettings(saved, DEFAULT_SETTINGS), saved, provider);
+  }
 });

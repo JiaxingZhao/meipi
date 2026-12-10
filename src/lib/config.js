@@ -178,6 +178,11 @@ export const DEFAULT_MODEL = 'deepseek-flash';
 export const MODEL_OPTIONS = ['deepseek-flash', 'deepseek-v4-pro'];
 
 export const DEFAULT_SETTINGS = {
+  // 模型服务商，取值见 src/lib/providers.js 的 PROVIDERS。apiKey、baseUrl、model 是当前服务商的值；
+  // profiles 记着每个服务商各自的 { apiKey, baseUrl, model }，切换服务商时不丢另一个的 key。
+  // providers.js 引用本文件，所以这里只能写字面值，不能反过来 import providers.js。
+  provider: 'deepseek',
+  profiles: {},
   apiKey: '',
   baseUrl: DEFAULT_BASE_URL,
   model: DEFAULT_MODEL,

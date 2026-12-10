@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
+import { PROVIDERS } from '../src/lib/providers.js';
 
 const ROOT = new URL('../', import.meta.url);
 const read = (path) => readFileSync(new URL(path, ROOT), 'utf8');
@@ -93,4 +94,21 @@ test('侧边栏脚本里用 $(\'id\') 取的节点，页面里都有；进度条
   // 进度条在状态行之后
   assert.ok(html.indexOf('id="status"') < html.indexOf('id="progress"'));
   assert.ok(html.indexOf('id="progress"') < html.indexOf('id="section-top"'));
+});
+
+// host_permissions 的匹配模式 https://主机/* 能不能覆盖某个地址：主机相同，或者模式是 *.域名 而主机在这个域名下
+function covers(pattern, url) {
+  const m = /^https:\/\/([^/]+)\/\*$/.exec(pattern);
+  if (!m) return false;
+  const host = new URL(url).hostname;
+  return m[1].startsWith('*.') ? host.endsWith(m[1].slice(1)) : host === m[1];
+}
+
+test('host_permissions：每个服务商的 baseUrl 都在里面（侧边栏页面请求要靠它放行），原有的域名不变', () => {
+  assert.ok(manifest.host_permissions.includes('https://*.dedao.cn/*'));
+  assert.ok(manifest.host_permissions.includes('https://api.deepseek.com/*'));
+  assert.ok(manifest.host_permissions.includes('https://open.bigmodel.cn/*'));
+  for (const p of Object.values(PROVIDERS)) {
+    assert.ok(manifest.host_permissions.some((h) => covers(h, p.baseUrl)), `${p.id} 的 ${p.baseUrl} 没有被 host_permissions 覆盖`);
+  }
 });

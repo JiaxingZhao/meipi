@@ -7,6 +7,7 @@ import { DEFAULT_BASE_URL, DEFAULT_MODEL, MODEL_OPTIONS } from './config.js';
 // 价格单位：每百万 token，currency 是货币符号。miss 是输入未命中缓存，hit 是输入命中缓存，out 是输出。
 // DeepSeek 用非高峰价（高峰时段翻倍，只做粗略估算），原来所有模型共用这一个价格，所以放在 defaultPrice 里；
 // 智谱 GLM 按模型列价格，表里没有的模型不估算费用。
+// priceNote 是调试信息里费用估算前面的说明；modelNote 是设置页里模型输入框下面的说明，空串表示不显示。
 export const PROVIDERS = {
   deepseek: {
     id: 'deepseek',
@@ -18,6 +19,8 @@ export const PROVIDERS = {
     keyPlaceholder: 'sk-…',
     prices: {},
     defaultPrice: { miss: 0.15, hit: 0.003, out: 0.6 },
+    priceNote: '按非高峰价',
+    modelNote: '',
   },
   glm: {
     id: 'glm',
@@ -36,6 +39,10 @@ export const PROVIDERS = {
       'glm-5.4': { miss: 8, hit: 2, out: 28 },
     },
     defaultPrice: null,
+    priceNote: '按官方价',
+    modelNote:
+      'glm-5.3 系列及以上必须开思考（插件设为最低档），每批更慢，思考的 token 按输出计费；' +
+      'glm-5.2 可以关掉思考，但不支持 JSON 输出；glm-4.7-flash 免费。',
   },
 };
 export const PROVIDER_IDS = Object.keys(PROVIDERS);
@@ -117,4 +124,77 @@ export function normalizeUsage(raw) {
   const out = raw.completion_tokens_details && typeof raw.completion_tokens_details === 'object' ? raw.completion_tokens_details : {};
   const reasoning = count(raw.reasoning_tokens) ?? count(out.reasoning_tokens) ?? 0;
   return { ...raw, prompt_cache_hit_tokens: hit, prompt_cache_miss_tokens: miss, reasoning_tokens: reasoning };
+}
+
+// ---------- 设置里的服务商 ----------
+// 设置里 provider 是当前服务商，apiKey、baseUrl、model 是当前服务商的值（调用接口时直接读这三个）；
+// profiles 是 { 服务商 id: { apiKey, baseUrl, model } }，记着每个服务商各自的设置，切换服务商时不丢另一个的 key。
+// profiles 里当前服务商那一项始终和上面三个值一致，改设置时一起写。
+// 下面的函数都返回新对象，不修改传进来的参数：默认设置对象是浅拷贝出来的，profiles 是共用的，原地改会改到默认值。
+
+// 一个服务商的设置，只留三个字符串字段；baseUrl、模型为空时用该服务商的默认值，key 为空就是没填。
+function profileOf(providerId, raw) {
+  const p = PROVIDERS[resolveProvider(providerId)];
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const text = (v) => (typeof v === 'string' ? v.trim() : '');
+  return { apiKey: text(r.apiKey), baseUrl: text(r.baseUrl) || p.baseUrl, model: text(r.model) || p.model };
+}
+
+// 只留认识的服务商、结构正确的项。profiles 不是普通对象（数组、null、字符串）时是空对象。
+function cleanProfiles(profiles) {
+  const out = {};
+  if (!profiles || typeof profiles !== 'object' || Array.isArray(profiles)) return out;
+  for (const id of PROVIDER_IDS) {
+    if (Object.hasOwn(profiles, id) && profiles[id] && typeof profiles[id] === 'object') out[id] = profileOf(id, profiles[id]);
+  }
+  return out;
+}
+
+// 读出存储里的设置后整理一遍：stored 是存储里的值（可以没有或不是对象），defaults 是默认设置。
+// provider 不认识时按 deepseek；profiles 不是对象时当空；当前服务商的 profiles 项由 apiKey、baseUrl、model 生成，
+// 所以 v0.16 及以前保存的设置（没有 provider 和 profiles）升级后，原来的 key、地址、模型原样成为 deepseek 的 profile。
+// 存储里缺 baseUrl 或模型时用当前服务商的默认值，不会把 GLM 的 key 配上 DeepSeek 的地址。
+export function normalizeSettings(stored, defaults) {
+  const own = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+  const provider = resolveProvider(own.provider ?? (defaults && defaults.provider));
+  const current = profileOf(provider, own);
+  return {
+    ...defaults,
+    ...own,
+    provider,
+    ...current,
+    profiles: { ...cleanProfiles(own.profiles), [provider]: current },
+  };
+}
+
+// 在设置页里切换服务商。form 是切换前表单里的 apiKey、baseUrl、model。
+// 把它记进 profiles 里旧服务商那一项（只返回新的 profiles，不保存），再取新服务商的设置作为表单的新值；
+// 新服务商没有设置过时用它的默认地址和模型、空 key。不点保存直接切回来，看到的是切走前表单里的值。
+// 返回 { profiles, form: { apiKey, baseUrl, model } }。
+export function switchProvider({ profiles, from, to, form }) {
+  const profilesNext = { ...cleanProfiles(profiles), [resolveProvider(from)]: profileOf(from, form) };
+  return { profiles: profilesNext, form: profileOf(to, profilesNext[resolveProvider(to)]) };
+}
+
+// 设置页点"保存"或"测试连接"时，从表单的原始值得到设置字段：
+//   form：{ provider, apiKey, baseUrl, model, temperature, maxBatchChars }，输入框里的值（字符串或数字）
+//   profiles：设置页里暂存的各服务商设置（见 switchProvider）
+//   defaults：默认设置，temperature、maxBatchChars 不合法时用它的值
+// baseUrl、模型留空时用所选服务商的默认值，不用别的服务商的。temperature 不合法（不是数字、小于 0）时用默认值，
+// 超过所选服务商的上限时截到上限。返回的 profiles 里所选服务商那一项和表单一致。
+export function settingsFromForm(form, profiles, defaults) {
+  const provider = resolveProvider(form.provider);
+  const current = profileOf(provider, form);
+  const temperature = Number(form.temperature);
+  const maxBatchChars = Math.round(Number(form.maxBatchChars));
+  return {
+    provider,
+    ...current,
+    temperature:
+      Number.isFinite(temperature) && temperature >= 0
+        ? Math.min(temperature, requestOptions(provider, current.model).maxTemperature)
+        : defaults.temperature,
+    maxBatchChars: Number.isFinite(maxBatchChars) && maxBatchChars >= 200 ? maxBatchChars : defaults.maxBatchChars,
+    profiles: { ...cleanProfiles(profiles), [provider]: current },
+  };
 }
