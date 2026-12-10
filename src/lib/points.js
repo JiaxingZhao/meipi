@@ -133,27 +133,41 @@ export function termsInText(terms, text) {
 
 // ---------- 章末判断 ----------
 
+// 某一章已加载的页里按书序排最后的那一页，没有时返回 null。
+export function lastPageOf(pagesByChapter, chapterId) {
+  if (!pagesByChapter || !chapterId) return null;
+  const own = sortPages(pagesByChapter.get(chapterId) || []);
+  return own.length ? own[own.length - 1] : null;
+}
+
 // 判断某一章是不是已经读到结尾。下面任一条成立就返回 true：
-//   1. 可见页里有这一章已知的最后一页，并且已加载的页里有更靠后的章节的页
+//   1. 可见页里有这一章已知的最后一页，并且有更靠后章节的页是在这一页之后才加载进来的
 //   2. 可见页里同时有这一章和更靠后章节的页
-//   3. prevChapterId 就是这一章，并且当前所在的章节（第一个可见页所属的章）在它之后
-// 第 1 条依赖阅读器怎么预加载，没有在浏览器里验证过，可能触发得偏早。
-export function chapterEnded({ chapterId, visiblePageIds, pagesByChapter, prevChapterId }) {
+//   3. prevChapterId 就是这一章，离开它时可见页里有它已知的最后一页（prevLeftAtEnd 为 true），
+//      并且当前所在的章节（第一个可见页所属的章）在它之后
+// pageSeq：Map(页 id -> 收到这一页的先后序号)，由调用方在收到页数据时记下。
+// 第 1 条要求"后面章节的页加载得更晚"，第 3 条要求"离开时在最后一页"，都是为了排除两种误判：
+//   之前跳到过后面的章节（那些页早就加载了），回到这一章快速翻页时，阅读器还没来得及加载后面的页；
+//   从目录跳到后面的章节时，这一章其实没读完。
+// 第 1 条依赖阅读器怎么预加载，没有在浏览器里验证过。
+export function chapterEnded({ chapterId, visiblePageIds, pagesByChapter, prevChapterId, prevLeftAtEnd = false, pageSeq }) {
   if (!chapterId) return false;
   const visible = (visiblePageIds || []).map((id) => ({ id, o: pageOrder(id) })).filter((v) => v.o);
   const isLater = (section) => compareChapters(section, chapterId) > 0;
 
   const showsLater = visible.some((v) => isLater(v.o.section));
   if (showsLater && visible.some((v) => v.o.section === chapterId)) return true;
-  if (prevChapterId === chapterId && visible.length > 0 && isLater(visible[0].o.section)) return true;
+  if (prevChapterId === chapterId && prevLeftAtEnd === true && visible.length > 0 && isLater(visible[0].o.section)) {
+    return true;
+  }
 
-  if (pagesByChapter) {
-    const own = sortPages(pagesByChapter.get(chapterId) || []);
-    const last = own.length ? own[own.length - 1] : null;
-    if (last && visible.some((v) => v.id === last)) {
-      for (const [ch, ids] of pagesByChapter) {
-        if (isLater(ch) && ids && ids.length > 0) return true;
-      }
+  const last = lastPageOf(pagesByChapter, chapterId);
+  const seqOf = (id) => (pageSeq instanceof Map && Number.isFinite(pageSeq.get(id)) ? pageSeq.get(id) : null);
+  const lastSeq = last ? seqOf(last) : null;
+  if (last && lastSeq !== null && visible.some((v) => v.id === last)) {
+    for (const [ch, ids] of pagesByChapter) {
+      if (!isLater(ch) || !Array.isArray(ids)) continue;
+      if (ids.some((id) => seqOf(id) !== null && seqOf(id) > lastSeq)) return true;
     }
   }
   return false;

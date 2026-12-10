@@ -27,6 +27,7 @@ import {
   pointsForParagraphs,
   termsInText,
   chapterEnded,
+  lastPageOf,
   latestSummary,
   uncoveredPoints,
   nextConsolidation,
@@ -55,6 +56,9 @@ const state = {
   position: { chapterId: null, visiblePageIds: [] },
   lastChapter: null, // 最近一次上报页所属的章节
   prevChapter: null, // 位置从这一章切到了别的章：上一次所在的章，章末判断要用
+  prevChapterAtEnd: false, // 离开 prevChapter 时，可见页里有没有它已知的最后一页（从目录跳走时没有）
+  pageSeq: new Map(), // 页 id -> 收到这一页的先后序号，章末判断要用
+  pageSeqNext: 0,
   settings: { ...DEFAULT_SETTINGS },
   analyzers: new Map(), // bookKey -> analyzer
   analyzeTimers: new Map(), // chapterId -> 防抖定时器
@@ -195,6 +199,8 @@ function resetBookData() {
   state.position = { chapterId: null, visiblePageIds: [] };
   state.lastChapter = null;
   state.prevChapter = null;
+  state.prevChapterAtEnd = false;
+  state.pageSeq = new Map();
   state.errors = new Map();
   state.loadingSessions = new Set();
   for (const t of state.analyzeTimers.values()) clearTimeout(t);
@@ -217,6 +223,7 @@ function mergePages(pages) {
       m = new Map();
       state.pages.set(p.chapterId, m);
     }
+    if (!state.pageSeq.has(p.pageId)) state.pageSeq.set(p.pageId, ++state.pageSeqNext);
     m.set(p.pageId, p);
     touched.add(p.chapterId);
     state.lastChapter = p.chapterId;
@@ -416,6 +423,8 @@ async function consolidateChapter(book, ch, isCurrent) {
       visiblePageIds: state.position.visiblePageIds,
       pagesByChapter: pagesByChapterMap(),
       prevChapterId: state.prevChapter,
+      prevLeftAtEnd: state.prevChapterAtEnd,
+      pageSeq: state.pageSeq,
     }),
     isCurrent,
     seenCount: seen.length,
@@ -490,11 +499,15 @@ function scheduleAnalyze(chapterIds) {
 function setPosition(pos) {
   const prev = currentChapter();
   const prevPosChapter = state.position.chapterId; // 上一次位置所在的章，不受预加载的页影响
-  const prevKey = state.position.visiblePageIds.join('|');
+  const prevVisible = state.position.visiblePageIds;
+  const prevKey = prevVisible.join('|');
   state.position = { chapterId: pos.chapterId || null, visiblePageIds: pos.visiblePageIds || [] };
   if (state.position.visiblePageIds.join('|') !== prevKey) state.ui.scrollToVisible = true;
   if (prevPosChapter && state.position.chapterId && prevPosChapter !== state.position.chapterId) {
     state.prevChapter = prevPosChapter;
+    // 离开时看的是不是它已知的最后一页：从目录跳到后面的章节时不是，章末判断不能把它当成读完了
+    const last = lastPageOf(pagesByChapterMap(), prevPosChapter);
+    state.prevChapterAtEnd = Boolean(last && prevVisible.includes(last));
   }
   const now = currentChapter();
   // 切换到新章节时，把上一章最后一段也分析掉

@@ -10,6 +10,7 @@ import {
   termKey,
   termsInText,
   chapterEnded,
+  lastPageOf,
   latestSummary,
   uncoveredPoints,
   nextConsolidation,
@@ -186,12 +187,16 @@ test('termsInText：匹配键出现在文字里的术语，括号术语用括号
   assert.deepEqual(termsInText([{ term: '   ', explain: 'x' }], '任何文字'), []);
 });
 
-test('chapterEnded 条件 1：可见页里有本章已知的最后一页，且已加载了更靠后章节的页', () => {
+// 按数组顺序给页编收到的先后序号
+const seqOf = (ids) => new Map(ids.map((id, i) => [id, i + 1]));
+
+test('chapterEnded 条件 1：可见页里有本章已知的最后一页，且更靠后章节的页在它之后才加载', () => {
   const pages = map({
     [CH3]: [pg(CH3, 0), pg(CH3, 100), pg(CH3, 200)],
     [CH4]: [pg(CH4, 0)],
   });
-  const args = { chapterId: CH3, pagesByChapter: pages, prevChapterId: null };
+  const pageSeq = seqOf([pg(CH3, 0), pg(CH3, 100), pg(CH3, 200), pg(CH4, 0)]);
+  const args = { chapterId: CH3, pagesByChapter: pages, prevChapterId: null, pageSeq };
   assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH3, 200)] }), true);
   // 看的是倒数第二页：没到
   assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH3, 100)] }), false);
@@ -200,7 +205,21 @@ test('chapterEnded 条件 1：可见页里有本章已知的最后一页，且�
   assert.equal(chapterEnded({ ...args, pagesByChapter: only, visiblePageIds: [pg(CH3, 200)] }), false);
   // 更靠前的章节加载了不算
   const earlier = map({ [CH3]: [pg(CH3, 0), pg(CH3, 200)], 'Section0002.xhtml': [pg('Section0002.xhtml', 0)] });
-  assert.equal(chapterEnded({ ...args, pagesByChapter: earlier, visiblePageIds: [pg(CH3, 200)] }), false);
+  const earlierSeq = seqOf([pg(CH3, 0), pg(CH3, 200), pg('Section0002.xhtml', 0)]);
+  assert.equal(chapterEnded({ ...args, pagesByChapter: earlier, pageSeq: earlierSeq, visiblePageIds: [pg(CH3, 200)] }), false);
+  // 没有收到顺序的信息时不按这一条判断
+  assert.equal(chapterEnded({ ...args, pageSeq: undefined, visiblePageIds: [pg(CH3, 200)] }), false);
+});
+
+test('chapterEnded 条件 1：后面章节的页比本章最后一页加载得早（之前跳到过后面），不算读到章末', () => {
+  const pages = map({
+    [CH3]: [pg(CH3, 0), pg(CH3, 100)],
+    [CH10]: [pg(CH10, 0), pg(CH10, 100)],
+  });
+  // 先看了第 10 章，又回到第 3 章；快速翻页时第 3 章后面的页还没加载，可见页正好是已知的最后一页
+  const pageSeq = seqOf([pg(CH10, 0), pg(CH10, 100), pg(CH3, 0), pg(CH3, 100)]);
+  const args = { chapterId: CH3, pagesByChapter: pages, prevChapterId: null, pageSeq };
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH3, 100)] }), false);
 });
 
 test('chapterEnded 条件 2：可见页里同时有本章和更靠后章节的页', () => {
@@ -212,15 +231,30 @@ test('chapterEnded 条件 2：可见页里同时有本章和更靠后章节的�
   assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH4, 0)] }), false);
 });
 
-test('chapterEnded 条件 3：上一次所在的章是它，现在翻进了后面的章节', () => {
-  const args = { chapterId: CH3, pagesByChapter: new Map() };
+test('chapterEnded 条件 3：离开时在本章已知的最后一页，现在翻进了后面的章节', () => {
+  const args = { chapterId: CH3, pagesByChapter: new Map(), prevLeftAtEnd: true };
   assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH4, 0)], prevChapterId: CH3 }), true);
   // 章节按数字比较：第 10 章在第 3 章之后
   assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH10, 0)], prevChapterId: CH3 }), true);
 });
 
+test('chapterEnded 条件 3：离开时不在最后一页（从目录跳到后面的章节），不算读完', () => {
+  const args = { chapterId: CH3, pagesByChapter: new Map(), prevChapterId: CH3 };
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH10, 0)], prevLeftAtEnd: false }), false);
+  // 没传 prevLeftAtEnd 时按 false 处理
+  assert.equal(chapterEnded({ ...args, visiblePageIds: [pg(CH10, 0)] }), false);
+});
+
+test('lastPageOf：某一章按书序排最后的页，没有时返回 null', () => {
+  const pages = map({ [CH3]: [pg(CH3, 200), pg(CH3, 0), 'bad'] });
+  assert.equal(lastPageOf(pages, CH3), pg(CH3, 200));
+  assert.equal(lastPageOf(pages, CH4), null);
+  assert.equal(lastPageOf(null, CH3), null);
+  assert.equal(lastPageOf(pages, null), null);
+});
+
 test('chapterEnded 不成立的情况：跳回前面的章、上一章不是它、没有可见页、参数缺失', () => {
-  const args = { pagesByChapter: new Map() };
+  const args = { pagesByChapter: new Map(), prevLeftAtEnd: true };
   // 从第 4 章跳回第 3 章：对第 4 章来说当前章节在它之前
   assert.equal(chapterEnded({ ...args, chapterId: CH4, visiblePageIds: [pg(CH3, 0)], prevChapterId: CH4 }), false);
   // 上一次所在的章不是它
