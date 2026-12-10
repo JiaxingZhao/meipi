@@ -46,6 +46,7 @@ const repeat = (n, item) => Array.from({ length: n }, () => [...item]);
 test('PACE 的默认阈值，config.js 里的参考副本与它一致', () => {
   assert.deepEqual(plain(PACE), {
     maxSecPerScreen: 600,
+    maxAwaySecPerScreen: 300,
     maxPageStep: 10,
     windowPages: 60,
     maxSamples: 300,
@@ -352,6 +353,142 @@ test('同一个值重复设置时，带不带 at 都没有效果', () => {
   env.tick(5);
   show(env, 11, 0);
   assert.deepEqual(samplesOf(env), [[15, 1]]);
+});
+
+// ---------- 窗口失去焦点（离开）----------
+
+test('setAway：离开的时间单独累计，一屏的有效时长 = 专注时长 + 离开时长', () => {
+  const env = setup();
+  show(env, 10, 10);
+  env.tracker.setAway(true);
+  env.tick(100);
+  env.tracker.setAway(false);
+  env.tick(5);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[115, 1]]);
+});
+
+test('离开时长每屏最多算 300 秒，专注的时间不封顶', () => {
+  const env = setup();
+  show(env, 10, 10);
+  env.tracker.setAway(true);
+  env.tick(1000);
+  env.tracker.setAway(false);
+  env.tick(5);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[315, 1]]); // 10 + 300 + 5
+});
+
+test('超过 600 秒的判断用封顶之后的有效时长', () => {
+  const env = setup();
+  // 专注 250 + 离开 450（算 300）= 550，没超过 600：记，样本是 550
+  show(env, 10, 250);
+  env.tracker.setAway(true);
+  show(env, 10, 450);
+  env.tracker.setAway(false);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[550, 1]]);
+  // 专注 301 + 离开（算 300）= 601，超过：不记
+  const over = setup();
+  show(over, 10, 301);
+  over.tracker.setAway(true);
+  show(over, 10, 400);
+  show(over, 11, 0);
+  assert.deepEqual(samplesOf(over), []);
+  // 刚好 600 记
+  const exact = setup();
+  show(exact, 10, 300);
+  exact.tracker.setAway(true);
+  show(exact, 10, 300);
+  show(exact, 11, 0);
+  assert.deepEqual(samplesOf(exact), [[600, 1]]);
+});
+
+test('away 期间翻页：新的一屏仍是 away，每屏各自封顶', () => {
+  const env = setup();
+  env.tracker.setAway(true);
+  show(env, 10, 400);
+  show(env, 11, 400);
+  show(env, 12, 0);
+  assert.deepEqual(samplesOf(env), [
+    [300, 1],
+    [300, 1],
+  ]);
+});
+
+test('hidden 优先于 away：hidden 期间专注和离开都不累计', () => {
+  const env = setup();
+  show(env, 10, 0);
+  env.tracker.setAway(true);
+  env.tick(50);
+  env.tracker.setHidden(true);
+  env.tick(1000); // 页面不可见：不算
+  env.tracker.setHidden(false);
+  env.tick(20);
+  env.tracker.setAway(false);
+  env.tick(5);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[75, 1]]); // 50 + 20 + 5
+});
+
+test('hidden 期间改变 away：只改状态，不累计；恢复后按当时的状态记', () => {
+  // 离开 400（算 300）之后页面不可见，期间窗口恢复焦点；恢复可见后的 20 秒是专注，不是离开
+  const env = setup();
+  env.tracker.setAway(true);
+  show(env, 10, 400);
+  env.tracker.setHidden(true);
+  env.tracker.setAway(false);
+  env.tick(100);
+  env.tracker.setHidden(false);
+  env.tick(20);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[320, 1]]);
+
+  // 不可见期间翻到的新屏、同时处于 away：恢复可见后的时间算离开
+  const born = setup();
+  born.tracker.setHidden(true);
+  born.tracker.setAway(true);
+  show(born, 10, 100);
+  born.tracker.setHidden(false);
+  born.tick(400);
+  show(born, 11, 0);
+  assert.deepEqual(samplesOf(born), [[300, 1]]);
+});
+
+test('setAway(true, at)：从过去的时间点起算离开，之前是专注', () => {
+  const env = setup();
+  const t0 = 1_000_000;
+  env.tracker.view({ page: 10, total: 353 });
+  env.tick(700);
+  env.tracker.setAway(true, t0 + 100_000); // 100 秒时失去焦点，现在才知道
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[400, 1]]); // 专注 100，离开 600 算 300（at 被忽略的话是专注 700，超过 600 不记）
+});
+
+test('setAway(value, at) 的 at 早于这一屏的开始：按这一屏的开始算，不重复记已经过去的时间', () => {
+  const env = setup();
+  const t0 = 1_000_000;
+  env.tick(20);
+  show(env, 10, 5); // 这一屏从 t0 + 20 秒开始，现在 t0 + 25 秒
+  env.tracker.setAway(true, t0 + 5_000); // 比这一屏的开始还早
+  env.tick(10); // 现在 t0 + 35 秒
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[15, 1]]); // 整屏 15 秒都是离开（起点移到 at 的话会是 30）
+});
+
+test('setAway 的 at 缺省或不是有限数字时用当前时间；重复设置同一个值没有效果', () => {
+  const env = setup();
+  const t0 = 1_000_000;
+  show(env, 10, 10);
+  env.tracker.setAway(false); // 已经是 false
+  env.tracker.setAway(false, t0 + 2_000);
+  env.tracker.setAway(true, undefined);
+  env.tick(100);
+  env.tracker.setAway(true, t0 + 20_000); // 已经是 true，不能把起点挪回去
+  env.tracker.setAway(false, NaN);
+  env.tick(5);
+  show(env, 11, 0);
+  assert.deepEqual(samplesOf(env), [[115, 1]]);
 });
 
 // ---------- 速度：平均值 ----------
@@ -880,20 +1017,75 @@ test('readPos：读不到的各种情况（总页数不一致、页码大于总�
   }
 });
 
-test('pace.js 窗口失去焦点：暂停，心跳停掉；恢复后继续，恢复后第一次心跳不会被误判成休眠', async () => {
+test('pace.js 窗口失去焦点：不暂停，心跳照常；这段时间单独累计，恢复焦点后继续', async () => {
   const page = startPage();
   await openBook(page);
   page.advance(10_000);
   assert.ok(hasHeartbeat(page));
   assert.equal(page.push(false, false), false);
-  assert.equal(hasHeartbeat(page), false);
-  page.advance(1000_000); // 在别的应用里待了很久
+  assert.ok(hasHeartbeat(page)); // 心跳还在跑
+  page.advance(100_000); // 在别的程序里待了 100 秒，页面仍在屏幕上
+  page.push(true, false);
+  assert.ok(hasHeartbeat(page));
+  page.advance(5_000);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[115, 1]]); // 专注 10 + 离开 100 + 专注 5，一直在计时
+  assert.deepEqual(page.logs, ['[dra] 窗口失去焦点，每屏最多再计 5 分钟', '[dra] 窗口恢复焦点']); // 没有"计时暂停"
+});
+
+test('pace.js 窗口失去焦点很久：离开的时间每屏最多算 5 分钟；翻页后新的一屏重新封顶', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.push(false, false);
+  page.advance(1000_000);
+  page.push(true, false);
+  page.advance(5_000);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[315, 1]]); // 10 + 300 + 5
+  page.push(false, false);
+  page.advance(1000_000);
+  page.turn(12);
+  assert.deepEqual(page.samples(), [[315, 1], [300, 1]]);
+  // 失去焦点期间的心跳没有被误判成休眠
+  assert.equal(page.logs.filter((l) => l.includes('休眠')).length, 0);
+});
+
+test('pace.js 失去焦点期间翻页：新的一屏仍然是离开状态', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.push(false, false);
+  page.advance(100_000);
+  page.turn(11); // 10 + 100
+  page.advance(400_000);
+  page.turn(12); // 离开 400，算 300
+  assert.deepEqual(page.samples(), [[110, 1], [300, 1]]);
+});
+
+test('pace.js 锁屏和失去焦点同时发生：先打暂停的日志，再打焦点的日志；恢复时同样的顺序', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.advance(10_000);
+  page.push(false, true);
+  assert.equal(hasHeartbeat(page), false); // 锁屏：暂停，心跳停
+  page.advance(600_000);
   page.push(true, false);
   assert.ok(hasHeartbeat(page));
   page.advance(5_000);
   page.turn(11);
   assert.deepEqual(page.samples(), [[15, 1]]);
-  assert.deepEqual(page.logs, ['[dra] 计时暂停：窗口失去焦点', '[dra] 计时恢复']);
+  assert.deepEqual(page.logs, ['[dra] 计时暂停：屏幕已锁定', '[dra] 窗口失去焦点，每屏最多再计 5 分钟', '[dra] 计时恢复', '[dra] 窗口恢复焦点']);
+});
+
+test('pace.js 窗口焦点状态没变的消息不重复打日志', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.push(true, false);
+  page.push(false, false);
+  page.push(false, false);
+  page.push(false, true);
+  assert.deepEqual(page.logs, ['[dra] 窗口失去焦点，每屏最多再计 5 分钟', '[dra] 计时暂停：屏幕已锁定']);
 });
 
 test('pace.js 锁屏：暂停；解锁后恢复', async () => {
@@ -909,22 +1101,22 @@ test('pace.js 锁屏：暂停；解锁后恢复', async () => {
   assert.deepEqual(page.logs, ['[dra] 计时暂停：屏幕已锁定', '[dra] 计时恢复']);
 });
 
-test('pace.js 页面不可见：暂停；几个原因叠加时，全部消失才恢复，状态没变的事件不打日志', async () => {
+test('pace.js 页面不可见：暂停，优先于失去焦点；页面恢复可见后，窗口仍没有焦点的话照样计时（算离开）', async () => {
   const page = startPage();
   await openBook(page);
   page.advance(10_000);
   page.doc.visibilityState = 'hidden';
   page.doc.listeners.visibilitychange();
-  page.push(false, false); // 又失去了焦点，但已经是暂停状态
+  page.push(false, false); // 又失去了焦点，但页面不可见，已经是暂停状态
   page.advance(60_000);
   page.doc.visibilityState = 'visible';
-  page.doc.listeners.visibilitychange(); // 页面可见了，但窗口还没有焦点
+  page.doc.listeners.visibilitychange(); // 页面可见了，窗口还没有焦点：恢复计时，算离开
   page.advance(60_000);
   page.push(true, false);
   page.advance(5_000);
   page.turn(11);
-  assert.deepEqual(page.samples(), [[15, 1]]);
-  assert.deepEqual(page.logs, ['[dra] 计时暂停：页面不可见', '[dra] 计时恢复']);
+  assert.deepEqual(page.samples(), [[75, 1]]); // 专注 10 + 离开 60 + 专注 5，不可见的 60 秒不计
+  assert.deepEqual(page.logs, ['[dra] 计时暂停：页面不可见', '[dra] 窗口失去焦点，每屏最多再计 5 分钟', '[dra] 计时恢复', '[dra] 窗口恢复焦点']);
 });
 
 test('pace.js 一开始就不可见：不起心跳，变成可见后才起', async () => {
@@ -941,16 +1133,26 @@ test('pace.js 一开始就不可见：不起心跳，变成可见后才起', asy
   assert.deepEqual(page.samples(), [[8, 1]]);
 });
 
-test('pace.js 追踪器还没建好时就暂停了：建好后从恢复才开始计', async () => {
+test('pace.js 追踪器还没建好时就锁屏了：建好后从解锁才开始计', async () => {
   const page = startPage();
   page.turn(10); // 存储还没读回来
-  page.push(false, false);
+  page.push(true, true);
   await flush();
   page.advance(100_000);
   page.push(true, false);
   page.advance(8_000);
   page.turn(11);
   assert.deepEqual(page.samples(), [[8, 1]]);
+});
+
+test('pace.js 追踪器还没建好时窗口就失去了焦点：建好后按离开计', async () => {
+  const page = startPage();
+  page.turn(10);
+  page.push(false, false);
+  await flush();
+  page.advance(400_000);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[300, 1]]); // 离开 400 秒，算 300
 });
 
 test('pace.js 休眠：心跳隔了很久，这段不计，打日志', async () => {
@@ -962,6 +1164,18 @@ test('pace.js 休眠：心跳隔了很久，这段不计，打日志', async () 
   page.turn(11);
   assert.deepEqual(page.samples(), [[15, 1]]); // 休眠前 10 秒，加醒来后的 5 秒
   assert.deepEqual(page.logs, ['[dra] 检测到休眠 3600 秒，这段不计']);
+});
+
+test('pace.js 失去焦点期间休眠：心跳照常工作，这段不计', async () => {
+  const page = startPage();
+  await openBook(page);
+  page.push(false, false);
+  page.advance(10_000);
+  page.jump(3600_000);
+  page.advance(5_000);
+  page.turn(11);
+  assert.deepEqual(page.samples(), [[15, 1]]); // 休眠前离开 10 秒，加醒来后的 5 秒
+  assert.deepEqual(page.logs, ['[dra] 窗口失去焦点，每屏最多再计 5 分钟', '[dra] 检测到休眠 3600 秒，这段不计']);
 });
 
 test('pace.js 休眠醒来后，先到的是翻页：翻页前先扣掉休眠的那段', async () => {
@@ -1045,7 +1259,7 @@ test('pace.js 刚加载时询问后台：发出 dra:attention?，按回复的状
   const page = startPage({ ask: () => Promise.resolve({ type: 'dra:attention', focused: false, locked: false }) });
   assert.deepEqual(plain(page.sent), [{ type: 'dra:attention?' }]);
   await flush();
-  assert.deepEqual(page.logs, ['[dra] 计时暂停：窗口失去焦点']);
+  assert.deepEqual(page.logs, ['[dra] 窗口失去焦点，每屏最多再计 5 分钟']);
 });
 
 test('pace.js 询问问不到或回复格式不对：保持默认（有焦点、没锁屏），行为和以前一样', async () => {
@@ -1099,7 +1313,7 @@ test('pace.js stop()：解绑监听、清掉定时器、移除全局的 sink', a
 test('pace.js 暂停时 stop()：心跳本来就停着，不会留下定时器', async () => {
   const page = startPage();
   await openBook(page);
-  page.push(false, false);
+  page.push(true, true); // 锁屏：暂停，心跳停掉
   page.chrome.runtime.id = undefined;
   page.turn(11); // alive() 为假，走 stop()
   assert.equal(page.messageListeners.length, 0);

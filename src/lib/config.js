@@ -157,6 +157,7 @@ export const HIGHLIGHT = {
 // 显示的"分钟/页"里的页指一屏，也就是翻一次页看到的内容；统计的页数是阅读器页脚的全书页码。
 export const PACE = {
   maxSecPerScreen: 600, // 一屏的有效时长超过它，视为中途离开，这一屏不计
+  maxAwaySecPerScreen: 300, // 窗口失去焦点（阅读页仍在屏幕上）的时间，每屏最多算这么多秒：可能在想或记笔记，也可能在干别的
   maxPageStep: 10, // 一次前进的页码超过它，视为跳读，这一屏不计
   windowPages: 60, // 速度按最近这么多页（页脚页码）统计
   maxSamples: 300, // 样本最多保留这么多个

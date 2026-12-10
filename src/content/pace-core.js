@@ -7,12 +7,17 @@
 // 页码变了就结算上一屏：前进了 n 页，这一屏的停留时间就是一个样本 [秒数, n]。
 // 速度按样本的平均值算（总秒数除以总页数），读书的时间分布偏右，中位数会偏小。
 //
+// 计时分两种状态：专注（页面可见、窗口有焦点）和离开（页面可见、窗口失去焦点，用户可能在别处记笔记或想事情，也可能在干别的）。
+// 页面不可见、屏幕锁定、电脑休眠（hidden）时什么都不计，优先于离开。
+// 每一屏分别累计专注和离开的时间，一屏的有效时长 = 专注时长 + 封顶后的离开时长（最多 PACE.maxAwaySecPerScreen 秒）。
+//
 // 本文件里的 PACE 是权威定义，src/lib/config.js 里有一份参考副本。改动这里的值时，必须同步修改那份。
 (function () {
   'use strict';
 
   const PACE = {
     maxSecPerScreen: 600, // 一屏的有效时长超过它，视为中途离开，这一屏不计
+    maxAwaySecPerScreen: 300, // 窗口失去焦点（阅读页仍在屏幕上）的时间，每屏最多算这么多秒：可能在想或记笔记，也可能在干别的
     maxPageStep: 10, // 一次前进的页码超过它，视为跳读，这一屏不计
     windowPages: 60, // 速度按最近这么多页（页脚页码）统计
     maxSamples: 300, // 样本最多保留这么多个
@@ -70,18 +75,23 @@
 
     // 下面这些只在本次页面加载内有效，不持久化。
     let hidden = false;
-    // 当前这一屏：{ page, total, focusMs, startedAt }。startedAt 为 null 表示计时暂停（页面不可见、屏幕锁定等）。
+    let away = false; // 窗口失去焦点，但阅读页还在屏幕上
+    // 当前这一屏：{ page, total, focusMs, awayMs, startedAt }。startedAt 为 null 表示计时暂停（hidden）。
+    // 新的一屏开始时沿用当前的 hidden、away 状态。
     let cur = null;
 
-    // 把计时起点到 t 之间的时间记进当前这一屏。t 早于起点时记 0，不出现负数。
+    // 把计时起点到 t 之间的时间记进当前这一屏：away 时记进离开时长，否则记进专注时长。t 早于起点时记 0，不出现负数。
+    // 暂停（hidden）期间 startedAt 为 null，两个都不累计。
     function accrue(t) {
       if (!cur || cur.startedAt === null) return;
-      cur.focusMs += Math.max(0, t - cur.startedAt);
+      const ms = Math.max(0, t - cur.startedAt);
+      if (away) cur.awayMs += ms;
+      else cur.focusMs += ms;
     }
 
-    // 这一屏的有效时长（秒）。
+    // 这一屏的有效时长（秒）：专注时长加封顶后的离开时长。
     function effectiveSec(screen) {
-      return screen.focusMs / 1000;
+      return screen.focusMs / 1000 + Math.min(screen.awayMs / 1000, PACE.maxAwaySecPerScreen);
     }
 
     function addSample(sec, pages) {
@@ -106,11 +116,11 @@
           if (sec > 0 && sec <= PACE.maxSecPerScreen) addSample(sec, advance);
         }
       }
-      cur = { page: pos.page, total: pos.total, focusMs: 0, startedAt: hidden ? null : now() };
+      cur = { page: pos.page, total: pos.total, focusMs: 0, awayMs: 0, startedAt: hidden ? null : now() };
     }
 
     // 计时条件变化时调用（页面不可见、屏幕锁定、电脑休眠，都当作 hidden）。
-    // hidden 期间不计时；重复设置同一个值没有效果。
+    // hidden 期间专注和离开都不计时；重复设置同一个值没有效果。
     // at：可选，发生变化的时间点（毫秒时间戳），缺省或不是有限数字时用 now()。
     // 暂停时累计到 at 为止，恢复时从 at 开始计；这样检测到电脑休眠后，可以回溯到休眠前最后一次心跳暂停，再从现在恢复。
     function setHidden(value, at) {
@@ -125,6 +135,19 @@
       } else if (cur.startedAt === null) {
         cur.startedAt = t;
       }
+    }
+
+    // 窗口焦点变化时调用：value 为 true 表示窗口失去焦点、但阅读页还在屏幕上（没有 hidden）。
+    // 和 setHidden 平行：at 可选，缺省或不是有限数字时用 now()；重复设置同一个值没有效果；
+    // at 早于这一段计时的开始时，按这一段的开始算（不会把已经记过的时间再记一遍）。
+    // 在 hidden 期间改变 away 只改状态，不累计；恢复计时后按当时的 away 状态记。
+    function setAway(value, at) {
+      const next = Boolean(value);
+      if (next === away) return;
+      const t = isNum(at) ? at : now();
+      accrue(t); // 到 t 为止的时间按改变之前的状态记
+      if (cur && cur.startedAt !== null) cur.startedAt = Math.max(cur.startedAt, t);
+      away = next;
     }
 
     // minPerScreen：分钟/页（页指一屏），样本数不够时为 null，是窗口里每个样本秒数的平均值。
@@ -153,7 +176,7 @@
       return { v: SAVED_VERSION, samples: samples.map((s) => [s[0], s[1]]) };
     }
 
-    return { view, setHidden, summary, saved: savedState };
+    return { view, setHidden, setAway, summary, saved: savedState };
   }
 
   // 保留 1 位小数，但整数不显示 ".0"：2.0 显示 2，1.84 显示 1.8，1.96 显示 2，12 显示 12。

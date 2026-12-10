@@ -7,10 +7,13 @@
 // （书 key 的判定只有 content.js 那一份，这里不再自己算；可见页只用来定位图例），页脚晚于它更新时，由 DOM 变动触发的 render 补上。
 // 计算在 pace-core.js 的 DraPace 里。本文件只管 DOM 和存储，不调用任何接口，不依赖侧边栏是否打开。
 //
-// 计时条件：页面可见（document.visibilityState）、阅读页所在的 Chrome 窗口是焦点窗口、屏幕没有锁定，三者同时成立才计时。
-// 后两个只有后台脚本（background.js）能知道：它监听窗口焦点和锁屏事件，发 dra:attention 消息过来；
+// 计时条件：页面可见（document.visibilityState）、屏幕没有锁定，两者同时成立才计时（active），否则暂停。
+// 阅读页所在的 Chrome 窗口失去焦点（切到别的程序）但页面仍在屏幕上时不暂停：用户可能在别处记笔记或停下来想，
+// 这段时间照样计，只是单独累计，每一屏最多算 PACE.maxAwaySecPerScreen 秒（追踪器的 setAway）。
+// 页面完全被别的窗口挡住或最小化时 document.visibilityState 是 hidden，仍然暂停。
+// 窗口焦点和锁屏只有后台脚本（background.js）能知道：它监听这两个事件，发 dra:attention 消息过来；
 // 刚加载时本文件发 dra:attention? 问一次。问不到时 focused 为 true、locked 为 false，行为和没有这个功能时一样。
-// 电脑休眠时页面里的定时器也停了，没有事件可以收；所以计时期间每 5 秒记一次心跳，发现两次心跳隔了很久，
+// 电脑休眠时页面里的定时器也停了，没有事件可以收；所以计时期间（失去焦点期间也一样）每 5 秒记一次心跳，发现两次心跳隔了很久，
 // 就把中间那段从计时里扣掉（让追踪器回溯到上一次心跳暂停，再从现在恢复）。
 //
 // 位置不走 document 上的 DOM 事件：document 和页面主世界共享，页面自己的脚本也能派发同名事件，
@@ -56,11 +59,13 @@
   let loadSeq = 0; // 每次换书加一，用来丢弃已经过期的读取结果
   let pendingFeed = false; // 记录还在读取时收到过位置通知，读回来之后补一次
   let lastPos = null; // 最近一次交给追踪器的位置 { page, total }，读不到时为 null
-  // 计时条件的三个来源。focused 和 locked 在收到后台的消息之前用默认值：有焦点、没锁屏。
+  // 计时条件的三个来源：页面可见、窗口焦点、锁屏。页面可见和没锁屏决定暂停与否，窗口焦点决定追踪器按专注还是离开计时。
+  // focused 和 locked 在收到后台的消息之前用默认值：有焦点、没锁屏。
   let visible = document.visibilityState === 'visible';
   let focused = true;
   let locked = false;
-  let active = visible; // 当前是不是在计时：visible && focused && !locked，只在 refreshActive 里更新
+  let active = visible; // 当前是不是在计时：visible && !locked，只在 refreshActive 里更新；窗口有没有焦点不影响它
+  let away = false; // 窗口失去焦点（!focused），已经通知给追踪器的状态，只在 refreshFocus 里更新
   let attentionPushed = false; // 收到过后台推来的状态；之后迟到的询问回复是过期的，不再采用
   let lastBeat = Date.now(); // 最近一次确认页面在正常运行的时间
   let beatTimer = null;
@@ -340,6 +345,7 @@
       if (stopped || seq !== loadSeq) return; // 读取期间又换书了，这份结果已经过期
       tracker = core.createPaceTracker({ now: Date.now, saved });
       tracker.setHidden(!active);
+      tracker.setAway(away);
       lastSaveAt = Date.now(); // 刚读回来的数据不用马上写回去
       if (pendingFeed) {
         pendingFeed = false;
@@ -381,17 +387,23 @@
 
   // ---------- 计时条件 ----------
 
+  // 窗口有没有焦点不在这里：失去焦点期间照样计时，心跳和休眠检测也照常跑，只是追踪器把这段单独累计（见 refreshFocus）。
   function isActive() {
-    return visible && focused && !locked;
+    return visible && !locked;
   }
 
   // 暂停的原因，写日志用。
   function pauseReasons() {
     const reasons = [];
     if (!visible) reasons.push('页面不可见');
-    if (!focused) reasons.push('窗口失去焦点');
     if (locked) reasons.push('屏幕已锁定');
     return reasons.join('、');
+  }
+
+  // 每屏离开时长的上限，写日志用："5 分钟"，不是整分钟时用秒。
+  function awayLimitText() {
+    const sec = core.PACE.maxAwaySecPerScreen;
+    return sec % 60 === 0 ? `${sec / 60} 分钟` : `${sec} 秒`;
   }
 
   // 计时中且距离上次确认页面正常运行已经超过 SLEEP_GAP_MS：电脑休眠过。
@@ -450,11 +462,22 @@
     if (tracker) tracker.setHidden(!active);
   }
 
+  // 窗口焦点变化：通知追踪器离开状态变了，打一行日志。状态真的变了才处理，和计时暂停、恢复的日志是两回事。
+  function refreshFocus() {
+    const next = !focused;
+    if (next === away) return;
+    away = next;
+    console.info(away ? `[dra] 窗口失去焦点，每屏最多再计 ${awayLimitText()}` : '[dra] 窗口恢复焦点');
+    if (tracker) tracker.setAway(away);
+  }
+
+  // 暂停、恢复的处理在前，焦点的处理在后：两个同时变时（比如锁屏的同时窗口失去焦点），日志按这个顺序出现。
   function setAttention(nextFocused, nextLocked) {
     checkGap(); // 先扣掉可能的休眠，再按新状态暂停
     focused = nextFocused;
     locked = nextLocked;
     refreshActive();
+    refreshFocus();
   }
 
   function onVisibility() {
