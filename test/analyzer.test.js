@@ -1630,8 +1630,8 @@ test('小节在一批里结束：消息里列出它（在段落之后、结尾�
 
   // 甲被小标题结束、段落都在这一批里；乙是最后一节、还没结束，不列
   const last = client.calls[0].last;
-  assert.ok(last.endsWith(`${SECTIONS_HEAD}\n- 「甲」：p100 到 p200\n${BATCH_TAIL}`), last);
-  assert.deepEqual(sectionLines(last), ['- 「甲」：p100 到 p200']);
+  assert.ok(last.endsWith(`${SECTIONS_HEAD}\n- 「甲」：p100、p200\n${BATCH_TAIL}`), last);
+  assert.deepEqual(sectionLines(last), ['- 「甲」：p100、p200']);
   assert.ok(last.indexOf('[p500]') < last.indexOf(SECTIONS_HEAD)); // 在段落之后
 
   const session = storage.map.get(SKEY);
@@ -1662,9 +1662,9 @@ test('批次里列出了小节、返回里却整个没有 sectionTop：不记为
   await analyzer.analyzePending(CH, twoSections());
   // 第一次是批次（列出甲），漏写后甲没有记为处理过，同一轮结束时单独请求再列一次
   assert.equal(client.calls.length, 2);
-  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「甲」：p100 到 p200']);
+  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「甲」：p100、p200']);
   assert.ok(isSectionRequest(client.calls[1].last));
-  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「甲」：p100 到 p200']);
+  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「甲」：p100、p200']);
   const session = storage.map.get(SKEY);
   assert.equal(session.sectionTopFailures.p100, 1);
   assert.deepEqual(session.sectionTops.p100.picks, [['p200', 2]]);
@@ -1729,7 +1729,7 @@ test('重点句在前面批次的段落里：改的是前一批的结果，那�
   assert.deepEqual(client.calls[0].ids, ['p100', 'p200']);
   assert.ok(!client.calls[0].last.includes(SECTIONS_HEAD), '第一批时甲还有 p300 没有着落');
   assert.deepEqual(client.calls[1].ids, ['p300', 'p500']);
-  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「甲」：p100 到 p300']);
+  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「甲」：p100、p200、p300']);
 
   const session = storage.map.get(SKEY);
   assert.deepEqual(session.results.p100.spans, [[100, 109, 'claim', 2], [109, 118, 'claim', 3]]);
@@ -1813,7 +1813,7 @@ test('列出的小节模型没有给重点，也记为处理过，之后的批�
   const more = [...first, heading(6, '丙'), withUnits(para(7))];
   await analyzer.analyzePending(CH, more);
   assert.equal(client.calls.length, 2);
-  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「乙」：p400 到 p500']);
+  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「乙」：p400、p500']);
   assert.deepEqual(Object.keys(storage.map.get(SKEY).sectionTops).sort(), ['p100', 'p400']);
 
   // 模型完全没有给 sectionTop 字段时也一样记为处理过
@@ -1838,7 +1838,7 @@ test('章节切换（includeTrailing）时已经没有待分析的段落：发�
   assert.equal(client.calls.length, 2);
   const req = client.calls[1];
   assert.deepEqual(req.ids, []); // 没有段落行
-  assert.equal(req.last, `${SECTIONS_HEAD}\n- 「乙」：p400 到 p500\n请只输出 json：{"sectionTop":[{"id":"p……","n":1}]}`);
+  assert.equal(req.last, `${SECTIONS_HEAD}\n- 「乙」：p400、p500\n请只输出 json：{"sectionTop":[{"id":"p……","n":1}]}`);
   // 前缀：上一次的 messages + assistant 原始内容 + 新的 user
   const prev = client.calls[0].messages;
   assert.deepEqual(req.messages.slice(0, prev.length), prev);
@@ -1867,7 +1867,7 @@ test('章节读完时，这一轮还有批次的话，最后一节的名单捎�
   const { analyzer, client } = setup({ handler: ({ ids }) => ({ content: sectionContent(ids, { sectionTop: [] }) }) });
   await analyzer.analyzePending(CH, twoSections(), { includeTrailing: true });
   assert.equal(client.calls.length, 1);
-  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「甲」：p100 到 p200', '- 「乙」：p400 到 p500']);
+  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「甲」：p100、p200', '- 「乙」：p400、p500']);
 });
 
 test('单独请求要求已有对话历史：没有 messages 时不发请求', async () => {
@@ -1893,8 +1893,8 @@ test('一批最多列 4 节，多出的留到这一轮最后的单独请求里�
   });
   await analyzer.analyzePending(CH, list);
   assert.equal(client.calls.length, 2);
-  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「节0」：p0 到 p0', '- 「节1」：p100 到 p100', '- 「节2」：p200 到 p200', '- 「节3」：p300 到 p300']);
-  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「节4」：p400 到 p400', '- 「节5」：p500 到 p500']);
+  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「节0」：p0', '- 「节1」：p100', '- 「节2」：p200', '- 「节3」：p300']);
+  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「节4」：p400', '- 「节5」：p500']);
   const session = storage.map.get(SKEY);
   assert.deepEqual(Object.keys(session.sectionTops).sort(), ['p0', 'p100', 'p200', 'p300', 'p400', 'p500']);
   assert.deepEqual(session.sectionTops.p0.picks, [['p0', 1]]);
@@ -1996,7 +1996,7 @@ test('小节里个别段落失败次数用完后，小节随后才被小标题�
 
   await analyzer.analyzePending(CH, [...heads, heading(4, '乙')]);
   assert.equal(client.calls.length, 3);
-  assert.equal(client.calls[2].last, `${SECTIONS_HEAD}\n- 「甲」：p100 到 p300\n请只输出 json：{"sectionTop":[{"id":"p……","n":1}]}`);
+  assert.equal(client.calls[2].last, `${SECTIONS_HEAD}\n- 「甲」：p100、p200、p300\n请只输出 json：{"sectionTop":[{"id":"p……","n":1}]}`);
   assert.deepEqual(storage.map.get(SKEY).sectionTops.p100.picks, [['p100', 1]]);
 });
 
@@ -2011,13 +2011,13 @@ test('拆半重试时，小节按每一半重新计算：只有这一半的段�
   });
   await analyzer.analyzePending(CH, list);
   assert.equal(client.calls.length, 3);
-  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「甲」：p100 到 p200', '- 「乙」：p400 到 p500']);
+  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「甲」：p100、p200', '- 「乙」：p400、p500']);
   // 第一半 p100、p200、p400：甲整节在里面；乙的 p500 还不在，不列
   assert.deepEqual(client.calls[1].ids, ['p100', 'p200', 'p400']);
-  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「甲」：p100 到 p200']);
+  assert.deepEqual(sectionLines(client.calls[1].last), ['- 「甲」：p100、p200']);
   // 第二半 p500、p700：乙的 p400 已有结果、p500 在这一半里，列出乙；甲已处理
   assert.deepEqual(client.calls[2].ids, ['p500', 'p700']);
-  assert.deepEqual(sectionLines(client.calls[2].last), ['- 「乙」：p400 到 p500']);
+  assert.deepEqual(sectionLines(client.calls[2].last), ['- 「乙」：p400、p500']);
 
   const session = storage.map.get(SKEY);
   assert.deepEqual(session.sectionTops.p100.picks, [['p200', 1]]);
@@ -2090,7 +2090,7 @@ test('按字数切开的小节：一节正文超过上限，在跨过上限的�
     handler: ({ ids }) => ({ content: sectionContent(ids, { sectionTop: [{ id: 'p200', n: 1 }] }) }),
   });
   await analyzer.analyzePending(CH, list);
-  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「长节」：p100 到 p200']);
+  assert.deepEqual(sectionLines(client.calls[0].last), ['- 「长节」：p100、p200']);
   assert.deepEqual(storage.map.get(SKEY).sectionTops.p100.picks, [['p200', 1]]);
   assert.ok(!Object.hasOwn(storage.map.get(SKEY).sectionTops, 'p300'));
 });
@@ -2189,13 +2189,13 @@ test('批次里标出的 heading 段落是小节边界：这一轮结束时它�
   assert.equal(storage.map.get(SKEY).results.p200.label, 'heading');
   // 写完结果之后 p200 是小节边界：p100 自成一节并且已经结束，所以紧接着单独请求了一次；p300 那一节还没结束
   assert.equal(client.calls.length, 2);
-  assert.deepEqual(sectionLines(client.calls[1].last), ['- （没有小标题）：p100 到 p100']);
+  assert.deepEqual(sectionLines(client.calls[1].last), ['- （没有小标题）：p100']);
   assert.deepEqual(Object.keys(storage.map.get(SKEY).sectionTops), ['p100']);
 
   // 第二轮：来了新的小标题"乙"，p300 那一节结束了，名单里的小标题是 p200 的文字；p100 已经处理过，不再列
   await analyzer.analyzePending(CH, [...first, heading(4, '乙'), withUnits(para(5))]);
   assert.equal(client.calls.length, 3);
-  assert.deepEqual(sectionLines(client.calls[2].last), ['- 「决策树」：p300 到 p300']);
+  assert.deepEqual(sectionLines(client.calls[2].last), ['- 「决策树」：p300']);
   assert.deepEqual(Object.keys(storage.map.get(SKEY).sectionTops).sort(), ['p100', 'p300']);
 });
 

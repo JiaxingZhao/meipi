@@ -29,7 +29,7 @@ test('SYSTEM_PROMPT 是固定字符串常量，包含必需的要素', () => {
   assert.equal(promptModule.SYSTEM_PROMPT, SYSTEM_PROMPT);
   // 不能带有未替换的模板变量
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT));
-  for (const label of ['core', 'evidence', 'example', 'filler', 'repeat', 'heading']) {
+  for (const label of ['core', 'evidence', 'example', 'filler', 'repeat', 'heading', 'exercise']) {
     assert.ok(SYSTEM_PROMPT.includes(label), label);
   }
   for (const word of ['skippable', 'summary', 'reason', 'key', 'keyPoints', 'terms', 'overview', 'checklist', 'json']) {
@@ -70,7 +70,13 @@ test('后续轮消息：没有书名和章节，只有段落行和结尾', () =>
   });
   assert.equal(msg, ['[p110] 第一段的文字。', '[p200] 第二段的文字。', BATCH_TAIL].join('\n'));
   assert.ok(!msg.includes('书名'));
-  assert.ok(msg.endsWith('请按要求输出 json。'));
+  assert.ok(msg.endsWith(BATCH_TAIL));
+});
+
+test('BATCH_TAIL：要求输出 json，写明四项，拿不准能不能跳过时填 false；user 消息里没有"要点清单"，不会被当成清单请求', () => {
+  assert.equal(BATCH_TAIL, '请按要求输出 json，包含 paragraphs、keyPoints、terms、sectionTop 四项。拿不准一段能不能跳过时，skippable 填 false。');
+  assert.ok(BATCH_TAIL.includes('json'));
+  assert.ok(!BATCH_TAIL.includes('要点清单'));
 });
 
 test('补充轮消息：开头有说明，且位于段落之前', () => {
@@ -82,7 +88,10 @@ test('补充轮消息：开头有说明，且位于段落之前', () => {
     isSupplement: true,
   });
   assert.ok(msg.startsWith(SUPPLEMENT_NOTE + '\n\n[p110]'));
-  assert.equal(SUPPLEMENT_NOTE, '以下段落位于本章前面已发送内容之前，是补充加载的。');
+  assert.equal(
+    SUPPLEMENT_NOTE,
+    '以下段落位于本章前面已发送内容之前，是补充加载的。它们是读者先读到的内容：不要因为已发送的段落讲过同样的意思，就把它们标成 repeat 或可跳过。',
+  );
 });
 
 test('标题行没有 id，以 "## " 开头', () => {
@@ -108,13 +117,15 @@ test('段落文字里的换行被压成空格，保证一段一行', () => {
   assert.equal(msg, '[p1] 甲 乙 丙\n' + BATCH_TAIL);
 });
 
-test('要点清单消息是固定字符串', () => {
+test('要点清单消息是固定字符串，写明最多 8 条、不收练习题和评分说明，json 示例保留', () => {
   const a = buildChecklistMessage();
   const b = buildChecklistMessage();
   assert.equal(typeof a, 'string');
   assert.equal(a, b);
   assert.ok(a.includes('json'));
   assert.ok(a.includes('要点清单'));
+  assert.ok(a.includes('生成本章要点清单，最多 8 条，不收练习题和评分说明，按要求输出 json'));
+  assert.ok(a.includes('{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}'));
 });
 
 test('PROMPT_VERSION 是 8', () => {
@@ -125,20 +136,28 @@ test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须
   const keyRule = SYSTEM_PROMPT.split('\n').find((l) => l.includes('很长的句子会被切成几个编号'));
   assert.ok(keyRule, '找得到 key 里的新规则');
   for (const word of [
-    '每个划线的编号必须单独读得懂',
-    '如果一个编号只是半句',
-    '离开同一句里的其他编号就读不懂',
-    '"这是一条规律。"',
-    '就把同一句的这几个编号一起划，或者都不划',
-    '前一个编号以逗号或冒号结尾',
+    '前一个编号以逗号或冒号结尾，说明它和后一个编号是同一句',
+    '同一句的几个编号离开彼此读不懂时，一起划，或者都不划',
+    '一起划时放进同一类',
   ]) {
     assert.ok(keyRule.includes(word), word);
   }
-  // 新规则在 key 说明里：排在"划线的标准"之后、"另外输出"之前
+  // v0.13 重写后不再举"这是一条规律。"的例子，也不再写"段落里没有编号时"
+  assert.ok(!SYSTEM_PROMPT.includes('"这是一条规律。"'));
+  assert.ok(!SYSTEM_PROMPT.includes('段落里没有编号时'));
+  // 规则在 key 说明里：排在"划线的标准"之后、"另外输出"之前
   const lines = SYSTEM_PROMPT.split('\n');
   const iRule = lines.indexOf(keyRule);
-  assert.ok(lines.findIndex((l) => l.includes('划线的标准是')) < iRule);
+  assert.ok(lines.findIndex((l) => l.includes('划线的标准：')) < iRule);
   assert.ok(iRule < lines.findIndex((l) => l.startsWith('另外输出')));
+
+  // 指代前文的句子：和前一句一起划，或者不划
+  const refRule = lines.find((l) => l.includes('划线句要单独读得懂'));
+  assert.ok(refRule, '找得到指代前文的规则');
+  for (const word of ['"这""它""因此"这类指代前文的词', '离开前一句读不懂时，和前一句一起划，或者不划']) {
+    assert.ok(refRule.includes(word), word);
+  }
+  assert.ok(lines.indexOf(refRule) < iRule);
 
   const topRule = SYSTEM_PROMPT.split('\n').find((l) => l.includes('重点句同样要单独读得懂'));
   assert.ok(topRule, '找得到 sectionTop 里的新规则');
@@ -149,25 +168,30 @@ test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT), '仍然是固定常量，不含变量');
 });
 
-test('SYSTEM_PROMPT 说明 heading：插件没认出来的小标题带 id 发来，标 heading 时 skippable 填 false、summary 填原文、reason 和 key 都留空，列表条目不算小标题', () => {
-  const line = SYSTEM_PROMPT.split('\n').find((l) => l.trim().startsWith('heading：'));
+test('SYSTEM_PROMPT 说明 heading：小标题会带 id 当作段落发来，列表条目和单独成段的短句不算小标题；skippable、reason、key 的要求写在 heading 和 exercise 共用的一行里', () => {
+  const lines = SYSTEM_PROMPT.split('\n');
+  const line = lines.find((l) => l.trim().startsWith('heading：'));
   assert.ok(line, '找得到 heading 这一项');
   for (const word of [
     '小标题',
-    '插件没认出来的小标题会带着 id 当作段落发过来',
+    '有些小标题会带着 id 当作段落发过来',
     '"决策树"',
     '"为什么要复盘？"',
-    'skippable 填 false',
-    'summary 填标题原文',
-    'reason 填空字符串',
-    'key 里的四个数组都给空数组',
     '列表里的条目、正文里单独成段的短句不是小标题，按正文判断',
   ]) {
     assert.ok(line.includes(word), word);
   }
-  // 它排在五个原有 label 之后，仍属于 label 列表
-  const labelLines = SYSTEM_PROMPT.split('\n').filter((l) => /^ {2}(core|evidence|example|filler|repeat|heading)：/.test(l));
-  assert.deepEqual(labelLines.map((l) => l.trim().split('：')[0]), ['core', 'evidence', 'example', 'filler', 'repeat', 'heading']);
+  // 共用的一行：标成 heading 或 exercise 时 skippable 填 false、reason 填空、key 里的数组都为空，heading 的 summary 填原文
+  const shared = lines.find((l) => l.trim().startsWith('标成 heading 或 exercise 的段落：'));
+  assert.ok(shared, '找得到共用的一行');
+  for (const word of ['skippable 填 false', 'reason 填空字符串', 'key 里的四个数组都给空数组', 'heading 的 summary 填标题原文']) {
+    assert.ok(shared.includes(word), word);
+  }
+  assert.ok(!SYSTEM_PROMPT.includes('插件没认出来的小标题'), '提示词里不提"插件"，模型不需要知道分段的细节');
+  // 它们排在五个原有 label 之后，仍属于 label 列表；共用的一行紧跟在 exercise 后面
+  const labelLines = lines.filter((l) => /^ {2}(core|evidence|example|filler|repeat|heading|exercise)：/.test(l));
+  assert.deepEqual(labelLines.map((l) => l.trim().split('：')[0]), ['core', 'evidence', 'example', 'filler', 'repeat', 'heading', 'exercise']);
+  assert.equal(lines.indexOf(shared), lines.findIndex((l) => l.trim().startsWith('exercise：')) + 1);
   // 原来的标题行说明保留
   assert.ok(SYSTEM_PROMPT.includes('标题行以"## "开头，没有 id，只作为上下文，不用输出'));
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT), '仍然是固定常量，不含变量');
@@ -176,7 +200,8 @@ test('SYSTEM_PROMPT 说明 heading：插件没认出来的小标题带 id 发来
 test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格式的 key，且仍然不含任何变量', () => {
   assert.ok(SYSTEM_PROMPT.includes('{1}'));
   assert.ok(SYSTEM_PROMPT.includes('{2}'));
-  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[1,4],"method":[3],"fact":[],"minor":[3]}'));
+  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[2],"method":[],"fact":[4],"minor":[4]}'));
+  assert.ok(SYSTEM_PROMPT.includes('如 {"claim":[2],"method":[],"fact":[4],"minor":[4]}'), 'key 说明行里的示例');
   assert.ok(!SYSTEM_PROMPT.includes('"key":[1,3]'), '旧格式的示例已经删掉');
   assert.ok(!SYSTEM_PROMPT.includes('"key":{"claim":[1],"method":[3],"fact":[]}'), 'v4 格式（没有 minor）的示例已经删掉');
   assert.ok(!SYSTEM_PROMPT.includes('"top"'), 'v5 的 key 里有 top，v6 没有');
@@ -185,7 +210,9 @@ test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格�
   assert.ok(!/全章划线/.test(SYSTEM_PROMPT));
   assert.ok(SYSTEM_PROMPT.includes('宁少勿多'));
   assert.ok(SYSTEM_PROMPT.includes('铺垫、过渡、例子的经过、重复的话不划'));
-  assert.ok(SYSTEM_PROMPT.includes('一段通常只划一两句'));
+  assert.ok(SYSTEM_PROMPT.includes('要点句一段通常一两句，宁少勿多'));
+  assert.ok(SYSTEM_PROMPT.includes('没有值得划的句子就都给空数组'));
+  assert.ok(SYSTEM_PROMPT.includes('skippable 为 true 的段落不划'));
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT));
 });
 
@@ -202,32 +229,43 @@ test('SYSTEM_PROMPT 逐一说明三类划线句的含义，并要求同一个编
   assert.ok(SYSTEM_PROMPT.includes('三类都给空数组'));
 });
 
-test('SYSTEM_PROMPT 里的示例 json 是合法 json，key 是带 minor 的对象，末尾有 sectionTop，且能通过 validateBatch', () => {
+test('SYSTEM_PROMPT 里的示例 json 是合法 json：两段（一段 core、一段可跳过的 repeat），summary 在 label 前，key 是带 minor 的对象，末尾有 sectionTop，且能通过 validateBatch', () => {
   const line = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"paragraphs"'));
   assert.ok(line, '找得到示例行');
   const example = JSON.parse(line);
-  assert.deepEqual(example.paragraphs[0].key, { claim: [1, 4], method: [3], fact: [], minor: [3] });
+  assert.equal(example.paragraphs.length, 2);
+  assert.deepEqual(example.paragraphs[0].key, { claim: [2], method: [], fact: [4], minor: [4] });
+  assert.deepEqual(example.paragraphs[1].key, { claim: [], method: [], fact: [], minor: [] });
+  assert.deepEqual(Object.keys(example.paragraphs[0]), ['id', 'summary', 'label', 'skippable', 'reason', 'key']);
+  assert.deepEqual(Object.keys(example.paragraphs[1]), ['id', 'summary', 'label', 'skippable', 'reason', 'key']);
+  assert.deepEqual(
+    [example.paragraphs[1].label, example.paragraphs[1].skippable, example.paragraphs[1].reason],
+    ['repeat', true, '重复 p8426 的观点'],
+  );
   assert.deepEqual(example.sectionTop, []);
   assert.deepEqual(Object.keys(example), ['paragraphs', 'keyPoints', 'terms', 'sectionTop']);
-  const r = validateBatch(example, ['p8426'], { p8426: 4 });
+  const r = validateBatch(example, ['p8426', 'p8610'], { p8426: 4, p8610: 2 });
   assert.deepEqual(r.missing, []);
+  assert.deepEqual(r.extra, []);
   assert.deepEqual(r.results.p8426.marks, [
-    { n: 1, type: 'claim', level: 2 },
-    { n: 3, type: 'method', level: 1 },
-    { n: 4, type: 'claim', level: 2 },
+    { n: 2, type: 'claim', level: 2 },
+    { n: 4, type: 'fact', level: 1 },
   ]);
+  assert.deepEqual(r.results.p8610, { label: 'repeat', skippable: true, summary: '……', reason: '重复 p8426 的观点', marks: [] });
 });
 
-test('SYSTEM_PROMPT 说明两级重要度：默认是 2 级，minor 是 1 级，minor 的编号必须同时在类型里；key 里没有 top', () => {
+test('SYSTEM_PROMPT 说明划线句分要点句和次要句：次要句放进 minor，minor 的编号必须同时在类型里，没有次要句给空数组；key 里没有 top', () => {
   for (const word of [
-    '重要度分两级',
-    '默认（2 级）',
-    '不在 minor 里的划线句就是 2 级',
-    'minor（1 级）',
-    '可划可不划',
+    '划线句分两种：这一段的要点句，和次要句',
+    '次要句有用但可划可不划，把它的编号再放进 minor',
     'minor 里的编号必须同时出现在 claim、method、fact 之一里',
+    '没有次要句时给空数组',
+    '划线的标准：只读要点句就能知道这一段说了什么',
   ]) {
     assert.ok(SYSTEM_PROMPT.includes(word), word);
+  }
+  for (const word of ['重要度分两级', '默认（2 级）', 'minor（1 级）', '不在 minor 里的划线句就是 2 级']) {
+    assert.ok(!SYSTEM_PROMPT.includes(word), `v0.13 重写后已删掉：${word}`);
   }
   for (const word of ['top（3 级）', 'top 和 minor', '不在 top 也不在 minor', '重要度分三级', '五个句子编号数组']) {
     assert.ok(!SYSTEM_PROMPT.includes(word), `v5 的说明已经删掉：${word}`);
@@ -247,6 +285,8 @@ test('SYSTEM_PROMPT 说明 sectionTop：给列出的小节挑重点句，整节�
     '可以出自本节的不同段落，包括本节在前面批次发过的段落',
     '优先从本节已经划线的句子里选',
     '没有明确核心的小节不给',
+    '小节名单每行是一个小节：小标题，后面是这一节全部段落的 id',
+    '可跳过的段落、小标题、练习题里不选。整节都是练习题的小节不给',
     '{"id":"p26931","n":1}',
     'n 是那一段里的句子编号',
     '如果用户只要求给出小节重点，改为只输出 json：{"sectionTop":[',
@@ -316,7 +356,7 @@ test('SYSTEM_PROMPT 的示例 json：keyPoints 是 { point, ids } 对象数组�
   const line = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"paragraphs"'));
   const example = JSON.parse(line);
   assert.deepEqual(example.keyPoints, [{ point: '……', ids: ['p8426'] }]);
-  const r = validateBatch(example, ['p8426'], { p8426: 3 });
+  const r = validateBatch(example, ['p8426', 'p8610'], { p8426: 3, p8610: 1 });
   assert.deepEqual(r.keyPoints, [{ point: '……', ids: ['p8426'] }]);
   assert.ok(SYSTEM_PROMPT.includes('只能是本批发送的 id'));
   assert.ok(SYSTEM_PROMPT.includes('已解释过的术语'));
@@ -360,6 +400,80 @@ test('knownTerms 不为空时，名单行在段落之后、结尾句之前', () 
   // 术语名里的换行被压成空格，不会破坏一行一个名单
   const nl = buildBatchMessage({ bookTitle: 'x', chapterId: 'c', paragraphs: paragraphs.slice(1), knownTerms: ['甲\n乙'] });
   assert.ok(nl.includes('：甲 乙\n'));
+});
+
+test('SYSTEM_PROMPT 说明 keyPoints 的标准：书里的观点、结论、方法和关键事实；练习题、使用说明、前面批次已给过的不是要点；没有就给空数组，不要凑数', () => {
+  const lines = SYSTEM_PROMPT.split('\n');
+  const i = lines.findIndex((l) => l.startsWith('- keyPoints：'));
+  assert.ok(i >= 0);
+  for (const word of ['指书里讲的观点、结论、方法和关键事实，是读者读完应该记住的内容', '每条不超过 40 个字', '至少一个，只能是本批发送的 id']) {
+    assert.ok(lines[i].includes(word), word);
+  }
+  assert.ok(lines[i + 1].includes('下面这些不是要点，不要输出：练习题的题目、答案和评分说明；怎么用这本书、怎么做练习的说明；前面批次已经给过的要点'));
+  assert.ok(lines[i + 2].includes('这一批没有要点就给空数组，不要凑数'));
+});
+
+test('SYSTEM_PROMPT 说明 exercise：思考题、测试题、自测题，题干、选项、答案、解析和评分说明都标 exercise，短选项也是，作者自问自答的设问不是', () => {
+  const line = SYSTEM_PROMPT.split('\n').find((l) => l.trim().startsWith('exercise：'));
+  assert.ok(line, '找得到 exercise 这一项');
+  for (const word of [
+    '练习题，包括思考题、测试题、自测题',
+    '题干、每个选项、答案、解析，以及练习后面的评分说明，都标 exercise',
+    '选项单独成段、只有几个字时（如"2.A和B"）也标 exercise',
+    '正文里作者自问自答的设问不是练习题，按正文判断',
+  ]) {
+    assert.ok(line.includes(word), word);
+  }
+});
+
+test('SYSTEM_PROMPT 说明 skippable 的标准：读者不读不会少知道什么才填 true，讲解和例子、后文要用的内容填 false，拿不准填 false', () => {
+  const lines = SYSTEM_PROMPT.split('\n');
+  const i = lines.findIndex((l) => l.startsWith('- skippable：'));
+  assert.ok(i >= 0);
+  assert.ok(lines[i].includes('读者不读这一段，不会少知道什么，也不影响看懂后面的内容，填 true；否则填 false'));
+  const block = lines.slice(i, lines.findIndex((l) => l.startsWith('- reason：'))).join('\n');
+  for (const word of [
+    '下面的段落填 false：',
+    'core、heading、exercise。',
+    '第一次讲解一个概念或做法的段落，包括用来讲解它的例子和计算过程',
+    '前文说了"下面讲解""举例说明""先介绍一下"，后面跟着的讲解和例子都算，不管有几段',
+    '后文要用到的定义、前提、数据',
+    '下面的段落可以填 true：',
+    'repeat 和 filler。',
+    'evidence 和 example：它支撑的论点在前文已经讲清楚',
+    '连在一起的一组条目（列表的各项、几个步骤）要一起判断，skippable 保持一致',
+    '拿不准时填 false。',
+  ]) {
+    assert.ok(block.includes(word), word);
+  }
+  // 旧的"filler 和 repeat 通常是 true"已经删掉
+  assert.ok(!SYSTEM_PROMPT.includes('filler 和 repeat 通常是 true'));
+  // filler 的定义不再把铺垫算进去，交代后文要用到的背景和前提的段落不算 filler
+  assert.ok(SYSTEM_PROMPT.includes('交代后文要用到的背景和前提的段落不算 filler'));
+  assert.ok(!SYSTEM_PROMPT.includes('承上启下、铺垫、感慨'));
+});
+
+test('SYSTEM_PROMPT 的开头说明读者会跳过可跳过的段落；字段说明里 summary 排在 label 之前；"判断时要结合本章前面已经发过的段落"只出现一次，在"用户会分批发送"那一行之后', () => {
+  const lines = SYSTEM_PROMPT.split('\n');
+  assert.ok(lines[0].startsWith('你是读书助理，帮读者判断书中每个段落的作用，并挑出值得划线的句子。读者会直接跳过你标成可跳过的段落'));
+  assert.ok(lines[0].includes('只有跳过之后不会少知道什么的段落才能标成可跳过'));
+  assert.ok(lines[0].includes('读者只读划线的句子也应该不漏掉要点'));
+  assert.equal(SYSTEM_PROMPT.split('判断时要结合本章前面已经发过的段落。').length, 2);
+  const iBatch = lines.findIndex((l) => l.startsWith('用户会分批发送'));
+  assert.equal(lines[iBatch + 1], '判断时要结合本章前面已经发过的段落。');
+  const order = ['- summary：', '- label：', '- skippable：', '- reason：', '- key：'].map((h) => lines.findIndex((l) => l.startsWith(h)));
+  assert.ok(order.every((n) => n >= 0));
+  assert.deepEqual([...order].sort((a, b) => a - b), order, '字段说明的顺序是 summary、label、skippable、reason、key');
+  assert.ok(order[0] > iBatch + 1);
+  // 提示词里仍要出现 json 字样和输出格式示例
+  assert.ok(SYSTEM_PROMPT.includes('输出必须是 json'));
+  // 要点清单那一行：标准同 keyPoints，不收练习题和评分说明，最多 8 条，示例保留
+  const iList = lines.findIndex((l) => l.startsWith('如果用户要求生成本章要点清单'));
+  assert.equal(lines[iList], '如果用户要求生成本章要点清单，改为输出 json，要点的标准和 keyPoints 一样，不收练习题和评分说明，最多 8 条：');
+  assert.ok(lines[iList + 1].startsWith('{"overview"'));
+  // reason 说明读者已经从哪里知道了这些内容
+  assert.ok(SYSTEM_PROMPT.includes('说明读者已经从哪一段知道了这些内容，或者为什么去掉不影响理解'));
+  assert.ok(SYSTEM_PROMPT.includes('"p8426 已讲清楚，这里再举一例"'));
 });
 
 test('SYSTEM_PROMPT 里没有已解释术语的名单，名单只在 user 消息里', () => {
@@ -438,13 +552,15 @@ test('buildBatchMessage：小节名单在段落之后、结尾句之前，每节
     [
       '[p110] 第一段的文字。',
       '[p200] 第二段的文字。',
-      '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句：',
-      '- 「第一节 起点」：p26673 到 p27689',
-      '- （没有小标题）：p27700 到 p28100',
+      '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句。每行是一个小节的小标题和它的全部段落 id：',
+      '- 「第一节 起点」：p26673、p26931、p27689',
+      '- （没有小标题）：p27700、p28100',
       BATCH_TAIL,
     ].join('\n'),
   );
-  assert.equal(SECTIONS_HEAD, '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句：');
+  assert.equal(SECTIONS_HEAD, '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句。每行是一个小节的小标题和它的全部段落 id：');
+  // 名单列出这一节的全部段落 id，不是首尾两个
+  assert.ok(!msg.includes(' 到 '));
   // 名单行不会被当成段落行
   assert.equal(msg.split('\n').filter((l) => l.startsWith('[')).length, 2);
 });
@@ -459,7 +575,7 @@ test('buildBatchMessage：小节名单在已解释术语那一行之前；补充
     sections: [{ heading: '上\n下', ids: ['p1'] }],
   });
   assert.ok(msg.startsWith(SUPPLEMENT_NOTE));
-  assert.ok(msg.endsWith(`${SECTIONS_HEAD}\n- 「上 下」：p1 到 p1\n${KNOWN_TERMS_HEAD}甲\n${BATCH_TAIL}`));
+  assert.ok(msg.endsWith(`${SECTIONS_HEAD}\n- 「上 下」：p1\n${KNOWN_TERMS_HEAD}甲\n${BATCH_TAIL}`));
 });
 
 test('buildSectionTopMessage：同样的小节名单加一句要求；含 json，行首没有 [p…]，没有"要点清单"', () => {
@@ -467,9 +583,9 @@ test('buildSectionTopMessage：同样的小节名单加一句要求；含 json�
   assert.equal(
     msg,
     [
-      '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句：',
-      '- 「第一节 起点」：p26673 到 p27689',
-      '- （没有小标题）：p27700 到 p28100',
+      SECTIONS_HEAD,
+      '- 「第一节 起点」：p26673、p26931、p27689',
+      '- （没有小标题）：p27700、p28100',
       '请只输出 json：{"sectionTop":[{"id":"p……","n":1}]}',
     ].join('\n'),
   );
