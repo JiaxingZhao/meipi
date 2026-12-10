@@ -49,7 +49,7 @@
     // 下面这些只在本次页面加载内有效，不持久化。
     const seen = new Set(); // 本次加载以来出现过的页块 id
     let hidden = false;
-    // 当前这一屏：{ key, isNew, accMs, startedAt }。startedAt 为 null 表示计时暂停（标签页不可见）。
+    // 当前这一屏：{ key, isNew, accMs, startedAt }。startedAt 为 null 表示计时暂停（页面不可见、窗口没有焦点等）。
     let cur = null;
     let lastPct = null; // 上一次读到的百分比
     let anchored = false; // 是否已经有计数的起点（起点是某一次 +1 跳变）
@@ -122,19 +122,23 @@
       cur = { key, isNew, accMs: 0, startedAt: hidden ? null : now() };
     }
 
-    // 标签页可见性变化时调用。隐藏期间不计时；重复设置同一个值没有效果。
-    function setHidden(value) {
+    // 计时条件变化时调用（页面不可见、窗口失去焦点、屏幕锁定、电脑休眠，都当作 hidden）。
+    // hidden 期间不计时；重复设置同一个值没有效果。
+    // at：可选，发生变化的时间点（毫秒时间戳），缺省或不是有限数字时用 now()。
+    // 暂停时累计到 at 为止，恢复时从 at 开始计；这样检测到电脑休眠后，可以回溯到休眠前最后一次心跳暂停，再从现在恢复。
+    function setHidden(value, at) {
       const next = Boolean(value);
       if (next === hidden) return;
+      const t = isNum(at) ? at : now();
       hidden = next;
       if (!cur) return;
       if (hidden) {
         if (cur.startedAt !== null) {
-          cur.accMs += Math.max(0, now() - cur.startedAt);
+          cur.accMs += Math.max(0, t - cur.startedAt);
           cur.startedAt = null;
         }
       } else if (cur.startedAt === null) {
-        cur.startedAt = now();
+        cur.startedAt = t;
       }
     }
 

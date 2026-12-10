@@ -141,6 +141,62 @@ test('标签页隐藏时翻到的新屏，要等恢复可见后才开始计时',
   assert.deepEqual(samplesOf(env), [15, 5]);
 });
 
+test('setHidden(true, at)：暂停在过去的时间点，之后那段不计入', () => {
+  const env = setup();
+  const t0 = 1_000_000;
+  show(env, 'a', null, 0);
+  env.tick(100); // 心跳停了：电脑休眠，现在才发现
+  env.tracker.setHidden(true, t0 + 10_000); // 回溯到最后一次心跳
+  env.tracker.setHidden(false); // 从现在恢复
+  env.tick(7);
+  show(env, 'b', null, 0);
+  assert.deepEqual(samplesOf(env), [17]); // 休眠前 10 秒加恢复后 7 秒
+});
+
+test('setHidden(false, at)：从 at 开始计', () => {
+  const env = setup();
+  const t0 = 1_000_000;
+  env.tracker.setHidden(true);
+  show(env, 'a', null, 50); // 暂停期间翻到新屏，不计时
+  env.tracker.setHidden(false, t0 + 30_000); // 恢复发生在过去的 30 秒时（此时时钟已到 50 秒）
+  env.tick(5); // 时钟 55 秒
+  show(env, 'b', null, 0);
+  assert.deepEqual(samplesOf(env), [25]); // 从 30 秒算到 55 秒
+});
+
+test('at 早于这一屏的开始时间时，加 0，不出现负数', () => {
+  const env = setup();
+  const t0 = 1_000_000;
+  env.tick(20);
+  show(env, 'a', null, 10); // 这一屏从 t0 + 20 秒开始
+  env.tracker.setHidden(true, t0 + 5_000); // 比这一屏的开始还早
+  env.tracker.setHidden(false, t0 + 40_000);
+  env.tick(4); // 时钟 t0 + 34 秒，比恢复点早，累计按 0 处理
+  show(env, 'b', null, 0);
+  assert.deepEqual(samplesOf(env), []); // 累计 0 秒（不是负数），低于 3 秒的下限，不进样本
+});
+
+test('at 缺省或不是有限数字时用当前时间', () => {
+  const env = setup();
+  show(env, 'a', null, 10);
+  env.tracker.setHidden(true, undefined);
+  env.tick(100);
+  env.tracker.setHidden(false, NaN);
+  env.tick(5);
+  show(env, 'b', null, 0);
+  assert.deepEqual(samplesOf(env), [15]);
+});
+
+test('同一个值重复设置时，带不带 at 都没有效果', () => {
+  const env = setup();
+  const t0 = 1_000_000;
+  show(env, 'a', null, 10);
+  env.tracker.setHidden(false, t0 + 8_000); // 已经是计时状态，不能把起点挪到 at
+  env.tick(5);
+  show(env, 'b', null, 0);
+  assert.deepEqual(samplesOf(env), [15]);
+});
+
 // ---------- 页（屏）的口径 ----------
 
 test('双页并排的一屏只算 1 屏，也只产生 1 个速度样本', () => {
