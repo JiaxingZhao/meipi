@@ -1,4 +1,4 @@
-// OpenAI 兼容接口的调用（DeepSeek、智谱 GLM）：请求体、重试、超时、错误。
+// OpenAI 兼容接口的调用（DeepSeek、智谱 GLM、通义千问）：请求体、重试、超时、错误。
 // 接口：POST <baseUrl>/chat/completions。文件名沿用 deepseek.js，避免改一堆 import。
 // 随服务商和模型变化的请求参数在 providers.js 里，选 DeepSeek 时请求体和之前逐字相同。
 // fetch 通过参数注入，测试里一律用 mock，不会调用真实接口。

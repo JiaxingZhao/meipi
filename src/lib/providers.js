@@ -1,12 +1,14 @@
 // 模型服务商：地址和默认模型、请求体里的思考和 JSON 参数、价格、用量字段的统一。纯函数。
-// 目前接了两个，都是 OpenAI 兼容接口（POST <baseUrl>/chat/completions）：DeepSeek 和智谱 GLM。
+// 目前接了三个，都是 OpenAI 兼容接口（POST <baseUrl>/chat/completions）：DeepSeek、智谱 GLM 和通义千问（阿里云百炼）。
 // 选 DeepSeek 时请求体和 v0.16 之前逐字相同；服务商相关的差别都收在这个文件里，chatJson 只管拼请求。
 
 import { DEFAULT_BASE_URL, DEFAULT_MODEL, MODEL_OPTIONS } from './config.js';
 
 // 价格单位：每百万 token，currency 是货币符号。miss 是输入未命中缓存，hit 是输入命中缓存，out 是输出。
 // DeepSeek 用非高峰价（高峰时段翻倍，只做粗略估算），原来所有模型共用这一个价格，所以放在 defaultPrice 里；
-// 智谱 GLM 按模型列价格，表里没有的模型不估算费用。
+// 智谱 GLM 和通义千问按模型列价格，表里没有的模型不估算费用。
+// 通义千问的缓存命中价按输入价的 20% 估算（官方的隐式缓存一般按这个比例）；qwen3.8 系列和 qwen4-max 的命中比例
+// 官方另列、文档没给具体数，也先按 20% 估。价格是北京地域、输入 128K 以内一档的官方价，只用于粗略估算。
 // priceNote 是调试信息里费用估算前面的说明；modelNote 是设置页里模型输入框下面的说明，空串表示不显示。
 export const PROVIDERS = {
   deepseek: {
@@ -44,6 +46,29 @@ export const PROVIDERS = {
       'glm-5.3 系列及以上必须开思考（插件设为最低档），每批更慢，思考的 token 按输出计费；' +
       'glm-5.2 可以关掉思考，但不支持 JSON 输出；glm-4.7-flash 免费。',
   },
+  qwen: {
+    id: 'qwen',
+    name: '通义千问（阿里云百炼）',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen3.8-flash',
+    models: ['qwen3.8-flash', 'qwen-flash', 'qwen3.7-plus', 'qwen-plus', 'qwen-max', 'qwen4-max'],
+    currency: '¥',
+    keyPlaceholder: '百炼的 API key（sk-…）',
+    prices: {
+      'qwen3.8-flash': { miss: 0.8, hit: 0.16, out: 2.7 },
+      'qwen-flash': { miss: 0.15, hit: 0.03, out: 1.5 },
+      'qwen3.7-plus': { miss: 2, hit: 0.4, out: 8 },
+      'qwen-plus': { miss: 0.8, hit: 0.16, out: 2 },
+      'qwen-max': { miss: 2.4, hit: 0.48, out: 9.6 },
+      'qwen4-max': { miss: 10, hit: 2, out: 30 },
+    },
+    defaultPrice: null,
+    priceNote: '按官方价（输入 128K 以内一档）',
+    modelNote:
+      '名字以 qwen 开头的模型，插件会关掉思考；其他模型（百炼上的 glm、deepseek 等）用模型默认的思考设置，可能更慢。' +
+      'qwen-flash 最便宜（输入 0.15、输出 1.5 元/百万 token）；qwen3.8-flash 是现在主推的 flash，开通后 90 天内有 100 万 token 免费额度。' +
+      'API key 按地域区分，北京的 key 只能调北京的地址；用业务空间地址时，把 baseUrl 换成 https://<业务空间ID>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1。',
+  },
 };
 export const PROVIDER_IDS = Object.keys(PROVIDERS);
 
@@ -71,7 +96,8 @@ function atLeast(v, major, minor) {
 //   timeoutMs：没有指定超时时用的默认值，思考模型每次请求更慢
 // 每次返回新对象，调用方可以放心修改。
 export function requestOptions(providerId, model) {
-  if (resolveProvider(providerId) === 'deepseek') {
+  const provider = resolveProvider(providerId);
+  if (provider === 'deepseek') {
     // 思考模式默认是开着的，必须显式关掉，temperature 才会生效
     return {
       body: { thinking: { type: 'disabled' }, response_format: { type: 'json_object' } },
@@ -79,6 +105,23 @@ export function requestOptions(providerId, model) {
       maxTemperature: 2,
       timeoutMs: 120000,
     };
+  }
+  if (provider === 'qwen') {
+    // temperature 的范围是 [0, 2)，取不到 2，上限设成 1.9
+    if (String(model ?? '').trim().toLowerCase().startsWith('qwen')) {
+      // 千问的混合模型用请求体顶层的 enable_thinking 开关思考，qwen3.x、qwen4-max 默认开着，必须显式关掉；
+      // 关掉思考后支持 json_object（qwen-flash、qwen-plus、qwen-max 也只在非思考模式下支持）
+      return {
+        body: { enable_thinking: false, response_format: { type: 'json_object' } },
+        extraMaxTokens: 0,
+        maxTemperature: 1.9,
+        timeoutMs: 120000,
+      };
+    }
+    // 百炼上也能调别家的模型（glm、deepseek、kimi 等）。它们的思考开关各不相同，有的只能思考，
+    // 传 enable_thinking: false 会请求失败（比如 glm-5.3），所以不传，思考和 JSON 输出都用模型默认，
+    // 靠提示词要求输出 json；按会思考留余量。
+    return { body: {}, extraMaxTokens: 8000, maxTemperature: 1.9, timeoutMs: 180000 };
   }
   const v = glmVersion(model);
   if (v && atLeast(v, 5, 3)) {
@@ -112,7 +155,7 @@ function count(v) {
 }
 
 // 把各家的 usage 统一成 DeepSeek 的字段，返回新对象，原有字段都保留：
-//   prompt_cache_hit_tokens：输入里命中缓存的 token。DeepSeek 直接给；智谱给在 prompt_tokens_details.cached_tokens
+//   prompt_cache_hit_tokens：输入里命中缓存的 token。DeepSeek 直接给；智谱和百炼给在 prompt_tokens_details.cached_tokens
 //   prompt_cache_miss_tokens：输入里没命中的 token。没给时用 prompt_tokens 减去命中的
 //   reasoning_tokens：思考用掉的 token，已经包含在 completion_tokens 里，只是单列出来
 // raw 不是对象时返回空对象。

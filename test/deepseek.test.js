@@ -419,3 +419,165 @@ test('testConnection：glm-5.2 关思考、不加余量；没有 provider 时按
   await testConnection({ apiKey: 'k', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' }, legacy);
   assert.equal(legacy.calls[0].init.body, legacyBody({ model: 'deepseek-flash', messages: [{ role: 'user', content: '只回复 json：{"ok":true}' }], maxTokens: 20, temperature: 0 }));
 });
+
+// ---------- v0.18：通义千问（阿里云百炼） ----------
+
+const qwenBase = {
+  ...base,
+  baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  apiKey: 'qwen-test-key',
+  model: 'qwen3.8-flash',
+  provider: 'qwen',
+};
+
+test('qwen：请求地址、请求头和请求体字符串（字段顺序固定：model、messages、enable_thinking、response_format、max_tokens、temperature、stream）', async () => {
+  const fetchImpl = mockFetch(res(200, okBody()));
+  await chatJson({ ...qwenBase, fetchImpl });
+  assert.equal(fetchImpl.calls.length, 1);
+  const { url, init } = fetchImpl.calls[0];
+  assert.equal(url, 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
+  assert.equal(init.method, 'POST');
+  assert.equal(init.headers.Authorization, 'Bearer qwen-test-key');
+  assert.equal(init.headers['Content-Type'], 'application/json');
+  assert.equal(
+    init.body,
+    JSON.stringify({
+      model: 'qwen3.8-flash',
+      messages: base.messages,
+      enable_thinking: false,
+      response_format: { type: 'json_object' },
+      max_tokens: 6000,
+      temperature: 0.3,
+      stream: false,
+    }),
+  );
+  // key 只在请求头里，不在请求体里
+  assert.ok(!init.body.includes('qwen-test-key'));
+});
+
+test('qwen：业务空间地址（末尾有斜杠也行）拼出的 URL 正确', async () => {
+  for (const baseUrl of ['https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/']) {
+    const fetchImpl = mockFetch(res(200, okBody()));
+    await chatJson({ ...qwenBase, baseUrl, fetchImpl });
+    assert.equal(fetchImpl.calls[0].url, 'https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions');
+  }
+});
+
+test('qwen：qwen 开头的模型都关思考、json_object，max_tokens 不加余量；模型名大小写和空格不影响', async () => {
+  for (const model of ['qwen3.8-flash', 'qwen-flash', 'qwen3.7-plus', 'qwen-plus', 'qwen-max', 'qwen4-max', 'Qwen-Plus']) {
+    const fetchImpl = mockFetch(res(200, okBody()));
+    await chatJson({ ...qwenBase, model, fetchImpl });
+    const { body } = fetchImpl.calls[0];
+    assert.equal(body.enable_thinking, false, model);
+    assert.deepEqual(body.response_format, { type: 'json_object' }, model);
+    assert.equal(body.max_tokens, 6000, model);
+    assert.ok(!Object.hasOwn(body, 'thinking') && !Object.hasOwn(body, 'reasoning_effort'), model);
+  }
+  const spaced = mockFetch(res(200, okBody()));
+  await chatJson({ ...qwenBase, model: '  QWEN-FLASH  ', fetchImpl: spaced });
+  assert.equal(spaced.calls[0].body.enable_thinking, false);
+  assert.equal(spaced.calls[0].body.model, '  QWEN-FLASH  ');
+});
+
+test('qwen：不是 qwen 开头的模型不传 enable_thinking 和 response_format，max_tokens 多 8000', async () => {
+  for (const model of ['glm-5.3', 'deepseek-v3', 'kimi-k2']) {
+    const fetchImpl = mockFetch(res(200, okBody()));
+    await chatJson({ ...qwenBase, model, fetchImpl });
+    const { body } = fetchImpl.calls[0];
+    assert.deepEqual(Object.keys(body), ['model', 'messages', 'max_tokens', 'temperature', 'stream'], model);
+    assert.equal(body.max_tokens, 6000 + 8000, model);
+  }
+});
+
+test('qwen：temperature 截到 1.9，0、1.5、1.9 不变；没传 maxTokens 或 temperature 时请求体里没有这个字段', async () => {
+  for (const [given, sent] of [[0, 0], [0.7, 0.7], [1.5, 1.5], [1.9, 1.9], [2, 1.9], [5, 1.9]]) {
+    const fetchImpl = mockFetch(res(200, okBody()));
+    await chatJson({ ...qwenBase, temperature: given, fetchImpl });
+    assert.strictEqual(fetchImpl.calls[0].body.temperature, sent, String(given));
+  }
+  const fetchImpl = mockFetch(res(200, okBody()));
+  await chatJson({ ...qwenBase, temperature: undefined, maxTokens: undefined, fetchImpl });
+  assert.deepEqual(Object.keys(fetchImpl.calls[0].body), ['model', 'messages', 'enable_thinking', 'response_format', 'stream']);
+});
+
+test('qwen：usage 里的 cached_tokens 统一成命中数；没有思考，reasoningTokens 是 0', async () => {
+  const usage = { prompt_tokens: 3000, completion_tokens: 400, total_tokens: 3400, prompt_tokens_details: { cached_tokens: 2048 } };
+  const fetchImpl = mockFetch(res(200, okBody('{"ok":true}', { usage })));
+  const r = await chatJson({ ...qwenBase, fetchImpl });
+  assert.equal(r.content, '{"ok":true}');
+  assert.equal(r.finishReason, 'stop');
+  assert.equal(r.usage.prompt_cache_hit_tokens, 2048);
+  assert.equal(r.usage.prompt_cache_miss_tokens, 952);
+  assert.equal(r.usage.completion_tokens, 400);
+  assert.equal(r.reasoningTokens, 0);
+});
+
+test('qwen：超时的默认值，qwen 开头的模型 120000 ms，其他模型 180000 ms', async () => {
+  const hang = (url, init) =>
+    new Promise((resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    });
+  const real = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    delays.push(ms);
+    return real(fn, 0, ...rest);
+  };
+  try {
+    await assert.rejects(chatJson({ ...qwenBase, fetchImpl: hang }), (err) => err.code === 'timeout' && err.message.includes('120000 ms'));
+    await assert.rejects(chatJson({ ...qwenBase, model: 'glm-5.3', fetchImpl: hang }), (err) => err.code === 'timeout' && err.message.includes('180000 ms'));
+  } finally {
+    globalThis.setTimeout = real;
+  }
+  assert.deepEqual(delays, [120000, 180000]);
+});
+
+test('qwen：401 的错误信息取 error.message，不重试；429 会重试', async () => {
+  const unauthorized = mockFetch(res(401, { error: { code: 'invalid_api_key', message: 'Incorrect API key provided.' } }));
+  await assert.rejects(chatJson({ ...qwenBase, fetchImpl: unauthorized }), (err) => err.status === 401 && err.message === 'Incorrect API key provided.');
+  assert.equal(unauthorized.calls.length, 1);
+  const limited = mockFetch(res(429, { error: { message: 'Requests rate limit exceeded' } }), res(200, okBody()));
+  const r = await chatJson({ ...qwenBase, fetchImpl: limited, retryDelays: [0], sleep: async () => {} });
+  assert.equal(limited.calls.length, 2);
+  assert.equal(r.content, '{"ok":true}');
+});
+
+test('testConnection：qwen 开头的模型关思考、不加余量，超时 30 秒；其他模型加余量，超时 60 秒', async () => {
+  const real = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    delays.push(ms);
+    return real(fn, ms, ...rest);
+  };
+  try {
+    const qwen = mockFetch(res(200, okBody()));
+    const r = await testConnection({ provider: 'qwen', apiKey: 'k', baseUrl: qwenBase.baseUrl, model: 'qwen3.8-flash' }, qwen);
+    assert.equal(r.ok, true);
+    assert.equal(qwen.calls[0].url, 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions');
+    const { body } = qwen.calls[0];
+    assert.equal(body.max_tokens, 20);
+    assert.equal(body.enable_thinking, false);
+    assert.deepEqual(body.response_format, { type: 'json_object' });
+    assert.equal(body.temperature, 0);
+    assert.ok(body.messages[0].content.includes('json'));
+    assert.deepEqual(delays, [30000]);
+
+    delays.length = 0;
+    const other = mockFetch(res(200, okBody()));
+    await testConnection({ provider: 'qwen', apiKey: 'k', baseUrl: qwenBase.baseUrl, model: 'glm-5.3' }, other);
+    assert.equal(other.calls[0].body.max_tokens, 20 + 8000);
+    assert.ok(!Object.hasOwn(other.calls[0].body, 'enable_thinking'));
+    assert.deepEqual(delays, [60000]);
+  } finally {
+    globalThis.setTimeout = real;
+  }
+});
+
+test('testConnection：qwen 失败时带状态码和接口返回的说明，不抛异常', async () => {
+  const r = await testConnection(
+    { provider: 'qwen', apiKey: 'k', baseUrl: qwenBase.baseUrl, model: 'qwen-flash' },
+    mockFetch(res(401, { error: { message: 'Incorrect API key provided.' } })),
+  );
+  assert.equal(r.ok, false);
+  assert.equal(r.error, '401 Incorrect API key provided.');
+});

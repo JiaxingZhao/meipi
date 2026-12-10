@@ -14,7 +14,7 @@ import {
 import { DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_SETTINGS, MODEL_OPTIONS } from '../src/lib/config.js';
 
 test('服务商表：deepseek 沿用原来的地址、模型和候选模型，glm 用智谱的 paas/v4 地址', () => {
-  assert.deepEqual(PROVIDER_IDS, ['deepseek', 'glm']);
+  assert.deepEqual(PROVIDER_IDS, ['deepseek', 'glm', 'qwen']);
   for (const id of PROVIDER_IDS) {
     const p = PROVIDERS[id];
     assert.equal(p.id, id);
@@ -201,7 +201,7 @@ test('默认设置：服务商是 deepseek，地址和模型就是 deepseek 的�
   assert.deepEqual(DEFAULT_SETTINGS.profiles, {});
 });
 
-test('服务商表：priceNote 和 modelNote（只有 glm 有模型说明）', () => {
+test('服务商表：priceNote 和 modelNote（deepseek 没有模型说明，glm 有）', () => {
   assert.equal(PROVIDERS.deepseek.priceNote, '按非高峰价');
   assert.equal(PROVIDERS.glm.priceNote, '按官方价');
   assert.equal(PROVIDERS.deepseek.modelNote, '');
@@ -390,4 +390,187 @@ test('settingsFromForm 的结果经过 normalizeSettings 不变（保存后再�
     const saved = { ...DEFAULT_SETTINGS, ...patch };
     assert.deepEqual(normalizeSettings(saved, DEFAULT_SETTINGS), saved, provider);
   }
+});
+
+// ---------- v0.18：通义千问（阿里云百炼） ----------
+
+test('服务商表：qwen 用百炼的兼容模式地址，默认 qwen3.8-flash，货币 ¥，候选模型里每个都有价格', () => {
+  const q = PROVIDERS.qwen;
+  assert.equal(q.id, 'qwen');
+  assert.equal(q.baseUrl, 'https://dashscope.aliyuncs.com/compatible-mode/v1');
+  assert.equal(q.model, 'qwen3.8-flash');
+  assert.deepEqual(q.models, ['qwen3.8-flash', 'qwen-flash', 'qwen3.7-plus', 'qwen-plus', 'qwen-max', 'qwen4-max']);
+  assert.equal(q.currency, '¥');
+  assert.equal(q.defaultPrice, null);
+  assert.deepEqual(Object.keys(q.prices), q.models);
+  assert.equal(q.priceNote, '按官方价（输入 128K 以内一档）');
+  // 模型说明里提到思考的处理、业务空间地址和 key 按地域区分
+  assert.ok(q.modelNote.includes('qwen') && q.modelNote.includes('cn-beijing.maas.aliyuncs.com') && q.modelNote.includes('地域'));
+  // 缓存命中价按输入价的 20% 估算
+  for (const [m, p] of Object.entries(q.prices)) assert.ok(Math.abs(p.hit - p.miss * 0.2) < 1e-9, m);
+});
+
+test('resolveProvider：qwen 认识，大小写不同的不认识（和 glm 一样按 deepseek）', () => {
+  assert.equal(resolveProvider('qwen'), 'qwen');
+  for (const bad of ['QWEN', 'Qwen', ' qwen', 'dashscope', 'bailian']) assert.equal(resolveProvider(bad), 'deepseek', bad);
+});
+
+test('requestOptions：qwen 开头的模型关思考、json_object，没有 token 余量，temperature 上限 1.9，超时 2 分钟', () => {
+  for (const model of ['qwen3.8-flash', 'qwen-flash', 'qwen3.7-plus', 'qwen-plus', 'qwen-max', 'qwen4-max', 'qwen3-235b-a22b', 'qwen']) {
+    assert.deepEqual(requestOptions('qwen', model), {
+      body: { enable_thinking: false, response_format: { type: 'json_object' } },
+      extraMaxTokens: 0,
+      maxTemperature: 1.9,
+      timeoutMs: 120000,
+    }, model);
+  }
+});
+
+test('requestOptions：qwen 的模型名不分大小写、忽略首尾空格', () => {
+  for (const model of ['Qwen3.8-Flash', 'QWEN-PLUS', '  qwen-max  ', '\tQwen4-Max\n']) {
+    const o = requestOptions('qwen', model);
+    assert.deepEqual(o.body, { enable_thinking: false, response_format: { type: 'json_object' } }, JSON.stringify(model));
+    assert.equal(o.extraMaxTokens, 0, JSON.stringify(model));
+  }
+});
+
+test('requestOptions：qwen 下不是 qwen 开头的模型（百炼上的别家模型、空模型名）什么都不传，max_tokens 多 8000，超时 3 分钟', () => {
+  for (const model of ['glm-5.3', 'glm-5.2', 'deepseek-v3', 'kimi-k2', 'qwq-plus', 'my-qwen-flash', '', '  ', undefined, null]) {
+    assert.deepEqual(requestOptions('qwen', model), {
+      body: {},
+      extraMaxTokens: 8000,
+      maxTemperature: 1.9,
+      timeoutMs: 180000,
+    }, String(model));
+    assert.ok(!('enable_thinking' in requestOptions('qwen', model).body), String(model));
+  }
+});
+
+test('requestOptions：qwen 开头的模型名只在 qwen 服务商下才走千问的参数，别的服务商不受影响', () => {
+  // glm 服务商下 qwen-flash 按"其他 glm 模型"处理（解析不出版本）
+  assert.deepEqual(requestOptions('glm', 'qwen-flash'), { body: {}, extraMaxTokens: 8000, maxTemperature: 1, timeoutMs: 180000 });
+  // 不认识的服务商按 deepseek
+  assert.deepEqual(requestOptions('nope', 'qwen-flash'), requestOptions('deepseek', 'deepseek-flash'));
+  assert.deepEqual(requestOptions('QWEN', 'qwen-flash'), requestOptions('deepseek', 'deepseek-flash'));
+  // deepseek 和 glm 的结果没有被千问的分支改动
+  assert.deepEqual(requestOptions('deepseek', 'qwen-flash').body, { thinking: { type: 'disabled' }, response_format: { type: 'json_object' } });
+  assert.deepEqual(requestOptions('glm', 'glm-5.3').body, { reasoning_effort: 'low', response_format: { type: 'json_object' } });
+});
+
+test('requestOptions：qwen 每次返回新对象，改了返回值不影响下一次', () => {
+  const a = requestOptions('qwen', 'qwen-flash');
+  a.body.response_format.type = 'text';
+  a.body.enable_thinking = true;
+  a.body.extra = 1;
+  assert.deepEqual(requestOptions('qwen', 'qwen-flash').body, { enable_thinking: false, response_format: { type: 'json_object' } });
+  const b = requestOptions('qwen', 'glm-5.3');
+  b.body.enable_thinking = false;
+  assert.deepEqual(requestOptions('qwen', 'glm-5.3').body, {});
+});
+
+test('priceOf：qwen 按模型查表，货币是 ¥，模型名不分大小写、忽略首尾空格', () => {
+  assert.deepEqual(priceOf('qwen', 'qwen3.8-flash'), { miss: 0.8, hit: 0.16, out: 2.7, currency: '¥' });
+  assert.deepEqual(priceOf('qwen', 'qwen-flash'), { miss: 0.15, hit: 0.03, out: 1.5, currency: '¥' });
+  assert.deepEqual(priceOf('qwen', 'qwen3.7-plus'), { miss: 2, hit: 0.4, out: 8, currency: '¥' });
+  assert.deepEqual(priceOf('qwen', 'qwen-plus'), { miss: 0.8, hit: 0.16, out: 2, currency: '¥' });
+  assert.deepEqual(priceOf('qwen', 'qwen-max'), { miss: 2.4, hit: 0.48, out: 9.6, currency: '¥' });
+  assert.deepEqual(priceOf('qwen', 'qwen4-max'), { miss: 10, hit: 2, out: 30, currency: '¥' });
+  assert.deepEqual(priceOf('qwen', ' Qwen-Flash '), { miss: 0.15, hit: 0.03, out: 1.5, currency: '¥' });
+});
+
+test('priceOf：qwen 表里没有的模型返回 null，不估算；返回的是副本', () => {
+  for (const model of ['qwen-turbo', 'glm-5.3', 'deepseek-v3', '', undefined, 'constructor', 'toString', '__proto__']) {
+    assert.equal(priceOf('qwen', model), null, String(model));
+  }
+  const p = priceOf('qwen', 'qwen-flash');
+  p.miss = 999;
+  assert.equal(priceOf('qwen', 'qwen-flash').miss, 0.15);
+  // 别的服务商查千问的模型名不会串到千问的价格表
+  assert.equal(priceOf('glm', 'qwen-flash'), null);
+  assert.deepEqual(priceOf('deepseek', 'qwen-flash'), { miss: 0.15, hit: 0.003, out: 0.6, currency: '$' });
+});
+
+test('normalizeUsage：百炼的 cached_tokens 换成命中数，未命中数用 prompt_tokens 减去命中数', () => {
+  const raw = {
+    prompt_tokens: 3000,
+    completion_tokens: 400,
+    total_tokens: 3400,
+    prompt_tokens_details: { cached_tokens: 2048 },
+    completion_tokens_details: { text_tokens: 400 },
+  };
+  const n = normalizeUsage(raw);
+  assert.equal(n.prompt_cache_hit_tokens, 2048);
+  assert.equal(n.prompt_cache_miss_tokens, 952);
+  assert.equal(n.reasoning_tokens, 0);
+  assert.deepEqual(n.completion_tokens_details, { text_tokens: 400 });
+  // 没命中（输入不足 1024 token 时）：cached_tokens 是 0 或没有这个字段
+  assert.deepEqual(
+    [normalizeUsage({ prompt_tokens: 500, prompt_tokens_details: { cached_tokens: 0 } }).prompt_cache_miss_tokens, normalizeUsage({ prompt_tokens: 500 }).prompt_cache_miss_tokens],
+    [500, 500],
+  );
+});
+
+test('normalizeSettings：qwen 是当前服务商时，顶层的 key、地址、模型是 qwen 的，另外两个服务商的 profile 保留；缺地址和模型时用 qwen 的默认值', () => {
+  const stored = {
+    provider: 'qwen',
+    apiKey: 'qwen-key',
+    profiles: {
+      deepseek: { apiKey: 'sk-d', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' },
+      glm: { apiKey: 'glm-key', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' },
+    },
+  };
+  const s = normalizeSettings(stored, DEFAULT_SETTINGS);
+  assert.equal(s.provider, 'qwen');
+  assert.deepEqual([s.apiKey, s.baseUrl, s.model], ['qwen-key', PROVIDERS.qwen.baseUrl, PROVIDERS.qwen.model]);
+  assert.deepEqual(s.profiles, {
+    ...stored.profiles,
+    qwen: { apiKey: 'qwen-key', baseUrl: PROVIDERS.qwen.baseUrl, model: PROVIDERS.qwen.model },
+  });
+  // 用业务空间地址时原样保留
+  const ws = normalizeSettings({ provider: 'qwen', apiKey: 'k', baseUrl: 'https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' }, DEFAULT_SETTINGS);
+  assert.equal(ws.baseUrl, 'https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1');
+  assert.deepEqual(ws.profiles.qwen, { apiKey: 'k', baseUrl: ws.baseUrl, model: 'qwen-plus' });
+  assert.deepEqual(normalizeSettings(s, DEFAULT_SETTINGS), s);
+});
+
+test('switchProvider：在 deepseek、glm、qwen 之间来回切换，三个服务商各自的 key、地址、模型都不丢', () => {
+  const ws = 'https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1';
+  // deepseek 填好 key，切到 glm 填 key，再切到 qwen（没设置过：默认地址、默认模型、空 key）
+  let r = switchProvider({ profiles: {}, from: 'deepseek', to: 'glm', form: { apiKey: 'sk-d', baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-pro' } });
+  r = switchProvider({ profiles: r.profiles, from: 'glm', to: 'qwen', form: { apiKey: 'glm-k', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' } });
+  assert.deepEqual(r.form, { apiKey: '', baseUrl: PROVIDERS.qwen.baseUrl, model: PROVIDERS.qwen.model });
+  // 在 qwen 的表单里填 key、改成业务空间地址和别的模型，切回 deepseek
+  r = switchProvider({ profiles: r.profiles, from: 'qwen', to: 'deepseek', form: { apiKey: ' qwen-k ', baseUrl: ws, model: 'qwen-plus' } });
+  assert.deepEqual(r.form, { apiKey: 'sk-d', baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-pro' });
+  assert.deepEqual(r.profiles, {
+    deepseek: { apiKey: 'sk-d', baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-pro' },
+    glm: { apiKey: 'glm-k', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' },
+    qwen: { apiKey: 'qwen-k', baseUrl: ws, model: 'qwen-plus' },
+  });
+  // 直接从 deepseek 切到 qwen，拿回刚才记下的值；再切到 glm，glm 的 key 还在
+  r = switchProvider({ profiles: r.profiles, from: 'deepseek', to: 'qwen', form: r.form });
+  assert.deepEqual(r.form, { apiKey: 'qwen-k', baseUrl: ws, model: 'qwen-plus' });
+  r = switchProvider({ profiles: r.profiles, from: 'qwen', to: 'glm', form: r.form });
+  assert.deepEqual(r.form, { apiKey: 'glm-k', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' });
+  assert.deepEqual(Object.keys(r.profiles).sort(), ['deepseek', 'glm', 'qwen']);
+});
+
+test('settingsFromForm：选 qwen 时地址和模型留空用 qwen 的默认值，temperature 截到 1.9，其他两个服务商的 profile 保留', () => {
+  const others = {
+    deepseek: { apiKey: 'sk-d', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash' },
+    glm: { apiKey: 'glm-k', baseUrl: PROVIDERS.glm.baseUrl, model: 'glm-5.2' },
+  };
+  const p = settingsFromForm({ ...baseForm, provider: 'qwen', baseUrl: ' ', model: '', temperature: '2' }, others, DEFAULT_SETTINGS);
+  assert.equal(p.provider, 'qwen');
+  assert.deepEqual([p.apiKey, p.baseUrl, p.model], ['sk-1', PROVIDERS.qwen.baseUrl, PROVIDERS.qwen.model]);
+  assert.strictEqual(p.temperature, 1.9);
+  assert.deepEqual(p.profiles, { ...others, qwen: { apiKey: 'sk-1', baseUrl: PROVIDERS.qwen.baseUrl, model: PROVIDERS.qwen.model } });
+  const t = (temperature, model = 'qwen-flash') => settingsFromForm({ ...baseForm, provider: 'qwen', model, temperature }, {}, DEFAULT_SETTINGS).temperature;
+  assert.strictEqual(t('0'), 0);
+  assert.strictEqual(t('1.9'), 1.9);
+  assert.strictEqual(t('1.5'), 1.5);
+  assert.strictEqual(t('2'), 1.9);
+  assert.strictEqual(t('3', 'glm-5.3'), 1.9);
+  assert.strictEqual(t('-1'), DEFAULT_SETTINGS.temperature);
+  assert.strictEqual(t('abc'), DEFAULT_SETTINGS.temperature);
 });

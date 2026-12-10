@@ -112,3 +112,17 @@ test('host_permissions：每个服务商的 baseUrl 都在里面（侧边栏页�
     assert.ok(manifest.host_permissions.some((h) => covers(h, p.baseUrl)), `${p.id} 的 ${p.baseUrl} 没有被 host_permissions 覆盖`);
   }
 });
+
+test('host_permissions：百炼的默认地址和业务空间地址（<业务空间ID>.cn-beijing.maas.aliyuncs.com）都被覆盖', () => {
+  assert.ok(manifest.host_permissions.includes('https://dashscope.aliyuncs.com/*'));
+  assert.ok(manifest.host_permissions.includes('https://*.cn-beijing.maas.aliyuncs.com/*'));
+  for (const url of [
+    'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    'https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+  ]) {
+    assert.ok(manifest.host_permissions.some((h) => covers(h, url)), `${url} 没有被 host_permissions 覆盖`);
+  }
+  // 覆盖判断本身：别的主机不算（权限里没有别的地域和域名）
+  assert.ok(!manifest.host_permissions.some((h) => covers(h, 'https://ws-abc123.cn-shanghai.maas.aliyuncs.com/compatible-mode/v1')));
+  assert.ok(!manifest.host_permissions.some((h) => covers(h, 'https://example.com/compatible-mode/v1')));
+});

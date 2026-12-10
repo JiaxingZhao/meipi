@@ -7,7 +7,7 @@
 //   getSettings()：每次分析开始时读取，所以设置改动立即生效。
 //
 // 对话历史（session.messages）只追加、不修改，assistant 一侧存 API 返回的原始字符串，
-// 这样后一次请求的前缀与前一次逐字相同，才能命中 DeepSeek、智谱 GLM 的上下文缓存。
+// 这样后一次请求的前缀与前一次逐字相同，才能命中 DeepSeek、智谱 GLM、通义千问的上下文缓存。
 // 思考模型的思考内容（reasoning_content）不进对话历史，历史里只存 message.content。
 //
 // 术语整本书共用一份缓存（termsKey），一个术语整本书只解释一次：每批发送前，把缓存里出现在本批正文里的术语名
