@@ -525,6 +525,125 @@ test('validateBatch：label 为 exercise 是合法的 label，summary 照常保�
   assert.deepEqual(r.results.p1, { label: 'exercise', skippable: false, summary: '第 3 题的选项', reason: '', marks: [] });
 });
 
+// ---------- 版本 10：输出里不写空字段 ----------
+// 旧格式每段都写全 reason、key（空数组也写），新格式只写有内容的字段。同一批内容两种写法的校验结果必须完全相同。
+
+const FULL_KEY_EMPTY = { claim: [], method: [], fact: [], minor: [] };
+
+// 一批段落：同一批内容，旧的完整格式。heading 的 summary 填标题原文（旧格式的要求）。
+function fullFormatBatch() {
+  return {
+    paragraphs: [
+      { id: 'p1', summary: '核心观点', label: 'core', skippable: false, reason: '', key: { claim: [2], method: [], fact: [4], minor: [4] } },
+      { id: 'p2', summary: '重复前文', label: 'repeat', skippable: true, reason: '重复 p1 的观点', key: FULL_KEY_EMPTY },
+      { id: 'p3', summary: '一个论据', label: 'evidence', skippable: false, reason: '', key: FULL_KEY_EMPTY },
+      { id: 'p4', summary: '第一节 起点', label: 'heading', skippable: false, reason: '', key: FULL_KEY_EMPTY },
+      { id: 'p5', summary: '思考题', label: 'exercise', skippable: false, reason: '', key: FULL_KEY_EMPTY },
+      { id: 'p6', summary: '只有方法', label: 'evidence', skippable: false, reason: '', key: { claim: [], method: [1, 3], fact: [], minor: [] } },
+    ],
+    keyPoints: [{ point: '要点', ids: ['p1'] }],
+    terms: [],
+    sectionTop: [],
+  };
+}
+
+// 同一批内容的新格式：不可跳过的段落不写 reason，没有的类和 minor 不写，没有任何划线句时不写 key，
+// 可跳过的段落不写 key，heading 只有 id 和 label，exercise 只有 id、summary、label。
+function omitFormatBatch() {
+  return {
+    paragraphs: [
+      { id: 'p1', summary: '核心观点', label: 'core', skippable: false, key: { claim: [2], fact: [4], minor: [4] } },
+      { id: 'p2', summary: '重复前文', label: 'repeat', skippable: true, reason: '重复 p1 的观点' },
+      { id: 'p3', summary: '一个论据', label: 'evidence', skippable: false },
+      { id: 'p4', label: 'heading' },
+      { id: 'p5', summary: '思考题', label: 'exercise' },
+      { id: 'p6', summary: '只有方法', label: 'evidence', skippable: false, key: { method: [1, 3] } },
+    ],
+    keyPoints: [{ point: '要点', ids: ['p1'] }],
+    terms: [],
+    sectionTop: [],
+  };
+}
+
+const IDS6 = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
+const COUNTS6 = { p1: 4, p2: 2, p3: 3, p4: 1, p5: 2, p6: 3 };
+
+test('validateBatch：同一批内容用旧的完整格式和新的省略格式，结果完全相同（只有 heading 的 summary 不同：新格式是空串）', () => {
+  const old = validateBatch(fullFormatBatch(), IDS6, COUNTS6);
+  const next = validateBatch(omitFormatBatch(), IDS6, COUNTS6);
+  assert.deepEqual(old.missing, []);
+  assert.deepEqual(next.missing, []);
+  assert.equal(old.results.p4.summary, '第一节 起点');
+  assert.equal(next.results.p4.summary, '');
+  // 除了 heading 的 summary，其余逐项相同
+  const patched = structuredClone(old);
+  patched.results.p4.summary = '';
+  assert.deepEqual(next, patched);
+  // 新格式的每一段都得到了完整的结果结构
+  for (const id of IDS6) assert.deepEqual(Object.keys(next.results[id]), ['label', 'skippable', 'summary', 'reason', 'marks']);
+  assert.deepEqual(next.results.p1.marks, [
+    { n: 2, type: 'claim', level: 2 },
+    { n: 4, type: 'fact', level: 1 },
+  ]);
+  assert.deepEqual(next.results.p2, { label: 'repeat', skippable: true, summary: '重复前文', reason: '重复 p1 的观点', marks: [] });
+  assert.deepEqual(next.results.p4, { label: 'heading', skippable: false, summary: '', reason: '', marks: [] });
+  assert.deepEqual(next.results.p5, { label: 'exercise', skippable: false, summary: '思考题', reason: '', marks: [] });
+});
+
+test('validateBatch：省略 reason、key、summary、skippable 都能接受：缺 skippable 按 false，缺 key 时 marks 为空，缺 summary 是空串，不算这一段缺失', () => {
+  const r = validateBatch(
+    { paragraphs: [{ id: 'p1', label: 'evidence' }, { id: 'p2', label: 'core', skippable: false }, { id: 'p3', label: 'repeat', skippable: true }] },
+    ['p1', 'p2', 'p3'],
+    { p1: 2, p2: 2, p3: 2 },
+  );
+  assert.deepEqual(r.missing, []);
+  assert.deepEqual(r.results.p1, { label: 'evidence', skippable: false, summary: '', reason: '', marks: [] });
+  assert.deepEqual(r.results.p2, { label: 'core', skippable: false, summary: '', reason: '', marks: [] });
+  // 可跳过但没写理由：理由是空串
+  assert.deepEqual(r.results.p3, { label: 'repeat', skippable: true, summary: '', reason: '', marks: [] });
+});
+
+test('validateBatch：key 只写部分类时 marks 正确：没写的类当空数组，没写 minor 时全是 2 级', () => {
+  const marks = (key, count = 6) => validateBatch({ paragraphs: [{ id: 'p1', label: 'evidence', skippable: false, key }] }, ['p1'], { p1: count }).results.p1.marks;
+  // 只有 claim 和 minor
+  assert.deepEqual(marks({ claim: [1, 3], minor: [3] }), [
+    { n: 1, type: 'claim', level: 2 },
+    { n: 3, type: 'claim', level: 1 },
+  ]);
+  // 只有 method
+  assert.deepEqual(marks({ method: [2] }), [{ n: 2, type: 'method', level: 2 }]);
+  // 只有 fact 和 method，类型顺序和编号顺序交错
+  assert.deepEqual(marks({ fact: [1], method: [4, 2] }), [
+    { n: 1, type: 'fact', level: 2 },
+    { n: 2, type: 'method', level: 2 },
+    { n: 4, type: 'method', level: 2 },
+  ]);
+  // minor 里的编号不在任何类里：忽略，不会变成划线句
+  assert.deepEqual(marks({ claim: [2], minor: [5] }), [{ n: 2, type: 'claim', level: 2 }]);
+  // 只有 minor：没有划线句
+  assert.deepEqual(marks({ minor: [2] }), []);
+  // 空对象、不写任何类：没有划线句，不算缺失
+  assert.deepEqual(marks({}), []);
+  // 部分类的数组仍然受单元数限制
+  assert.deepEqual(marks({ claim: [1, 9], fact: [7] }, 3), [{ n: 1, type: 'claim', level: 2 }]);
+});
+
+test('validateBatch：可跳过的段落模型如果还是写了 key，照旧被清空；不可跳过的段落写了 reason 照旧保留', () => {
+  const r = validateBatch(
+    {
+      paragraphs: [
+        { id: 'p1', summary: '甲', label: 'repeat', skippable: true, reason: '重复', key: { claim: [1] } },
+        { id: 'p2', summary: '乙', label: 'evidence', skippable: false, reason: '多写的理由', key: { claim: [1] } },
+      ],
+    },
+    ['p1', 'p2'],
+    { p1: 2, p2: 2 },
+  );
+  assert.deepEqual(r.results.p1.marks, []);
+  assert.equal(r.results.p2.reason, '多写的理由');
+  assert.deepEqual(r.results.p2.marks, [{ n: 1, type: 'claim', level: 2 }]);
+});
+
 test('validateBatch：label 为 exercise 时 skippable 强制为 false（给了 true、字符串 true、缺失都一样），reason 置空，key 清空', () => {
   for (const skippable of [true, 'true', 'TRUE', undefined, 'maybe']) {
     const r = validateBatch(

@@ -127,8 +127,8 @@ test('要点清单消息是固定字符串，写明最多 8 条、不收练习�
   assert.ok(a.includes('{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}'));
 });
 
-test('PROMPT_VERSION 是 9', () => {
-  assert.equal(PROMPT_VERSION, 9);
+test('PROMPT_VERSION 是 10（版本 10：输出里不写空字段）', () => {
+  assert.equal(PROMPT_VERSION, 10);
 });
 
 test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须单独读得懂，半句要么同一句一起划要么都不划；sectionTop 的重点句也一样', () => {
@@ -167,7 +167,7 @@ test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT), '仍然是固定常量，不含变量');
 });
 
-test('SYSTEM_PROMPT 说明 heading：小标题会带 id 当作段落发来，列表条目和单独成段的短句不算小标题；skippable、reason、key 的要求写在 heading 和 exercise 共用的一行里', () => {
+test('SYSTEM_PROMPT 说明 heading：小标题会带 id 当作段落发来，列表条目和单独成段的短句不算小标题；小标题只写 id 和 label，练习题不写 skippable、reason、key，写在 exercise 后面的两行里', () => {
   const lines = SYSTEM_PROMPT.split('\n');
   const line = lines.find((l) => l.trim().startsWith('heading：'));
   assert.ok(line, '找得到 heading 这一项');
@@ -180,17 +180,29 @@ test('SYSTEM_PROMPT 说明 heading：小标题会带 id 当作段落发来，列
   ]) {
     assert.ok(line.includes(word), word);
   }
-  // 共用的一行：标成 heading 或 exercise 时 skippable 填 false、reason 填空、key 里的数组都为空，heading 的 summary 填原文
-  const shared = lines.find((l) => l.trim().startsWith('标成 heading 或 exercise 的段落：'));
-  assert.ok(shared, '找得到共用的一行');
-  for (const word of ['skippable 填 false', 'reason 填空字符串', 'key 里的四个数组都给空数组', 'heading 的 summary 填标题原文']) {
-    assert.ok(shared.includes(word), word);
+  // exercise 后面紧跟两行：小标题只写 id 和 label（界面上显示原文，用不到 summary）；练习题写 id、summary、label（卡片显示 summary），
+  // 其他段落的 summary、label、skippable 每段都要写
+  const headingRule = lines.find((l) => l.trim().startsWith('标成 heading 的段落'));
+  assert.ok(headingRule, '找得到小标题的格式');
+  for (const word of ['只写 id 和 label', '{"id":"p9001","label":"heading"}', '不写 summary、skippable、reason、key']) {
+    assert.ok(headingRule.includes(word), word);
+  }
+  const exerciseRule = lines.find((l) => l.trim().startsWith('标成 exercise 的段落'));
+  assert.ok(exerciseRule, '找得到练习题的格式');
+  for (const word of ['写 id、summary、label', '不写 skippable、reason、key', '其他段落的 summary、label、skippable 每段都要写']) {
+    assert.ok(exerciseRule.includes(word), word);
+  }
+  // 旧的共用一行（skippable 填 false、reason 填空、key 给空数组、heading 的 summary 填原文）已经删掉
+  for (const word of ['reason 填空字符串', 'key 里的四个数组都给空数组', 'heading 的 summary 填标题原文', '标成 heading 或 exercise 的段落：']) {
+    assert.ok(!SYSTEM_PROMPT.includes(word), word);
   }
   assert.ok(!SYSTEM_PROMPT.includes('插件没认出来的小标题'), '提示词里不提"插件"，模型不需要知道分段的细节');
   // 它们排在五个原有 label 之后，仍属于 label 列表；共用的一行紧跟在 exercise 后面
   const labelLines = lines.filter((l) => /^ {2}(core|evidence|example|filler|repeat|heading|exercise)：/.test(l));
   assert.deepEqual(labelLines.map((l) => l.trim().split('：')[0]), ['core', 'evidence', 'example', 'filler', 'repeat', 'heading', 'exercise']);
-  assert.equal(lines.indexOf(shared), lines.findIndex((l) => l.trim().startsWith('exercise：')) + 1);
+  const iExercise = lines.findIndex((l) => l.trim().startsWith('exercise：'));
+  assert.equal(lines.indexOf(headingRule), iExercise + 1);
+  assert.equal(lines.indexOf(exerciseRule), iExercise + 2);
   // 原来的标题行说明保留
   assert.ok(SYSTEM_PROMPT.includes('标题行以"## "开头，没有 id，只作为上下文，不用输出'));
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT), '仍然是固定常量，不含变量');
@@ -199,8 +211,13 @@ test('SYSTEM_PROMPT 说明 heading：小标题会带 id 当作段落发来，列
 test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格式的 key，且仍然不含任何变量', () => {
   assert.ok(SYSTEM_PROMPT.includes('{1}'));
   assert.ok(SYSTEM_PROMPT.includes('{2}'));
-  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[2],"method":[],"fact":[4],"minor":[4]}'));
-  assert.ok(SYSTEM_PROMPT.includes('如 {"claim":[2],"method":[],"fact":[4],"minor":[4]}'), 'key 说明行里的示例');
+  assert.ok(SYSTEM_PROMPT.includes('"key":{"claim":[2],"fact":[4],"minor":[4]}'));
+  assert.ok(SYSTEM_PROMPT.includes('如 {"claim":[2],"fact":[4],"minor":[4]}'), 'key 说明行里的示例');
+  assert.ok(SYSTEM_PROMPT.includes('只写有编号的数组，没有编号的数组不写'));
+  // 版本 10：示例里没有空数组、空字符串
+  assert.ok(!SYSTEM_PROMPT.includes('"method":[]'));
+  assert.ok(!SYSTEM_PROMPT.includes('"claim":[]'));
+  assert.ok(!SYSTEM_PROMPT.includes('"reason":""'));
   assert.ok(!SYSTEM_PROMPT.includes('"key":[1,3]'), '旧格式的示例已经删掉');
   assert.ok(!SYSTEM_PROMPT.includes('"key":{"claim":[1],"method":[3],"fact":[]}'), 'v4 格式（没有 minor）的示例已经删掉');
   assert.ok(!SYSTEM_PROMPT.includes('"top"'), 'v5 的 key 里有 top，v6 没有');
@@ -210,8 +227,9 @@ test('SYSTEM_PROMPT 说明句子编号和 key 字段，示例 json 里带新格�
   assert.ok(SYSTEM_PROMPT.includes('宁少勿多'));
   assert.ok(SYSTEM_PROMPT.includes('铺垫、过渡、例子的经过、重复的话不划'));
   assert.ok(SYSTEM_PROMPT.includes('要点句一段通常一两句，宁少勿多'));
-  assert.ok(SYSTEM_PROMPT.includes('没有值得划的句子就都给空数组'));
-  assert.ok(SYSTEM_PROMPT.includes('skippable 为 true 的段落不划'));
+  assert.ok(SYSTEM_PROMPT.includes('没有值得划的句子就不写 key'));
+  assert.ok(SYSTEM_PROMPT.includes('skippable 为 true 的段落不划，也不写 key'));
+  assert.ok(!SYSTEM_PROMPT.includes('没有值得划的句子就都给空数组'));
   assert.ok(!/\$\{|\{\{|<[a-z_]+>/i.test(SYSTEM_PROMPT));
 });
 
@@ -225,40 +243,55 @@ test('SYSTEM_PROMPT 逐一说明三类划线句的含义，并要求同一个编
   }
   assert.ok(SYSTEM_PROMPT.includes('同一个编号只能出现在一类里'));
   assert.ok(SYSTEM_PROMPT.includes('不按段落的 label'));
-  assert.ok(SYSTEM_PROMPT.includes('三类都给空数组'));
+  assert.ok(SYSTEM_PROMPT.includes('没有的类不写，一句都不划时不写 key'));
+  assert.ok(!SYSTEM_PROMPT.includes('三类都给空数组'));
+  assert.ok(!SYSTEM_PROMPT.includes('没有的类给空数组'));
 });
 
-test('SYSTEM_PROMPT 里的示例 json 是合法 json：两段（一段 core、一段可跳过的 repeat），summary 在 label 前，key 是带 minor 的对象，末尾有 sectionTop，且能通过 validateBatch', () => {
+test('SYSTEM_PROMPT 里的示例 json 是合法 json：三段（core、可跳过的 repeat、小标题），空字段都不写，summary 在 label 前，末尾有 sectionTop，且能通过 validateBatch', () => {
   const line = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"paragraphs"'));
   assert.ok(line, '找得到示例行');
   const example = JSON.parse(line);
-  assert.equal(example.paragraphs.length, 2);
-  assert.deepEqual(example.paragraphs[0].key, { claim: [2], method: [], fact: [4], minor: [4] });
-  assert.deepEqual(example.paragraphs[1].key, { claim: [], method: [], fact: [], minor: [] });
-  assert.deepEqual(Object.keys(example.paragraphs[0]), ['id', 'summary', 'label', 'skippable', 'reason', 'key']);
-  assert.deepEqual(Object.keys(example.paragraphs[1]), ['id', 'summary', 'label', 'skippable', 'reason', 'key']);
-  assert.deepEqual(
-    [example.paragraphs[1].label, example.paragraphs[1].skippable, example.paragraphs[1].reason],
-    ['repeat', true, '重复 p8426 的观点'],
-  );
+  assert.equal(example.paragraphs.length, 3);
+  // 不可跳过的段落：不写 reason；key 只写有编号的类
+  assert.deepEqual(example.paragraphs[0], {
+    id: 'p8426',
+    summary: '……',
+    label: 'core',
+    skippable: false,
+    key: { claim: [2], fact: [4], minor: [4] },
+  });
+  assert.deepEqual(Object.keys(example.paragraphs[0]), ['id', 'summary', 'label', 'skippable', 'key']);
+  // 可跳过的段落：写 reason，不写 key
+  assert.deepEqual(example.paragraphs[1], { id: 'p8610', summary: '……', label: 'repeat', skippable: true, reason: '重复 p8426 的观点' });
+  assert.deepEqual(Object.keys(example.paragraphs[1]), ['id', 'summary', 'label', 'skippable', 'reason']);
+  // 小标题：只有 id 和 label
+  assert.deepEqual(example.paragraphs[2], { id: 'p8700', label: 'heading' });
   assert.deepEqual(example.sectionTop, []);
   assert.deepEqual(Object.keys(example), ['paragraphs', 'keyPoints', 'terms', 'sectionTop']);
-  const r = validateBatch(example, ['p8426', 'p8610'], { p8426: 4, p8610: 2 });
+  const r = validateBatch(example, ['p8426', 'p8610', 'p8700'], { p8426: 4, p8610: 2, p8700: 1 });
   assert.deepEqual(r.missing, []);
   assert.deepEqual(r.extra, []);
-  assert.deepEqual(r.results.p8426.marks, [
-    { n: 2, type: 'claim', level: 2 },
-    { n: 4, type: 'fact', level: 1 },
-  ]);
+  assert.deepEqual(r.results.p8426, {
+    label: 'core',
+    skippable: false,
+    summary: '……',
+    reason: '',
+    marks: [
+      { n: 2, type: 'claim', level: 2 },
+      { n: 4, type: 'fact', level: 1 },
+    ],
+  });
   assert.deepEqual(r.results.p8610, { label: 'repeat', skippable: true, summary: '……', reason: '重复 p8426 的观点', marks: [] });
+  assert.deepEqual(r.results.p8700, { label: 'heading', skippable: false, summary: '', reason: '', marks: [] });
 });
 
-test('SYSTEM_PROMPT 说明划线句分要点句和次要句：次要句放进 minor，minor 的编号必须同时在类型里，没有次要句给空数组；key 里没有 top', () => {
+test('SYSTEM_PROMPT 说明划线句分要点句和次要句：次要句放进 minor，minor 的编号必须同时在类型里，没有次要句时不写 minor；key 里没有 top', () => {
   for (const word of [
     '划线句分两种：这一段的要点句，和次要句',
     '次要句有用但可划可不划，把它的编号再放进 minor',
     'minor 里的编号必须同时出现在 claim、method、fact 之一里',
-    '没有次要句时给空数组',
+    '没有次要句时不写 minor',
     '划线的标准：只读要点句就能知道这一段说了什么',
   ]) {
     assert.ok(SYSTEM_PROMPT.includes(word), word);
@@ -355,7 +388,7 @@ test('SYSTEM_PROMPT 的示例 json：keyPoints 是 { point, ids } 对象数组�
   const line = SYSTEM_PROMPT.split('\n').find((l) => l.startsWith('{"paragraphs"'));
   const example = JSON.parse(line);
   assert.deepEqual(example.keyPoints, [{ point: '……', ids: ['p8426'] }]);
-  const r = validateBatch(example, ['p8426', 'p8610'], { p8426: 3, p8610: 1 });
+  const r = validateBatch(example, ['p8426', 'p8610', 'p8700'], { p8426: 3, p8610: 1, p8700: 1 });
   assert.deepEqual(r.keyPoints, [{ point: '……', ids: ['p8426'] }]);
   assert.ok(SYSTEM_PROMPT.includes('只能是本批发送的 id'));
   assert.ok(SYSTEM_PROMPT.includes('已解释过的术语'));
