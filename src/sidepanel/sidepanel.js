@@ -17,6 +17,7 @@ import {
   seenKey,
 } from '../lib/config.js';
 import { segmentChapter } from '../lib/segment.js';
+import { sectionTopStatus } from '../lib/sections.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
 import {
@@ -648,6 +649,8 @@ function renderHeader(ch) {
   const analyzed = seg ? seg.paragraphs.filter((p) => p.kind === 'text' && session.results[p.id]).length : 0;
   const pending = seg ? selectCandidates(session, seg.paragraphs, { includeTrailing: false }).length : 0;
   $('status').textContent = `已加载 ${pageCount} 页 · 已分析 ${analyzed} 段 · 待分析 ${pending} 段 · ${running ? '分析中' : '空闲'}`;
+  renderProgress(analyzed, pending, running);
+  renderSectionTop(ch, seg, session, analyzer);
 
   const notes = [];
   if (state.contentOk === false && state.hint) notes.push(state.hint);
@@ -669,6 +672,59 @@ function renderHeader(ch) {
   $('chk-highlight').checked = Boolean(state.settings.highlight);
   $('chk-legend').checked = state.settings.legend !== false;
   $('sel-scheme').value = currentScheme();
+}
+
+// 分析进度条：这一章已加载的正文段落里，有结果的算已分析，待分析的是 selectCandidates 选出来的。
+// 页面里的节点是静态的，这里只改宽度、文字和 active 类：render 在每次存储写入和请求状态变化时都会跑，
+// 如果每次重建节点，进度条上的动画会反复从头开始。
+//   分析中：  分析中 62%（58/94 段），有请求在途时进度条上有来回移动的动画
+//   空闲，待分析为 0：本章已加载部分分析完成，满格
+//   空闲，还有待分析（比如没开自动分析）：已分析 62%，不加动画
+function renderProgress(analyzed, pending, running) {
+  const box = $('progress');
+  const total = analyzed + pending;
+  box.hidden = total === 0;
+  if (total === 0) return;
+  const pct = Math.round((analyzed / total) * 100);
+  let text;
+  if (running) text = `分析中 ${pct}%（${analyzed}/${total} 段）`;
+  else if (pending === 0) text = '本章已加载部分分析完成';
+  else text = `已分析 ${pct}%`;
+  $('progress-fill').style.width = `${pct}%`;
+  $('progress-text').textContent = text;
+  $('progress-bar').classList.toggle('active', running);
+}
+
+// "本节重点"：当前阅读位置所在的小节，也就是可见页上第一个正文段落所属的小节。
+// 状态由 sections.js 的 sectionTopStatus 判断。侧边栏不知道这一章是否读完，所以最后一节要等章节切换之后才算结束。
+function sectionTopText(st) {
+  if (st.kind === 'marked') return `本节重点：已标出 ${st.count} 句`;
+  if (st.kind === 'none') return '本节没有明确的重点句';
+  if (st.kind === 'requesting') return '本节重点：分析中…';
+  if (st.kind === 'waiting') return `本节重点：等待分析 ${st.pct}%`;
+  if (st.kind === 'ready') return '本节重点：等待选取';
+  return `本节重点：等本节结尾加载（已分析 ${st.pct}%）`;
+}
+
+function renderSectionTop(ch, seg, session, analyzer) {
+  const el = $('section-top');
+  let st = null;
+  if (seg && analyzer) {
+    const visible = new Set(state.position.visiblePageIds);
+    const first = seg.paragraphs.find((p) => p.kind === 'text' && p.pageIds.some((id) => visible.has(id)));
+    if (first) {
+      st = sectionTopStatus(seg.paragraphs, first.id, {
+        results: session.results,
+        failures: session.failures,
+        maxFailures: ANALYZE.maxFailures,
+        sectionTops: session.sectionTops,
+        inflight: analyzer.getInflightSections(ch),
+        maxChars: ANALYZE.sectionMaxChars,
+      });
+    }
+  }
+  el.hidden = !st;
+  el.textContent = st ? sectionTopText(st) : '';
 }
 
 function renderTabs() {
@@ -1008,12 +1064,15 @@ function debugView(ch) {
     measured.ratio == null
       ? '-'
       : `${(measured.ratio * 100).toFixed(1)}%（设定 ${Math.round(setRatio * 100)}%，划线 ${measured.spanBytes} 字节 / 正文 ${measured.totalBytes} 字节）`;
+  // 小节重点：处理过的小节数，和真正标成 3 级的句数
+  const tops = Object.values(session.sectionTops || {});
+  const topStat = `已处理 ${tops.length} 节，标出 ${tops.reduce((n, t) => n + (Array.isArray(t.picks) ? t.picks.length : 0), 0)} 句`;
   out.push(
     h('div', {
       class: 'msg',
       text:
         `已分析 ${stat.analyzed} 段 · ${byLabel} · 可跳过 ${stat.skippable} 段 · 候选划线句 ${byMark} · 各级候选 ${byLevel}` +
-        ` · 候选划线占比 ${ratio} · 实际划线占比 ${actual}`,
+        ` · 小节重点 ${topStat} · 候选划线占比 ${ratio} · 实际划线占比 ${actual}`,
     }),
   );
 
@@ -1078,15 +1137,16 @@ function debugView(ch) {
       { open: true },
       h('summary', { text: `批次日志（最近 ${session.batches.length} 条）` }),
       table(
-        ['时间', '类型', '耗时', '段', '字', '命中', '未命中', '输出', '结果'],
+        ['时间', '类型', '耗时', '段', '字', '小节', '命中', '未命中', '输出', '结果'],
         [...session.batches].reverse().map((b) => ({
           bad: !b.ok,
           cells: [
             fmtTime(b.at),
-            b.kind === 'checklist' ? '清单' : b.kind === 'merge' ? '整理' : '批次',
+            b.kind === 'checklist' ? '清单' : b.kind === 'merge' ? '整理' : b.kind === 'section' ? '小节重点' : '批次',
             `${b.ms} ms`,
             b.paragraphs,
             b.chars,
+            Number.isFinite(b.sections) ? `${b.sections} 节 ${b.tops || 0} 句` : '', // 这次请求里列出了几节、应用了几句重点句
             b.usage ? b.usage.promptHit : '',
             b.usage ? b.usage.promptMiss : '',
             b.usage ? b.usage.completion : '',

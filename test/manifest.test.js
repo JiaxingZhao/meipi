@@ -68,3 +68,15 @@ test('后台脚本是 module，它 import 的文件都存在', () => {
   assert.ok(imports.length > 0);
   for (const f of imports) assert.ok(existsSync(new URL(f, worker)), f);
 });
+
+test('侧边栏脚本里用 $(\'id\') 取的节点，页面里都有；进度条和"本节重点"是静态节点', () => {
+  const html = read('src/sidepanel/sidepanel.html');
+  const source = read('src/sidepanel/sidepanel.js');
+  const ids = [...new Set([...source.matchAll(/\$\('([\w-]+)'\)/g)].map((m) => m[1]))];
+  assert.ok(ids.length > 10);
+  for (const id of ids) assert.ok(html.includes(`id="${id}"`), `sidepanel.html 里没有 id="${id}"`);
+  for (const id of ['progress', 'progress-bar', 'progress-fill', 'progress-text', 'section-top']) assert.ok(ids.includes(id), id);
+  // 进度条在状态行之后
+  assert.ok(html.indexOf('id="status"') < html.indexOf('id="progress"'));
+  assert.ok(html.indexOf('id="progress"') < html.indexOf('id="section-top"'));
+});
