@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "得到读书助手",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "description": "给得到电子书的每个段落标注作用并概括，帮读者放心跳读。",
   "permissions": ["sidePanel", "storage", "unlimitedStorage", "idle"],
   "host_permissions": ["https://*.dedao.cn/*", "https://api.deepseek.com/*", "https://open.bigmodel.cn/*", "https://dashscope.aliyuncs.com/*", "https://*.cn-beijing.maas.aliyuncs.com/*"],
