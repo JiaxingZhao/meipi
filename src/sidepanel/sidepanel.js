@@ -738,7 +738,10 @@ function renderSectionTop(ch, seg, session, analyzer) {
   let st = null;
   if (seg && analyzer) {
     const visible = new Set(state.position.visiblePageIds);
-    const first = seg.paragraphs.find((p) => p.kind === 'text' && p.pageIds.some((id) => visible.has(id)));
+    // 模型认出的小标题不属于任何小节，跳过它，取它后面的第一个正文段落，否则"本节重点"这一行会消失
+    const first = seg.paragraphs.find(
+      (p) => p.kind === 'text' && !isHeadingResult(session, p) && p.pageIds.some((id) => visible.has(id)),
+    );
     if (first) {
       st = sectionTopStatus(seg.paragraphs, first.id, {
         results: session.results,
