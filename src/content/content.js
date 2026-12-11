@@ -1,13 +1,15 @@
 // 内容脚本（classic script，不是 module，所以整个文件包在 IIFE 里）。
 // 职责：读阅读页 DOM、把页数据上报给侧边栏、按分析结果在正文上画高亮、导出样本。
 // 不修改任何 text 节点，也不调用页面接口。
-// 阅读器的全书页码表也不是本文件读的：它来自 static-pages.js（跑在页面主环境，读阅读器自己已经拿到的表），
+// 阅读器的全书页码表和这本书的公开信息（书名、作者、分类、简介）也不是本文件读的：
+// 它们来自 static-pages.js（跑在页面主环境，读阅读器自己已经拿到的数据），
 // 通过 window.postMessage 交给本文件，再转给侧边栏。
 //
 // 本文件不能 import src/lib/config.js，下面的常量是 config.js 里同名定义的副本：
 //   PREFIX / SETTINGS_KEY / RESULT_PREFIX、MSG、PAGE_ID_RE、HIGHLIGHT
 // 改动 config.js 里的这些值时，必须同步修改这里。
 // 另外 STATIC_PAGES_SOURCE、STATIC_PAGES_REQUEST 是 static-pages.js 里同名常量的副本，
+// BOOK_INFO_SOURCE 是 static-pages.js 里 INFO_SOURCE 的副本，BOOK_INFO_MAX 是 config.js 里 BOOK_INFO_LIMITS 的副本，
 // STATIC_PAGES_MAX 是 points.js 里页码表项数上限的副本，改动时也要同步，测试里有对照。
 // 划线的颜色、线型、线宽和几何参数不在这里：它们全部来自 line-style.js 的 globalThis.DraLineStyle
 // （manifest 里排在本文件前面），config.js 里没有副本。
@@ -26,6 +28,7 @@
     EXPORT: 'dra:export',
     PING: 'dra:ping',
     STATIC_PAGES: 'dra:static-pages',
+    BOOK_INFO: 'dra:book-info',
   };
   const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
   // 正文上只分两档：每段的关键句（结果里的 spans 经过 mark-select.js 按比例选出的那些）画下划线；可跳过的段落变淡。
@@ -48,6 +51,9 @@
   const STATIC_PAGES_SOURCE = 'dra-static-pages'; // static-pages.js 发来的消息的 source
   const STATIC_PAGES_REQUEST = 'dra-static-pages-request'; // 向 static-pages.js 要一次表
   const STATIC_PAGES_MAX = 20000; // 页码表最多这么多项，超过的消息丢掉
+  const BOOK_INFO_SOURCE = 'dra-book-info'; // static-pages.js 里 INFO_SOURCE 的副本：它发来的书籍信息消息的 source
+  // 书籍信息各字段的字符数上限，config.js 里 BOOK_INFO_LIMITS 的副本
+  const BOOK_INFO_MAX = { title: 200, author: 100, category: 50, intro: 500 };
 
   // 已发送的页块 id。只关心新出现的 id，所以 Relingo 等插件对页块的改动不会造成重复上报。
   // 页块离开页面后，它的 id 会从集合里去掉（见 scan）。
@@ -60,6 +66,10 @@
   let staticPages = null;
   let staticPagesJson = '';
   let staticPagesBookKey = null;
+  // 最近一次收到的书籍信息，以及收到时所在的书（换了书就不再给出，见 currentBookInfo）。
+  let bookInfo = null;
+  let bookInfoJson = '';
+  let bookInfoBookKey = null;
 
   // 划线配色方案的样式来源。没有它时（manifest 顺序不对）不画线，其余功能照常。
   const LS = globalThis.DraLineStyle;
@@ -211,14 +221,20 @@
     };
   }
 
-  // ---------- 阅读器的全书页码表 ----------
+  // ---------- 阅读器的全书页码表和书籍信息 ----------
 
-  // 接收 static-pages.js 发来的页码表：记下最新的，和上一份不同时转给侧边栏。
-  // 页面自己的脚本也能伪造这条消息，但它只会影响侧边栏显示的页码，而且侧边栏会再校验，所以可以接受。
+  // 接收 static-pages.js 发来的消息：页码表和书籍信息。
   function onWindowMessage(event) {
     if (event.source !== window || event.origin !== location.origin) return;
     const data = event.data;
-    if (!data || data.source !== STATIC_PAGES_SOURCE) return;
+    if (!data) return;
+    if (data.source === STATIC_PAGES_SOURCE) onStaticPagesMessage(data);
+    else if (data.source === BOOK_INFO_SOURCE) onBookInfoMessage(data);
+  }
+
+  // 页码表：记下最新的，和上一份不同时转给侧边栏。
+  // 页面自己的脚本也能伪造这条消息，但它只会影响侧边栏显示的页码，而且侧边栏会再校验，所以可以接受。
+  function onStaticPagesMessage(data) {
     const pages = data.pages;
     if (!Array.isArray(pages) || pages.length > STATIC_PAGES_MAX) return;
     let json;
@@ -238,6 +254,34 @@
   // 最近一次收到的页码表。换了一本书之后旧书的表不能再给出，没有表时返回 null。
   function currentStaticPages() {
     return staticPages && staticPagesBookKey === getBook().key ? staticPages : null;
+  }
+
+  // 字符串字段：不是字符串的当空串，去掉首尾空白，最多取 max 个字符（按字符数，不把代理对截成两半）。
+  function infoText(value, max) {
+    if (typeof value !== 'string') return '';
+    return Array.from(value.trim()).slice(0, max).join('').trim();
+  }
+
+  // 书籍信息：整理成四个字符串字段，和上一份（同一本书）相同就不发。四项都为空时没有信息，不发。
+  // 页面自己的脚本也能伪造这条消息，它只会影响侧边栏判断这本书适不适合逐段分析，而且侧边栏会再校验，所以可以接受。
+  function onBookInfoMessage(data) {
+    const raw = data.info;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const info = {};
+    for (const name of Object.keys(BOOK_INFO_MAX)) info[name] = infoText(raw[name], BOOK_INFO_MAX[name]);
+    if (!info.title && !info.author && !info.category && !info.intro) return;
+    const json = JSON.stringify(info);
+    const book = getBook();
+    if (bookInfo && book.key === bookInfoBookKey && json === bookInfoJson) return;
+    bookInfo = info;
+    bookInfoJson = json;
+    bookInfoBookKey = book.key;
+    send({ type: MSG.BOOK_INFO, book, info });
+  }
+
+  // 最近一次收到的书籍信息，换了一本书之后不再给出，没有时返回 null。
+  function currentBookInfo() {
+    return bookInfo && bookInfoBookKey === getBook().key ? bookInfo : null;
   }
 
   function reportPosition(book, blocks) {
@@ -601,7 +645,7 @@
       const page = extractPage(b.el);
       if (page) pages.push(page);
     }
-    return { book: getBook(), pages, position: positionOf(blocks), staticPages: currentStaticPages() };
+    return { book: getBook(), pages, position: positionOf(blocks), staticPages: currentStaticPages(), bookInfo: currentBookInfo() };
   }
 
   function exportSample() {

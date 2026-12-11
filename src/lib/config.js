@@ -9,6 +9,8 @@
 // 选句（src/content/mark-select.js）带着下面 LABELS 的 id 和顺序（core、evidence、example 先选）的副本，
 // 以及 heading、exercise 这两个 id（小标题和练习题不是正文论述，不计入划线预算）、
 // 默认划线比例（DEFAULT_SETTINGS.markRatio）的副本，改动时一并修改，测试里有对照。
+// 书籍信息各字段的字符数上限（下面的 BOOK_INFO_LIMITS）在 content.js 里有副本 BOOK_INFO_MAX，
+// 其中简介的上限在 static-pages.js 里还有一份 INTRO_MAX，改动时一并修改，测试里有对照。
 // 阅读速度相关的两个 classic script 也是同样的情况：
 // 下面的 PACE 是 pace-core.js 里 PACE 的参考副本，以 pace-core.js 为准；
 // pace.js 里的存储 key 前缀是 paceKey 的副本。改动时必须同步。
@@ -55,11 +57,15 @@ export function resultKey(bookKey, chapterId) {
 export const MSG = {
   PAGES: 'dra:pages', // 内容脚本 -> 侧边栏：{ type, book, pages }
   POSITION: 'dra:position', // 内容脚本 -> 侧边栏：{ type, book, chapterId, visiblePageIds }
-  SNAPSHOT: 'dra:snapshot', // 侧边栏 -> 内容脚本，返回 { book, pages, position, staticPages }，staticPages 没有时为 null
+  SNAPSHOT: 'dra:snapshot', // 侧边栏 -> 内容脚本，返回 { book, pages, position, staticPages, bookInfo }，staticPages、bookInfo 没有时为 null
   EXPORT: 'dra:export', // 侧边栏 -> 内容脚本，触发样本下载
   PING: 'dra:ping', // 侧边栏 -> 内容脚本，返回 { ok: true }
   STATIC_PAGES: 'dra:static-pages', // 内容脚本 -> 侧边栏：{ type, book, pages }，pages 是阅读器的全书页码表（侧边栏要再校验）
+  BOOK_INFO: 'dra:book-info', // 内容脚本 -> 侧边栏：{ type, book, info }，info 是 { title, author, category, intro }（侧边栏要再校验）
 };
+
+// 书籍信息（MSG.BOOK_INFO 里的 info）各字段的字符数上限：内容脚本整理消息、侧边栏再校验时都按它截断。
+export const BOOK_INFO_LIMITS = { title: 200, author: 100, category: 50, intro: 500 };
 
 // 页块 id 的格式：<章节id>-<起始偏移>-<页底像素>
 export const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
