@@ -703,14 +703,22 @@ function scheduleJudge() {
   }, JUDGE_DEBOUNCE_MS);
 }
 
-// 这本书以前有没有分析过：存储里有没有以这本书开头的 session。chrome.storage.local.getKeys 较新的 Chrome 才有，
-// 没有时退回看已加载的章里有没有带结果的 session（只看得到已加载的章）。
+// 这本书以前有没有分析过：存储里这本书有没有至少一章的 session 带分析结果。
+// 只看 key 在不在不够：批次请求失败、只生成过本章清单时，分析器也会把没有段落结果的 session 存下来，
+// 比如在判断出结果之前手动点了"立即分析"但请求失败，这种书不能算以前分析过。
+// chrome.storage.local.getKeys 较新的 Chrome 才有，没有时退回看已加载的章（只看得到已加载的章）。
 async function bookHasAnalysis(book) {
   const chapters = [...state.pages.keys()]; // 等待期间可能换书，先记下这本书已加载的章
   try {
     if (typeof chrome.storage.local.getKeys === 'function') {
       const prefix = sessionKey(book.key, '');
-      return (await chrome.storage.local.getKeys()).some((k) => k.startsWith(prefix));
+      const keys = (await chrome.storage.local.getKeys()).filter((k) => k.startsWith(prefix));
+      for (const k of keys) {
+        const stored = await storage.get(k);
+        const results = stored && typeof stored === 'object' ? stored.results : null;
+        if (results && typeof results === 'object' && Object.keys(results).length > 0) return true;
+      }
+      return false;
     }
   } catch (err) {
     console.warn('[dra] 读取存储的 key 列表失败，改看已加载的章', err);
