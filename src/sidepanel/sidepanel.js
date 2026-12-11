@@ -102,7 +102,7 @@ const state = {
   bookLoading: new Map(), // bookKey -> 正在读取这本书的记录的 Promise
   judging: new Set(), // 正在判断适不适合逐段分析的 bookKey
   // bookKey -> 错误文字。判断请求出错（接口错误、返回不合法）或记录读不出来时记下：这个侧边栏打开期间这本书按适合处理，
-  // 不再重试。不写存储，下次打开侧边栏会再判断；但按适合处理期间已经分析过的书，下次会按"以前分析过"处理，不再判断。
+  // 不再重试。判断请求出错时记录里另存 retry: true，下次打开侧边栏一定再问模型，不走"以前分析过"的捷径。
   judgeFailed: new Map(),
   rejudge: new Set(), // 设置页点了"重新判断"、还没判断完的 bookKey：判断时不走"以前分析过"的捷径，一定问模型
   judgeTimer: null, // 判断的防抖定时器，全书共用一个；等书籍信息时也用它
@@ -771,8 +771,10 @@ async function maybeJudge() {
     intro: info && info.intro,
     sample: pickSample(segs.map((seg) => ({ paragraphs: seg.paragraphs, pages: seg.diagnostics.pages }))),
   });
-  // 以前分析过的书不发请求，也不显示"正在判断"
-  if (!state.rejudge.has(key) && (await bookHasAnalysis(book))) {
+  // 以前分析过的书不发请求，也不显示"正在判断"。上次判断请求失败过的（retry）不走这一步：
+  // 失败期间按适合处理、已经分析过，不能因此记成"以前分析过"（见 suitability.js 的 normalizeBookRecord）
+  const before = state.books.get(key);
+  if (!state.rejudge.has(key) && !(before && before.retry) && (await bookHasAnalysis(book))) {
     if (needsJudge(key)) {
       await saveBookRecord(key, { judge: { suitable: true, kind: '', reason: '这本书以前分析过', at: Date.now(), source: 'existing' } });
     }
@@ -804,7 +806,12 @@ async function maybeJudge() {
       state.judgeFailed.set(key, text);
       console.warn('[dra] 判断这本书适不适合逐段分析失败，这次打开期间按适合处理', text);
     }
-    if (judge) await saveBookRecord(key, { judge });
+    if (judge) {
+      await saveBookRecord(key, { judge }); // 有了判断结果，retry 自动清掉
+    } else {
+      // 记下这本书上次判断失败了，下次打开时一定再问模型。写存储失败不影响这次按适合处理
+      await saveBookRecord(key, { retry: true }).catch((err) => console.warn('[dra] 记录判断失败时出错', err));
+    }
   } finally {
     state.judging.delete(key);
     state.rejudge.delete(key);

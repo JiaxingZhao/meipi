@@ -146,20 +146,24 @@ export function validateSuitability(value) {
   return { suitable: value.suitable, kind: toText(value.kind, KIND_MAX), reason: toText(value.reason, REASON_MAX) };
 }
 
-// 把存储里读出来的按书记录整理成 { auto, judge }。
+// 把存储里读出来的按书记录整理成 { auto, judge, retry }。
 //   auto：用户在这本书上手动设的自动分析开关，只能是 true、false 或 null（没设过）。
 //   judge：判断结果 { suitable, kind, reason, at, source }，或 null（还没判断过）。
 //     source 只认 'model'（模型判断）和 'existing'（这本书以前分析过，没有发请求），别的当 'model'；
 //     at 是判断的时间戳，不是有限数时为 0。suitable 不是布尔值时整个 judge 当没有。
-// raw 不是对象（没有记录、存坏了）时返回 { auto: null, judge: null }。
+//   retry：上一次判断请求失败了（接口出错或返回不合法），还没有判断结果。只认 true，有 judge 时总是 false。
+//     判断失败期间这本书按适合处理、会被分析，存储里因此有了它的 session；下次打开时如果走"以前分析过"的捷径，
+//     一次网络错误就会让一本小说永远被当成适合。所以 retry 为 true 时不走捷径，一定问模型。
+// raw 不是对象（没有记录、存坏了）时返回 { auto: null, judge: null, retry: false }。
 export function normalizeBookRecord(raw) {
-  const empty = { auto: null, judge: null };
+  const empty = { auto: null, judge: null, retry: false };
   if (!isPlainObject(raw)) return empty;
   const auto = typeof raw.auto === 'boolean' ? raw.auto : null;
   const j = raw.judge;
-  if (!isPlainObject(j) || typeof j.suitable !== 'boolean') return { auto, judge: null };
+  if (!isPlainObject(j) || typeof j.suitable !== 'boolean') return { auto, judge: null, retry: raw.retry === true };
   return {
     auto,
+    retry: false,
     judge: {
       suitable: j.suitable,
       kind: toText(j.kind, KIND_MAX),

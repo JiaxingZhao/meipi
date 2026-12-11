@@ -244,8 +244,8 @@ test('validateSuitability：能接住模型常见的输出写法（经 parseMode
 
 // ---------- normalizeBookRecord ----------
 
-test('normalizeBookRecord：raw 不是对象时是 { auto: null, judge: null }', () => {
-  const empty = { auto: null, judge: null };
+test('normalizeBookRecord：raw 不是对象时是 { auto: null, judge: null, retry: false }', () => {
+  const empty = { auto: null, judge: null, retry: false };
   for (const bad of [undefined, null, 'x', 5, true, [], [{ auto: true }]]) assert.deepEqual(normalizeBookRecord(bad), empty);
   assert.deepEqual(normalizeBookRecord({}), empty);
 });
@@ -258,7 +258,7 @@ test('normalizeBookRecord：auto 只认 true、false，别的当 null', () => {
 
 test('normalizeBookRecord：judge 完整时原样整理，source 只认 model 和 existing，at 不是有限数时为 0', () => {
   const full = { suitable: false, kind: '小说', reason: '以情节为主', at: 1700000000000, source: 'model' };
-  assert.deepEqual(normalizeBookRecord({ auto: null, judge: full }), { auto: null, judge: full });
+  assert.deepEqual(normalizeBookRecord({ auto: null, judge: full }), { auto: null, judge: full, retry: false });
   assert.deepEqual(normalizeBookRecord({ auto: true, judge: { ...full, suitable: true, source: 'existing' } }).judge, { ...full, suitable: true, source: 'existing' });
   for (const source of [undefined, null, 'other', 1, {}, '']) assert.equal(normalizeBookRecord({ judge: { ...full, source } }).judge.source, 'model', String(source));
   for (const at of [undefined, null, '123', NaN, Infinity, -Infinity, {}]) assert.equal(normalizeBookRecord({ judge: { ...full, at } }).judge.at, 0, String(at));
@@ -272,16 +272,27 @@ test('normalizeBookRecord：judge 完整时原样整理，source 只认 model �
 
 test('normalizeBookRecord：judge 的 suitable 不是布尔值，或 judge 不是对象时，整个 judge 为 null，auto 照常保留', () => {
   for (const suitable of [undefined, null, 'true', 1, 0, {}]) {
-    assert.deepEqual(normalizeBookRecord({ auto: true, judge: { suitable, kind: '投资', at: 1, source: 'model' } }), { auto: true, judge: null }, String(suitable));
+    assert.deepEqual(normalizeBookRecord({ auto: true, judge: { suitable, kind: '投资', at: 1, source: 'model' } }), { auto: true, judge: null, retry: false }, String(suitable));
   }
   for (const judge of [undefined, null, 'x', 5, true, [], [{ suitable: true }]]) {
-    assert.deepEqual(normalizeBookRecord({ auto: false, judge }), { auto: false, judge: null });
+    assert.deepEqual(normalizeBookRecord({ auto: false, judge }), { auto: false, judge: null, retry: false });
   }
 });
 
 test('normalizeBookRecord：整理的结果再整理一次不变', () => {
   const once = normalizeBookRecord({ auto: false, judge: { suitable: true, kind: '投资', reason: '好', at: 9, source: 'existing' } });
   assert.deepEqual(normalizeBookRecord(once), once);
+});
+
+test('normalizeBookRecord：retry 只认 true，有判断结果时总是 false', () => {
+  assert.equal(normalizeBookRecord({ retry: true }).retry, true);
+  assert.equal(normalizeBookRecord({ auto: false, retry: true }).retry, true);
+  for (const bad of [undefined, null, 'true', 1, {}, []]) assert.equal(normalizeBookRecord({ retry: bad }).retry, false, String(bad));
+  const judged = normalizeBookRecord({ retry: true, judge: { suitable: false, kind: '小说', reason: '', at: 1, source: 'model' } });
+  assert.equal(judged.retry, false);
+  assert.equal(judged.judge.suitable, false);
+  // 判断失败过的书仍然算还没判断
+  assert.equal(bookAuto(normalizeBookRecord({ retry: true }), true), null);
 });
 
 // ---------- bookAuto ----------
