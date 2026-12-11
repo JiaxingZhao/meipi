@@ -7,6 +7,7 @@ import {
   heldIds,
   pagesOf,
   refillDecision,
+  recheckAfterRun,
 } from '../src/lib/refill.js';
 import { compareChapters, staticPagesByChapter } from '../src/lib/points.js';
 
@@ -351,4 +352,13 @@ test('refillDecision：pendingPageIds 可以是数组；不在 order 里的待�
   const only = refillDecision({ order, visiblePageIds: visible, pendingPageIds: new Set(['ghost']), ratio: 0.5 });
   assert.equal(only.reason, 'idle');
   assert.deepEqual(only.chapters, []);
+});
+
+test('recheckAfterRun：一轮正常结束才再判断，出错结束或没有结果时不判断', () => {
+  assert.equal(recheckAfterRun({ runs: 1, error: null }), true);
+  assert.equal(recheckAfterRun({ runs: 2 }), true);
+  assert.equal(recheckAfterRun({ runs: 1, error: '接口返回 401' }), false);
+  assert.equal(recheckAfterRun(null), false);
+  assert.equal(recheckAfterRun(undefined), false);
+  assert.equal(recheckAfterRun('ok'), false);
 });

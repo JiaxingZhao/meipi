@@ -147,6 +147,14 @@ export function refillDecision({ order, visiblePageIds, pendingPageIds, ratio, f
   return { analyze: false, reason: 'wait', ...numbers };
 }
 
+// 一轮补齐分析结束后要不要再判断一次。summary 是 runAnalyze 的返回值（analyzer.analyzePending 的 { runs, error }，
+// 没有书或没有页数据时是 null）。只有正常结束（有 summary、没有 error）时才再判断：
+// 一轮进行中排上的段落算作已覆盖，这期间新加载的页可能没有排下一轮，不再判断的话要等下一次翻页才会分析。
+// 出错结束时不判断，接口一直报错时不会反复请求。
+export function recheckAfterRun(summary) {
+  return Boolean(summary && typeof summary === 'object' && !summary.error);
+}
+
 // 页 id 所属的章节 id，按出现的先后，去重。
 function chaptersOf(pageIds) {
   const out = [];

@@ -18,7 +18,7 @@ import {
 import { segmentChapter, overlappedPages } from '../lib/segment.js';
 import { sectionTopStatus } from '../lib/sections.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
-import { chapterComparator, orderLoadedPages, heldIds, pagesOf, refillDecision } from '../lib/refill.js';
+import { chapterComparator, orderLoadedPages, heldIds, pagesOf, refillDecision, recheckAfterRun } from '../lib/refill.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
 import {
   PROVIDERS,
@@ -540,7 +540,8 @@ async function evaluateRefill(force) {
   // 有待分析段落的页：候选段落去掉这一轮已经排上的（正在请求或还在排队）和留后的之后，它们所在的页。
   // 已经排上的段落按已覆盖算：不去掉的话，一轮进行中又会判定要分析，analyzer 把它记成 rerun，
   // 这一轮结束后马上再跑一轮只带新加载的几页，产生一个很小的批次。
-  // 一轮结束后不自动重新判断（接口一直报错时会变成死循环），下一次翻页或页数据到来时自然会再判断。
+  // 代价是这一轮进行期间新加载的页不会排下一轮，所以一轮正常结束后再判断一次（见下面的 recheckAfterRun），
+  // 按同样的规则决定要不要补齐；出错结束时不再判断，接口一直报错时不会反复请求。
   const pending = new Set();
   for (const ch of chapters) {
     const session = await analyzer.getSession(ch);
@@ -559,9 +560,13 @@ async function evaluateRefill(force) {
   scheduleRender(); // 调试信息里的"后文余量"要刷新
   if (!d.analyze) return;
   for (const ch of d.chapters) {
-    runAnalyze(ch, false, { holdLastPage: holdFor(ch, compare), visiblePageIds: visible }).catch((err) =>
-      console.error('[dra] 自动分析出错', err),
-    );
+    // 这一章已经有一轮在跑时，runAnalyze 返回的是那一轮（含排队的 rerun）的 Promise，结束后同样再判断一次。
+    // 判断走 scheduleRefill 的防抖，几章同时结束只判断一次。
+    runAnalyze(ch, false, { holdLastPage: holdFor(ch, compare), visiblePageIds: visible })
+      .then((summary) => {
+        if (recheckAfterRun(summary)) scheduleRefill();
+      })
+      .catch((err) => console.error('[dra] 自动分析出错', err));
   }
 }
 
