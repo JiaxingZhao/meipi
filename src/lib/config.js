@@ -99,7 +99,10 @@ export const ANALYZE = {
   maxKnownTerms: 50, // 每批的 user 消息里最多列这么多个已解释过的术语
   sectionMaxChars: 3000, // 一个小节的正文超过这么多字，就在这之后切开，后面算新的一节（重点句按小节选，见 sections.js）
   maxSectionsPerBatch: 4, // 每次请求（批次或单独的小节重点请求）最多列这么多个已结束的小节，多出的留到下一次
-  refillRatio: 0.5, // 当前屏后面已分析的页数降到已加载页数的这个比例及以下时，补齐分析（判断见 src/lib/refill.js）
+  // 补齐分析的目标：从当前屏往后连续分析好的内容少于这么多屏、或者少于这么多字时，补齐（判断见 src/lib/refill.js）。
+  // 字数这一条针对图片多的屏：字少、翻得快，只按屏数算会来不及。
+  leadScreens: 2,
+  leadChars: 1000,
   contextChars: 800, // 每批后面附的后文最多这么多字，只供模型参考，不分析
 };
 

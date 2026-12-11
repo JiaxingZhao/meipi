@@ -467,10 +467,10 @@ async function runAnalyze(chapterId, includeTrailing, opts = {}) {
 // ---------- 补齐式分析 ----------
 // 不再每来一批新页就分析一次：阅读器每翻一屏都会补几页，每批只有一屏左右，批与批的分界太多。
 // 现在页数据、位置、设置变化时都只调用 scheduleRefill，由 evaluateRefill 判断要不要分析：
-// 当前屏后面已分析的页数降到已加载页数的一半时，才把已加载、没分析的段落一次补齐。
+// 从当前屏往后连续分析好的内容少于 2 屏或少于 1000 字时，才把已加载、没分析的段落一次补齐。
 // 判断规则在 refill.js，留后和后文参考的做法在 analyzer.js。
 
-// force 为 true 时只要有待分析的页就分析，不看余量（保存设置、打开自动分析）。
+// force 为 true 时只要有可发的段落就分析，不看余量（保存设置、打开自动分析）。
 // 全书共用一个 500ms 的防抖定时器，防抖期间 force 合并：任何一次传了 true 就是 true。
 function scheduleRefill({ force = false } = {}) {
   if (!canAuto()) return;
@@ -537,32 +537,53 @@ async function evaluateRefill(force) {
   if (!chapters) return;
   const order = orderLoadedPages(new Map(chapters.map((ch) => [ch, [...state.pages.get(ch).keys()]])), compare);
 
-  // 有待分析段落的页：候选段落去掉这一轮已经排上的（正在请求或还在排队）和留后的之后，它们所在的页。
-  // 已经排上的段落按已覆盖算：不去掉的话，一轮进行中又会判定要分析，analyzer 把它记成 rerun，
-  // 这一轮结束后马上再跑一轮只带新加载的几页，产生一个很小的批次。
+  // 没分析的段落按三类收集它们所在的页（名词见 refill.js 开头）：
+  //   free：可以发的候选段落，去掉留后段落；held：留后段落；blocked：半截结尾，现在发不了。
+  // 三类都去掉这一轮已经排上的（正在请求或还在排队）：正在分析的按已覆盖算。不去掉的话，一轮进行中又会判定要分析，
+  // analyzer 把它记成 rerun，这一轮结束后马上再跑一轮只带新加载的几页，产生一个很小的批次。
   // 代价是这一轮进行期间新加载的页不会排下一轮，所以一轮正常结束后再判断一次（见下面的 recheckAfterRun），
   // 按同样的规则决定要不要补齐；出错结束时不再判断，接口一直报错时不会反复请求。
-  const pending = new Set();
+  // 每页的字数取分段结果里的 diagnostics.pages（只数字，图片不算），余量的字数按它累加。
+  const free = new Set();
+  const held = new Set();
+  const blocked = new Set();
+  const pageChars = new Map();
   for (const ch of chapters) {
     const session = await analyzer.getSession(ch);
     const seg = segmentOf(ch);
     if (!seg) continue;
+    for (const pg of seg.diagnostics.pages) pageChars.set(pg.pageId, pg.chars);
     const queued = analyzer.getQueued(ch);
-    const candidates = selectCandidates(session, seg.paragraphs, { includeTrailing: false }).filter((p) => !queued.has(p.id));
-    const held = holdFor(ch, compare) ? heldIds(seg.paragraphs, candidates, visible) : new Set();
-    for (const id of pagesOf(candidates.filter((p) => !held.has(p.id)))) pending.add(id);
+    const open = selectCandidates(session, seg.paragraphs, { includeTrailing: true }).filter((p) => !queued.has(p.id));
+    const send = selectCandidates(session, seg.paragraphs, { includeTrailing: false }).filter((p) => !queued.has(p.id));
+    const sendIds = new Set(send.map((p) => p.id));
+    const heldSet = holdFor(ch, compare) ? heldIds(seg.paragraphs, send, visible) : new Set();
+    for (const id of pagesOf(send.filter((p) => !heldSet.has(p.id)))) free.add(id);
+    for (const id of pagesOf(send.filter((p) => heldSet.has(p.id)))) held.add(id);
+    for (const id of pagesOf(open.filter((p) => !sendIds.has(p.id)))) blocked.add(id);
   }
   // 等待期间换了书（或者关掉了自动分析）就不用判断了。内容脚本每条消息里的 book 都是新对象，所以比较 key，不比较对象
   if (!canAuto() || state.book.key !== book.key) return;
 
-  const d = refillDecision({ order, visiblePageIds: visible, pendingPageIds: pending, ratio: ANALYZE.refillRatio, force });
+  const d = refillDecision({
+    order,
+    visiblePageIds: visible,
+    freePageIds: free,
+    heldPageIds: held,
+    blockedPageIds: blocked,
+    pageChars,
+    targetScreens: ANALYZE.leadScreens,
+    targetChars: ANALYZE.leadChars,
+    force,
+  });
   state.refill = { ...d, at: Date.now() };
   scheduleRender(); // 调试信息里的"后文余量"要刷新
   if (!d.analyze) return;
   for (const ch of d.chapters) {
     // 这一章已经有一轮在跑时，runAnalyze 返回的是那一轮（含排队的 rerun）的 Promise，结束后同样再判断一次。
     // 判断走 scheduleRefill 的防抖，几章同时结束只判断一次。
-    runAnalyze(ch, false, { holdLastPage: holdFor(ch, compare), visiblePageIds: visible })
+    // 留不留后：这一章要留后（holdFor），而且留后之后余量仍然够（d.hold）才留，和判断时算可发段落用的是同一个规则。
+    runAnalyze(ch, false, { holdLastPage: d.hold && holdFor(ch, compare), visiblePageIds: visible })
       .then((summary) => {
         if (recheckAfterRun(summary)) scheduleRefill();
       })
@@ -1126,8 +1147,7 @@ function table(headers, rows, rowClass) {
 // 补齐判断的结果，对应 refill.js 里 refillDecision 的 reason
 const REFILL_REASONS = {
   visible: '当前屏有没分析的段落',
-  low: '余量不足，补齐',
-  'next-screen': '下一屏有没分析的段落',
+  short: '余量不够，补齐',
   force: '手动触发',
   wait: '余量够，等待',
   idle: '没有要分析的',
@@ -1136,8 +1156,12 @@ const REFILL_REASONS = {
 
 function refillText(r) {
   if (!r) return '还没有判断过补齐';
+  // 余量折成屏数，保留一位小数；还不知道阅读位置时 screen 为 0
+  const screens = r.screen > 0 ? Math.round((r.leadPages / r.screen) * 10) / 10 : 0;
   return (
-    `后文余量：当前屏后面已加载 ${r.ahead} 页，已分析 ${r.covered} 页，降到 ${r.threshold} 页时补齐（一屏 ${r.screen} 页）` +
+    `后文余量：当前屏后面已加载 ${r.ahead} 页，从当前屏往后连续分析好 ${r.leadPages} 页（${screens} 屏，${r.leadChars} 字），` +
+    `少于 ${r.targetScreens} 屏或 ${r.targetChars} 字时补齐（一屏 ${r.screen} 页）` +
+    (r.holding ? '；最后一页留作下一批的后文' : '') +
     `。上次判断（${fmtTime(r.at)}）：${REFILL_REASONS[r.reason] || r.reason}`
   );
 }

@@ -150,208 +150,209 @@ test('pagesOf：这些段落的 pageIds 的并集', () => {
 
 // ---------- refillDecision ----------
 
-// 本章 10 页，可见 P3、P4，后面 6 页（P5 到 P10）
+// 本章 10 页，可见 P3、P4，后面 6 页（P5 到 P10），每页 400 字；目标 2 屏且 1000 字
 const P = pages(S1, 1, 10);
 const order = P;
 const visible = [P[2], P[3]];
-const decide = (pending, extra = {}) =>
-  refillDecision({ order, visiblePageIds: visible, pendingPageIds: new Set(pending), ratio: 0.5, ...extra });
+const CHARS = new Map(P.map((id) => [id, 400]));
+const sets = ({ free = [], held = [], blocked = [] } = {}) => ({
+  freePageIds: new Set(free),
+  heldPageIds: new Set(held),
+  blockedPageIds: new Set(blocked),
+});
+const decide = (pagesBy = {}, extra = {}) =>
+  refillDecision({
+    order,
+    visiblePageIds: visible,
+    ...sets(pagesBy),
+    pageChars: CHARS,
+    targetScreens: 2,
+    targetChars: 1000,
+    ...extra,
+  });
+const pick = (d) => ({ analyze: d.analyze, reason: d.reason, hold: d.hold, holding: d.holding, leadPages: d.leadPages, leadChars: d.leadChars });
 
-test('refillDecision：可见页里有待分析的页：马上分析，原因 visible', () => {
-  const d = decide([P[3], P[8]]);
+test('refillDecision：可见页里有可发的段落：马上分析，原因 visible，不管后面的余量多充足', () => {
+  const d = decide({ free: [P[3], P[9]] });
   assert.equal(d.analyze, true);
   assert.equal(d.reason, 'visible');
   assert.deepEqual(d.chapters, [S1]);
   assert.equal(d.ahead, 6);
   assert.equal(d.screen, 2);
-  // 可见页上有待分析的，不管后面的余量多充足
-  assert.equal(decide([P[2]]).reason, 'visible');
+  assert.equal(d.leadPages, 5);
+  assert.equal(decide({ free: [P[2]] }).reason, 'visible');
 });
 
-test('refillDecision：判断的顺序是 idle、visible、force、low、next-screen、wait', () => {
-  // visible 排在 force 和 low 前面
-  assert.equal(decide([P[2], P[5], P[6], P[7]], { force: true }).reason, 'visible');
-  // force 排在 low 前面
-  assert.equal(decide([P[7], P[8], P[9]], { force: true }).reason, 'force');
-  // low 排在 next-screen 前面：P5 待分析（contiguous 为 0），同时已分析的页只有 3 个
-  const d = decide([P[4], P[5], P[6]]);
-  assert.equal(d.covered, 3);
-  assert.equal(d.contiguous, 0);
-  assert.equal(d.reason, 'low');
-  // idle 排在 force 前面
-  assert.equal(decide([], { force: true }).reason, 'idle');
+test('refillDecision：判断的顺序是 idle、visible、force、short、wait', () => {
+  assert.equal(decide({}, { force: true }).reason, 'idle'); // idle 排在 force 前面
+  assert.equal(decide({ free: [P[2], P[5]] }, { force: true }).reason, 'visible'); // visible 排在 force 前面
+  assert.equal(decide({ free: [P[9]] }, { force: true }).reason, 'force'); // 余量够时 force 也触发
+  assert.equal(decide({ free: [P[5]] }).reason, 'short');
+  assert.equal(decide({ free: [P[9]] }).reason, 'wait');
 });
 
-test('refillDecision：ahead 为空（可见页就是已加载的最后几页）：可见页没有待分析时 idle，有时 visible', () => {
-  const tail = [P[8], P[9]];
-  const run = (pending, extra) =>
-    refillDecision({ order, visiblePageIds: tail, pendingPageIds: new Set(pending), ratio: 0.5, ...extra });
-  const idle = run([]);
-  assert.deepEqual(
-    { analyze: idle.analyze, reason: idle.reason, ahead: idle.ahead, covered: idle.covered, contiguous: idle.contiguous, threshold: idle.threshold, screen: idle.screen },
-    { analyze: false, reason: 'idle', ahead: 0, covered: 0, contiguous: 0, threshold: 0, screen: 2 },
-  );
-  assert.deepEqual(idle.chapters, []);
-  assert.equal(run([], { force: true }).analyze, false);
-  // 可见页前面的页有待分析：它们在读者后面，不参与
-  assert.equal(run([P[0], P[5]]).reason, 'idle');
-  const d = run([P[9]]);
-  assert.equal(d.analyze, true);
-  assert.equal(d.reason, 'visible');
-  assert.deepEqual(d.chapters, [S1]);
-});
-
-test('refillDecision：ahead 为 6 页时，已分析 3 页触发（low），已分析 4 页不触发（wait）', () => {
-  // 待分析的页放在 ahead 的末尾，前面 screen 页都已分析，next-screen 不会介入
-  const low = decide([P[7], P[8], P[9]]);
-  assert.deepEqual(
-    { analyze: low.analyze, reason: low.reason, ahead: low.ahead, covered: low.covered, contiguous: low.contiguous, threshold: low.threshold, screen: low.screen },
-    { analyze: true, reason: 'low', ahead: 6, covered: 3, contiguous: 3, threshold: 3, screen: 2 },
-  );
-  assert.deepEqual(low.chapters, [S1]);
-
-  const wait = decide([P[8], P[9]]);
-  assert.deepEqual(
-    { analyze: wait.analyze, reason: wait.reason, ahead: wait.ahead, covered: wait.covered, contiguous: wait.contiguous, threshold: wait.threshold, screen: wait.screen },
-    { analyze: false, reason: 'wait', ahead: 6, covered: 4, contiguous: 4, threshold: 3, screen: 2 },
-  );
-  // 不触发时仍然给出 chapters（调试信息用）
+test('refillDecision：余量是从 ahead 开头起连续分析好的页，要同时够 2 屏（这里 4 页）和 1000 字', () => {
+  // P9 有没分析的段落：余量 P5 到 P8 共 4 页 1600 字，够了，等待；不触发时仍然给出 chapters（调试信息用）
+  const wait = decide({ free: [P[8]] });
+  assert.deepEqual(pick(wait), { analyze: false, reason: 'wait', hold: true, holding: false, leadPages: 4, leadChars: 1600 });
   assert.deepEqual(wait.chapters, [S1]);
+  assert.equal(wait.targetScreens, 2);
+  assert.equal(wait.targetChars, 1000);
+  // P8 有没分析的段落：余量只有 3 页，不够 2 屏，补齐
+  const short = decide({ free: [P[7], P[9]] });
+  assert.deepEqual(pick(short), { analyze: true, reason: 'short', hold: true, holding: false, leadPages: 3, leadChars: 1200 });
+  assert.deepEqual(short.chapters, [S1]);
+  // 只看连续的一段：后面还有很多分析好的页也不算
+  assert.equal(decide({ free: [P[4]] }).leadPages, 0);
+  assert.equal(decide({ free: [P[4]] }).reason, 'short');
 });
 
-test('refillDecision：threshold 是 ahead 页数乘比例向下取整', () => {
-  // ahead 5 页：floor(0.5 * 5) = 2。待分析的页放在末尾
-  const run = (pending) =>
-    refillDecision({ order: P.slice(0, 9), visiblePageIds: visible, pendingPageIds: new Set(pending), ratio: 0.5 });
-  const a = run([P[6], P[7], P[8]]);
-  assert.equal(a.ahead, 5);
-  assert.equal(a.threshold, 2);
-  assert.equal(a.covered, 2);
-  assert.equal(a.reason, 'low');
-  const b = run([P[7], P[8]]);
-  assert.equal(b.covered, 3);
-  assert.equal(b.reason, 'wait');
-  // 比例为 0 时，ahead 里一页都没分析好才算余量不足；这里下一屏有待分析的页，走 next-screen
-  const c = refillDecision({ order, visiblePageIds: visible, pendingPageIds: new Set([P[4], P[9]]), ratio: 0 });
-  assert.equal(c.threshold, 0);
-  assert.equal(c.reason, 'next-screen');
+test('refillDecision：图片多的页字少，屏数够了字数不够也要补齐', () => {
+  const chars = new Map(CHARS);
+  for (const id of [P[4], P[5], P[6], P[7]]) chars.set(id, 50); // P5 到 P8 几乎只有图片
+  const d = decide({ free: [P[8]] }, { pageChars: chars });
+  assert.deepEqual(pick(d), { analyze: true, reason: 'short', hold: true, holding: false, leadPages: 4, leadChars: 200 });
+  // 字数表里没有的页按 0 字算；pageChars 也可以是普通对象
+  const sparse = decide({ free: [P[9]] }, { pageChars: { [P[4]]: 600 } });
+  assert.equal(sparse.leadChars, 600);
+  assert.equal(sparse.reason, 'short');
+  const enough = decide({ free: [P[9]] }, { pageChars: { [P[4]]: 600, [P[5]]: 600 } });
+  assert.equal(enough.leadChars, 1200);
+  assert.equal(enough.reason, 'wait');
 });
 
-test('refillDecision：紧挨着的下一屏里有待分析的页（比如上次失败的段落）：next-screen', () => {
-  // 只有 P5 待分析：已分析的页有 5 个，不低；但下一屏的第一页没分析
-  const d = decide([P[4]]);
-  assert.equal(d.analyze, true);
-  assert.equal(d.reason, 'next-screen');
-  assert.equal(d.covered, 5);
-  assert.equal(d.contiguous, 0);
-  assert.deepEqual(d.chapters, [S1]);
-  // 下一屏的第二页没分析：contiguous 为 1，小于一屏 2 页，也触发
-  assert.equal(decide([P[5]]).reason, 'next-screen');
-  // 下一屏整屏（P5、P6）都已分析：contiguous 等于 screen，不触发
-  const e = decide([P[6]]);
-  assert.equal(e.contiguous, 2);
-  assert.equal(e.analyze, false);
-  assert.equal(e.reason, 'wait');
-});
-
-test('refillDecision：一屏有几页（screen）看可见页里在 order 里的数量，至少 1', () => {
-  // 一屏 1 页：可见 P3，ahead 是 P4 到 P10 共 7 页。P5 待分析，P4 已分析，contiguous 为 1，够一屏
-  const one = refillDecision({ order, visiblePageIds: [P[2]], pendingPageIds: new Set([P[4]]), ratio: 0.5 });
+test('refillDecision：一屏有几页看可见页里在 order 里的数量，2 屏的页数跟着变', () => {
+  // 一屏 1 页：目标 2 页。可见 P3，ahead P4 到 P10。P6 没分析：余量 P4、P5 共 2 页 800 字，字数不够
+  const one = decide({ free: [P[5]] }, { visiblePageIds: [P[2]] });
   assert.equal(one.screen, 1);
   assert.equal(one.ahead, 7);
-  assert.equal(one.contiguous, 1);
-  assert.equal(one.reason, 'wait');
+  assert.equal(one.leadPages, 2);
+  assert.equal(one.reason, 'short');
+  const wide = decide({ free: [P[5]] }, { visiblePageIds: [P[2]], pageChars: new Map(P.map((id) => [id, 600])) });
+  assert.equal(wide.reason, 'wait');
   // 不在 order 里的可见页不算
-  const ghost = refillDecision({ order, visiblePageIds: [P[2], 'ghost'], pendingPageIds: new Set([P[4]]), ratio: 0.5 });
-  assert.equal(ghost.screen, 1);
-  assert.equal(ghost.reason, 'wait');
-  // 一屏 2 页：可见 P3、P4，ahead 是 P5 到 P10。P6 待分析，contiguous 为 1，不够一屏
-  const two = refillDecision({ order, visiblePageIds: [P[2], P[3]], pendingPageIds: new Set([P[5]]), ratio: 0.5 });
-  assert.equal(two.screen, 2);
-  assert.equal(two.contiguous, 1);
-  assert.equal(two.reason, 'next-screen');
+  assert.equal(decide({ free: [P[5]] }, { visiblePageIds: [P[2], 'ghost'] }).screen, 1);
+  // 一屏 3 页：目标 6 页，后面只加载了 5 页，永远不够，有可发的就补
+  const three = decide({ free: [P[9]] }, { visiblePageIds: [P[2], P[3], P[4]] });
+  assert.equal(three.screen, 3);
+  assert.equal(three.ahead, 5);
+  assert.equal(three.leadPages, 4);
+  assert.equal(three.reason, 'short');
 });
 
-test('refillDecision：上一章（排在可见页之前）的待分析页不触发，也不进 chapters', () => {
+test('refillDecision：余量不够但没有可发的段落（只剩半截结尾）：idle，不分析，避免一轮接一轮地空跑', () => {
+  const d = decide({ blocked: [P[4]] });
+  assert.deepEqual(pick(d), { analyze: false, reason: 'idle', hold: true, holding: false, leadPages: 0, leadChars: 0 });
+  assert.deepEqual(d.chapters, []);
+  assert.equal(decide({ blocked: [P[4]] }, { force: true }).analyze, false);
+  // 半截结尾挡住余量，后面有可发的：补齐，只发可发的那一章
+  const next = decide({ blocked: [P[4]], free: [P[9]] });
+  assert.equal(next.reason, 'short');
+  assert.deepEqual(next.chapters, [S1]);
+  // 可见页上只有半截结尾：不算 visible
+  assert.equal(decide({ blocked: [P[3]] }).reason, 'idle');
+});
+
+test('refillDecision：当前屏后面只加载了 1 页、正好是留后的那一页：这一次不留，马上分析', () => {
+  const o = P.slice(0, 5); // 已加载 P1 到 P5，可见 P3、P4，ahead 只有 P5
+  const d = decide({ held: [P[4]] }, { order: o });
+  assert.deepEqual(pick(d), { analyze: true, reason: 'short', hold: false, holding: false, leadPages: 0, leadChars: 0 });
+  assert.deepEqual(d.chapters, [S1]);
+  assert.equal(d.ahead, 1);
+  // 最后一页上还有半截结尾：留后的段落照样不留，半截结尾等后面加载
+  const withTail = decide({ held: [P[4]], blocked: [P[4]] }, { order: o });
+  assert.equal(withTail.analyze, true);
+  assert.equal(withTail.hold, false);
+});
+
+test('refillDecision：阅读器加载得多、留后之后余量仍然够时照常留后', () => {
+  // P10 留后，P7 可发：发完 P7 之后余量是 P5 到 P9 共 5 页 2000 字，够，留后；现在的余量只有 2 页，补齐
+  const d = decide({ free: [P[6]], held: [P[9]] });
+  assert.deepEqual(pick(d), { analyze: true, reason: 'short', hold: true, holding: true, leadPages: 2, leadChars: 800 });
+  assert.deepEqual(d.chapters, [S1]);
+  // 留后段落跨两页（P9、P10）：发完 P6 之后余量 P5 到 P8 共 4 页，仍然够
+  assert.equal(decide({ free: [P[5]], held: [P[8], P[9]] }).hold, true);
+  // 只剩留后的页没分析，余量已经够：没有可发的，idle
+  const calm = decide({ held: [P[9]] });
+  assert.deepEqual(pick(calm), { analyze: false, reason: 'idle', hold: true, holding: true, leadPages: 5, leadChars: 2000 });
+  // 留后的页离得近（P7）：留下之后余量只有 2 页，不留，连同它一起分析
+  const near = decide({ held: [P[6]] });
+  assert.equal(near.hold, false);
+  assert.equal(near.holding, false);
+  assert.equal(near.reason, 'short');
+  assert.deepEqual(near.chapters, [S1]);
+});
+
+test('refillDecision：上一章（排在可见页之前）的页不参与，也不进 chapters', () => {
   const o = [...pages(S1, 1, 3), ...pages(S2, 1, 5)];
   const vis = [page(S2, 1), page(S2, 2)];
-  const run = (pending, extra) =>
-    refillDecision({ order: o, visiblePageIds: vis, pendingPageIds: new Set(pending), ratio: 0.5, ...extra });
-  // 只有上一章的页待分析：没有可发的，force 也不触发
-  const idle = run([page(S1, 1), page(S1, 3)], { force: true });
+  const run = (by, extra) => decide(by, { order: o, visiblePageIds: vis, pageChars: new Map(o.map((id) => [id, 400])), ...extra });
+  const idle = run({ free: [page(S1, 1), page(S1, 3)] }, { force: true });
   assert.equal(idle.analyze, false);
   assert.equal(idle.reason, 'idle');
   assert.deepEqual(idle.chapters, []);
-  // 上一章和本章后面都有待分析的页：chapters 里只有本章。ahead 3 页，已分析 1 页，threshold 1
-  const d = run([page(S1, 2), page(S2, 5), page(S2, 4)]);
+  // 上一章和本章后面都有没分析的页：chapters 里只有本章。余量 S2 的第 3、4 页，不够 2 屏
+  const d = run({ free: [page(S1, 2), page(S2, 5)] });
   assert.equal(d.ahead, 3);
-  assert.equal(d.covered, 1);
-  assert.equal(d.reason, 'low');
+  assert.equal(d.leadPages, 2);
+  assert.equal(d.reason, 'short');
   assert.deepEqual(d.chapters, [S2]);
 });
 
-test('refillDecision：下一章的页算进 ahead，待分析时进 chapters，按书序', () => {
+test('refillDecision：下一章的页算进 ahead 和余量，有可发的进 chapters，按书序', () => {
   const o = [...pages(S1, 1, 4), ...pages(S2, 1, 2)];
   const vis = [page(S1, 3), page(S1, 4)];
-  const run = (pending, extra) =>
-    refillDecision({ order: o, visiblePageIds: vis, pendingPageIds: new Set(pending), ratio: 0.5, ...extra });
-  // ahead 是下一章的两页，一页没分析：已分析 1 页不超过 threshold 1，触发
-  const d = run([page(S2, 1)]);
+  const run = (by) => decide(by, { order: o, visiblePageIds: vis, pageChars: new Map(o.map((id) => [id, 400])) });
+  const d = run({ free: [page(S2, 1)] });
   assert.equal(d.ahead, 2);
-  assert.equal(d.covered, 1);
-  assert.equal(d.threshold, 1);
-  assert.equal(d.reason, 'low');
+  assert.equal(d.leadPages, 0);
+  assert.equal(d.reason, 'short');
   assert.deepEqual(d.chapters, [S2]);
-  // 可见页和下一章都有待分析的页：两章都在，本章在前
-  const both = run([page(S2, 2), page(S1, 4)]);
+  const both = run({ free: [page(S2, 2), page(S1, 4)] });
   assert.equal(both.reason, 'visible');
   assert.deepEqual(both.chapters, [S1, S2]);
 });
 
-test('refillDecision：force：余量够时也触发，原因 force；没有待分析的页时 force 也不触发', () => {
-  const pending = [P[9]]; // 只有最后一页待分析，已分析 5 页、连续 5 页
-  const calm = decide(pending);
-  assert.equal(calm.analyze, false);
-  assert.equal(calm.reason, 'wait');
-  const forced = decide(pending, { force: true });
-  assert.equal(forced.analyze, true);
-  assert.equal(forced.reason, 'force');
-  assert.deepEqual(forced.chapters, [S1]);
-  // 没有待分析的页：可见页上也没有
-  const idle = decide([], { force: true });
-  assert.equal(idle.analyze, false);
-  assert.equal(idle.reason, 'idle');
-  assert.deepEqual(idle.chapters, []);
-});
-
-test('refillDecision：位置未知（可见页为空，或一页都不在 order 里）：退回旧做法，有待分析的页就分析，数字都是 0', () => {
+test('refillDecision：位置未知（可见页为空，或一页都不在 order 里）：留后照常，有可发的就分析，数字都是 0', () => {
   const o = [...pages(S1, 1, 2), ...pages(S2, 1, 2)];
   for (const vis of [[], null, undefined, ['ghost'], [page(S1, 99)]]) {
-    const d = refillDecision({
-      order: o,
-      visiblePageIds: vis,
-      pendingPageIds: new Set([page(S2, 2), page(S1, 1), page(S2, 1)]),
-      ratio: 0.5,
-    });
+    const d = decide({ free: [page(S2, 2), page(S1, 1), page(S2, 1)], held: [page(S2, 2)] }, { order: o, visiblePageIds: vis });
     assert.equal(d.analyze, true);
     assert.equal(d.reason, 'no-position');
+    assert.equal(d.hold, true);
+    assert.equal(d.holding, true);
     assert.deepEqual(d.chapters, [S1, S2]); // 按 order 的先后，去重
-    assert.deepEqual([d.ahead, d.covered, d.contiguous, d.threshold, d.screen], [0, 0, 0, 0, 0]);
+    assert.deepEqual([d.ahead, d.leadPages, d.leadChars, d.screen], [0, 0, 0, 0]);
   }
-  const none = refillDecision({ order: o, visiblePageIds: [], pendingPageIds: new Set(), ratio: 0.5, force: true });
-  assert.equal(none.analyze, false);
-  assert.equal(none.reason, 'no-position');
-  assert.deepEqual(none.chapters, []);
+  // 只有留后的页、或者可发的页不在 order 里：不分析
+  for (const by of [{ held: [page(S1, 2)] }, { free: ['ghost'] }, {}]) {
+    const none = decide(by, { order: o, visiblePageIds: [], force: true });
+    assert.equal(none.analyze, false);
+    assert.equal(none.reason, 'no-position');
+    assert.deepEqual(none.chapters, []);
+  }
 });
 
-test('refillDecision：pendingPageIds 可以是数组；不在 order 里的待分析页不影响判断', () => {
-  const d = refillDecision({ order, visiblePageIds: visible, pendingPageIds: [P[7], P[8], P[9], 'ghost'], ratio: 0.5 });
-  assert.equal(d.reason, 'low');
-  assert.equal(d.covered, 3);
+test('refillDecision：页集合可以是数组；不在 order 里的页不影响判断；目标不是正数时按 0', () => {
+  const d = refillDecision({
+    order,
+    visiblePageIds: visible,
+    freePageIds: [P[5], 'ghost'],
+    heldPageIds: null,
+    blockedPageIds: undefined,
+    pageChars: CHARS,
+    targetScreens: 2,
+    targetChars: 1000,
+  });
+  assert.equal(d.reason, 'short');
+  assert.equal(d.leadPages, 1);
   assert.deepEqual(d.chapters, [S1]);
-  const only = refillDecision({ order, visiblePageIds: visible, pendingPageIds: new Set(['ghost']), ratio: 0.5 });
-  assert.equal(only.reason, 'idle');
-  assert.deepEqual(only.chapters, []);
+  assert.equal(decide({ free: ['ghost'] }).reason, 'idle');
+  // 目标为 0：余量总是够
+  const zero = decide({ free: [P[4]] }, { targetScreens: 'x', targetChars: -5 });
+  assert.equal(zero.targetScreens, 0);
+  assert.equal(zero.targetChars, 0);
+  assert.equal(zero.reason, 'wait');
 });
 
 test('recheckAfterRun：一轮正常结束才再判断，出错结束或没有结果时不判断', () => {
