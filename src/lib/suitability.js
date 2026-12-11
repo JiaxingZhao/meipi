@@ -5,6 +5,8 @@
 // 小说、漫画这类价值在阅读过程本身的书，或者词典、菜谱这类拿来查的书，不需要。
 // 所以第一次打开一本书时判断一次，结果按书存下来，以后不再判断。拿不准时按适合处理，效果不会比以前差。
 
+import { BOOK_INFO_LIMITS } from './config.js';
+
 // 判断请求的 system 提示词，固定不变，不拼任何变量。
 // 要求输出 json：通义千问等服务商的 JSON 模式要求提示词里出现小写的 json 这个词。
 export const SUITABILITY_PROMPT = [
@@ -28,7 +30,7 @@ function truncate(text, max) {
 
 // 字符串字段：不是字符串的当空串，去掉首尾空白，最多取 max 个字符。
 function toText(value, max) {
-  return typeof value === 'string' ? truncate(value.trim(), max) : '';
+  return typeof value === 'string' ? truncate(value.trim(), max).trim() : '';
 }
 
 function isPlainObject(value) {
@@ -37,6 +39,16 @@ function isPlainObject(value) {
 
 function finiteOrZero(value) {
   return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+// 整理内容脚本转来的书籍信息 { title, author, category, intro }。内容来自页面，侧边栏要再校验一遍：
+// 只留这四个字段，不是字符串的当空串，去掉首尾空白，按 BOOK_INFO_LIMITS 截断；
+// 不是普通对象、或四项都是空串时返回 null（没有信息）。
+export function normalizeBookInfo(raw) {
+  if (!isPlainObject(raw)) return null;
+  const info = {};
+  for (const name of Object.keys(BOOK_INFO_LIMITS)) info[name] = toText(raw[name], BOOK_INFO_LIMITS[name]);
+  return info.title || info.author || info.category || info.intro ? info : null;
 }
 
 // 去掉书名后面的站点后缀。阅读页的 document.title 形如"以交易为生II：卖出的艺术（珍藏版） - 得到APP"。

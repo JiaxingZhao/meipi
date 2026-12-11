@@ -14,12 +14,25 @@ import {
   POINTS_SCOPES,
   POINTS_SCOPE_IDS,
   seenKey,
+  sessionKey,
+  bookStateKey,
 } from '../lib/config.js';
 import { segmentChapter, overlappedPages } from '../lib/segment.js';
 import { sectionTopStatus } from '../lib/sections.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chapterComparator, orderLoadedPages, heldIds, pagesOf, refillDecision, recheckAfterRun } from '../lib/refill.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
+import { parseModelJson } from '../lib/validate.js';
+import {
+  SUITABILITY_PROMPT,
+  cleanTitle,
+  pickSample,
+  buildSuitabilityMessage,
+  validateSuitability,
+  normalizeBookRecord,
+  normalizeBookInfo,
+  bookAuto,
+} from '../lib/suitability.js';
 import {
   PROVIDERS,
   PROVIDER_IDS,
@@ -60,6 +73,9 @@ const MS = globalThis.DraMarkSelect;
 const TOP_NAME = '重点'; // 3 级的重点句在图例里的名字（和 src/content/legend.js 的 LEGEND_ITEMS 里的一致）
 
 const ANALYZE_DEBOUNCE_MS = 500;
+const JUDGE_DEBOUNCE_MS = 500; // 判断一本书适不适合逐段分析的防抖
+const BOOK_INFO_WAIT_MS = 3000; // 书籍信息可能比页数据晚到，第一次判断前最多等这么久，等不到就只用书名和正文
+const JUDGE_MAX_TOKENS = 300; // 判断请求的输出上限，只输出一小段 json
 const RENDER_DEBOUNCE_MS = 60;
 const SEEN_SAVE_DEBOUNCE_MS = 1000; // 看过的段落写回存储的去抖
 const SEEN_MARK_DEBOUNCE_MS = 150; // 页数据到达后补记看过的段落的去抖（页数据是一页一条消息，不能每条都重新分段）
@@ -76,6 +92,20 @@ const state = {
   // 阅读器的全书页码表（内容脚本从阅读器里读到的），整理过：{ count, byChapter }，byChapter 是 Map(章节 id -> 这一章的项)。
   // 没有读到时是 null，这时要点和段落不显示页码。换书时清空。
   staticPages: null,
+  // 当前这本书的书籍信息（内容脚本从阅读器里读到的书名、作者、得到的分类、简介），整理过：{ title, author, category, intro }。
+  // 没有读到时是 null。换书时清空。
+  bookInfo: null,
+  bookSince: 0, // 当前这本书第一次出现的时间（applyBook 换书时记下），判断前用它决定还要不要等书籍信息
+  // 按书记录：bookKey -> { auto, judge }（整理方式见 suitability.js 的 normalizeBookRecord）。
+  // 还没从存储读出来的书没有这个键。换书不清，一本书只读一次。
+  books: new Map(),
+  bookLoading: new Map(), // bookKey -> 正在读取这本书的记录的 Promise
+  judging: new Set(), // 正在判断适不适合逐段分析的 bookKey
+  // bookKey -> 错误文字。判断请求出错（接口错误、返回不合法）或记录读不出来时记下：这个侧边栏打开期间这本书按适合处理，
+  // 不再重试。不写存储，下次打开侧边栏会再判断；但按适合处理期间已经分析过的书，下次会按"以前分析过"处理，不再判断。
+  judgeFailed: new Map(),
+  rejudge: new Set(), // 设置页点了"重新判断"、还没判断完的 bookKey：判断时不走"以前分析过"的捷径，一定问模型
+  judgeTimer: null, // 判断的防抖定时器，全书共用一个；等书籍信息时也用它
   lastChapter: null, // 最近一次上报页所属的章节
   settings: normalizeSettings(null, DEFAULT_SETTINGS),
   analyzers: new Map(), // bookKey -> analyzer
@@ -207,6 +237,59 @@ async function saveSettings(patch) {
   await storage.set(SETTINGS_KEY, state.settings);
 }
 
+// ---------- 按书的记录 ----------
+// 每本书一份 { auto, judge }：auto 是用户在这本书上手动设的自动分析开关（null 表示没设过），
+// judge 是第一次打开时判断适不适合逐段分析的结果。"自动分析"复选框和"仍然分析"按钮改的都是 auto，只影响这一本书。
+
+// 把一本书的记录从存储读进 state.books，每本书只读一次，返回 Promise。读完后重新判断、补齐和渲染。
+// 存储读不出来时按"没有记录"处理，同时记进 judgeFailed：这个侧边栏打开期间这本书按适合处理，不发判断请求，
+// 免得判断的结果盖掉读不出来的旧记录。
+function loadBookRecord(key) {
+  if (state.books.has(key)) return Promise.resolve(state.books.get(key));
+  let loading = state.bookLoading.get(key);
+  if (!loading) {
+    loading = storage
+      .get(bookStateKey(key))
+      .then((raw) => normalizeBookRecord(raw))
+      .catch((err) => {
+        console.error('[dra] 读取这本书的记录失败', err);
+        state.judgeFailed.set(key, `读取这本书的记录失败：${String(err && err.message ? err.message : err)}`);
+        return normalizeBookRecord(null);
+      })
+      .then((record) => {
+        state.bookLoading.delete(key);
+        if (!state.books.has(key)) state.books.set(key, record);
+        scheduleJudge();
+        scheduleRefill();
+        scheduleRender();
+        return state.books.get(key);
+      });
+    state.bookLoading.set(key, loading);
+  }
+  return loading;
+}
+
+// 改一本书的记录：合并 patch 之后马上更新内存（调用方紧接着的 scheduleRefill 要看到新的值），再写存储。
+// 记录还没读出来时先等读完，免得盖掉存储里已有的。
+async function saveBookRecord(key, patch) {
+  if (!state.books.has(key)) await loadBookRecord(key);
+  const next = normalizeBookRecord({ ...state.books.get(key), ...patch });
+  state.books.set(key, next);
+  scheduleRender();
+  await storage.set(bookStateKey(key), next);
+}
+
+// 当前这本书现在要不要自动分析：true、false，null 表示还不知道（记录没读出来，或者还没判断）。
+// 判断出错的书（judgeFailed）按适合处理，所以没有判断结果时返回 true。全局设置、手动设置、判断结果的优先级见 bookAuto。
+function bookAutoState() {
+  const book = state.book;
+  if (!book) return null;
+  const record = state.books.get(book.key);
+  if (!record) return null;
+  const auto = bookAuto(record, state.settings.autoAnalyze);
+  return auto === null && state.judgeFailed.has(book.key) ? true : auto;
+}
+
 // ---------- 页数据与分段 ----------
 
 function resetBookData() {
@@ -215,6 +298,7 @@ function resetBookData() {
   state.segCache = new Map();
   state.position = { chapterId: null, visiblePageIds: [] };
   state.staticPages = null;
+  state.bookInfo = null;
   state.lastChapter = null;
   state.errors = new Map();
   state.loadingSessions = new Set();
@@ -225,10 +309,20 @@ function resetBookData() {
 }
 
 // 内容脚本上报的 book 与当前不同（翻到别的书）时，丢弃旧书的页数据。
+// 这本书的按书记录第一次见到时从存储读出来（loadBookRecord）。
 function applyBook(book) {
   if (!book || !book.key) return;
-  if (!state.book || state.book.key !== book.key) resetBookData();
+  if (!state.book || state.book.key !== book.key) {
+    resetBookData();
+    state.bookSince = Date.now();
+  }
   state.book = book;
+  loadBookRecord(book.key);
+}
+
+// 记下内容脚本转来的书籍信息。内容来自页面，先整理（只留四个字符串字段，按上限截断），都是空的就当没有。
+function setBookInfo(raw) {
+  state.bookInfo = normalizeBookInfo(raw);
 }
 
 // 记下内容脚本转来的阅读器页码表。内容来自页面，先整理（丢掉不合法的项），整理后一项都不剩就当没有表。
@@ -446,8 +540,10 @@ function seenPointsOf(session, seg, entry) {
 
 // ---------- 调度 ----------
 
+// 自动分析要同时满足：有书、填了 API key、这本书现在要自动分析（全局设置、手动设置、判断结果都已经算在 bookAutoState 里）。
+// 手动的"立即分析""生成本章清单"不看这个。
 function canAuto() {
-  return Boolean(state.book && state.settings.autoAnalyze && hasKey());
+  return Boolean(state.book && hasKey() && bookAutoState() === true);
 }
 
 // opts：补齐式分析传 { holdLastPage, visiblePageIds }，原样交给 analyzer.analyzePending。
@@ -591,6 +687,132 @@ async function evaluateRefill(force) {
   }
 }
 
+// ---------- 第一次打开一本书时判断适不适合逐段分析 ----------
+// 小说、漫画、工具书这类书不需要逐段分析。第一次打开一本书（没有手动设过自动分析，也没有判断过）时判断一次，
+// 结果按书存下来，以后不再判断。判断为不适合的书不自动分析，侧边栏顶部提示，可以点"仍然分析"；
+// 手动的"立即分析""生成本章清单"不受影响。已经分析过的书直接按适合处理，不发请求。
+// 判断出错或返回不合法时，这个侧边栏打开期间按适合处理（拿不准时按适合，效果不会比以前差）。
+// 提示词、校验和优先级见 suitability.js。
+
+// 页数据、书籍信息、按书记录读出来、设置变化之后都调用它，由防抖定时器统一进 maybeJudge。
+function scheduleJudge() {
+  clearTimeout(state.judgeTimer);
+  state.judgeTimer = setTimeout(() => {
+    state.judgeTimer = null;
+    maybeJudge().catch((err) => console.error('[dra] 判断这本书出错', err));
+  }, JUDGE_DEBOUNCE_MS);
+}
+
+// 这本书以前有没有分析过：存储里有没有以这本书开头的 session。chrome.storage.local.getKeys 较新的 Chrome 才有，
+// 没有时退回看已加载的章里有没有带结果的 session（只看得到已加载的章）。
+async function bookHasAnalysis(book) {
+  const chapters = [...state.pages.keys()]; // 等待期间可能换书，先记下这本书已加载的章
+  try {
+    if (typeof chrome.storage.local.getKeys === 'function') {
+      const prefix = sessionKey(book.key, '');
+      return (await chrome.storage.local.getKeys()).some((k) => k.startsWith(prefix));
+    }
+  } catch (err) {
+    console.warn('[dra] 读取存储的 key 列表失败，改看已加载的章', err);
+  }
+  const analyzer = analyzerFor(book);
+  for (const ch of chapters) {
+    const session = await analyzer.getSession(ch);
+    if (Object.keys(session.results).length > 0) return true;
+  }
+  return false;
+}
+
+// 这本书的记录已经读出来、而且还没有结果（没手动设过、没判断过、全局设置也开着）。
+function needsJudge(key) {
+  const record = state.books.get(key);
+  return Boolean(record) && bookAuto(record, state.settings.autoAnalyze) === null;
+}
+
+// 按顺序检查，不满足就返回，等下一次有变化（页数据、书籍信息、记录、设置）再进来：
+//   1. 有书、填了 API key、记录读出来了而且还需要判断，这本书不在判断中，也没有判断失败过。
+//   2. 至少有一章能分段，没有正文就没有可判断的。
+//   3. 没有书籍信息时，等到离这本书第一次出现满 BOOK_INFO_WAIT_MS：书籍信息可能比页数据晚到，等不到就只用书名和正文。
+//   4. 这本书以前分析过：记为适合，不发请求。点了"重新判断"的书不走这一步，一定问模型。
+//   5. 发判断请求。
+// 判断期间换了书，结果也存到被判断的那本书的记录里。
+async function maybeJudge() {
+  const book = state.book;
+  if (!book || !book.key || !hasKey()) return;
+  const key = book.key;
+  if (!needsJudge(key) || state.judging.has(key) || state.judgeFailed.has(key)) return;
+
+  const compare = chapterComparator(state.staticPages ? state.staticPages.byChapter : null);
+  const segs = [];
+  for (const ch of [...state.pages.keys()].sort(compare)) {
+    const seg = segmentOf(ch);
+    if (seg && seg.paragraphs.length > 0) segs.push(seg);
+  }
+  if (segs.length === 0) return;
+
+  const info = state.bookInfo;
+  if (!info) {
+    const left = BOOK_INFO_WAIT_MS - (Date.now() - state.bookSince);
+    if (left > 0) {
+      clearTimeout(state.judgeTimer);
+      state.judgeTimer = setTimeout(() => {
+        state.judgeTimer = null;
+        scheduleJudge();
+      }, left);
+      return;
+    }
+  }
+
+  // 下面有异步等待，请求用的内容先在这里取好：等待期间可能换书，页数据和书籍信息就不是这本书的了
+  const content = buildSuitabilityMessage({
+    title: cleanTitle((info && info.title) || book.title),
+    author: info && info.author,
+    category: info && info.category,
+    intro: info && info.intro,
+    sample: pickSample(segs.map((seg) => ({ paragraphs: seg.paragraphs, pages: seg.diagnostics.pages }))),
+  });
+  // 以前分析过的书不发请求，也不显示"正在判断"
+  if (!state.rejudge.has(key) && (await bookHasAnalysis(book))) {
+    if (needsJudge(key)) {
+      await saveBookRecord(key, { judge: { suitable: true, kind: '', reason: '这本书以前分析过', at: Date.now(), source: 'existing' } });
+    }
+    scheduleRefill();
+    return;
+  }
+  // 上面有异步等待，这里要重新看一遍：期间用户可能手动设过，也可能已经有另一次进来发了请求
+  if (!needsJudge(key) || state.judging.has(key)) return;
+
+  state.judging.add(key);
+  scheduleRender();
+  try {
+    let judge = null;
+    try {
+      const resp = await client({
+        messages: [
+          { role: 'system', content: SUITABILITY_PROMPT },
+          { role: 'user', content },
+        ],
+        maxTokens: JUDGE_MAX_TOKENS,
+      });
+      const parsed = parseModelJson(resp.content);
+      if (!parsed.ok) throw new Error(`返回的内容无法解析（${parsed.error}）`);
+      const v = validateSuitability(parsed.value);
+      if (!v) throw new Error('返回的内容里没有合法的 suitable 字段');
+      judge = { ...v, at: Date.now(), source: 'model' };
+    } catch (err) {
+      const text = String(err && err.message ? err.message : err);
+      state.judgeFailed.set(key, text);
+      console.warn('[dra] 判断这本书适不适合逐段分析失败，这次打开期间按适合处理', text);
+    }
+    if (judge) await saveBookRecord(key, { judge });
+  } finally {
+    state.judging.delete(key);
+    state.rejudge.delete(key);
+    scheduleRefill();
+    scheduleRender();
+  }
+}
+
 function setPosition(pos) {
   const prev = currentChapter();
   const prevVisible = state.position.visiblePageIds;
@@ -632,11 +854,14 @@ async function requestSnapshot() {
     applyBook(snap.book);
     // 快照里没有页码表时保留已有的：内容脚本收到表之后就会发消息过来，快照的回复可能比那条消息早，不能拿旧的覆盖新的
     if (snap.staticPages != null) setStaticPages(snap.staticPages);
+    // 书籍信息同理：快照里没有时保留已有的
+    if (snap.bookInfo != null) setBookInfo(snap.bookInfo);
     // 先设位置再合并页：setPosition 比较的是"上一次所在章节"，合并页会改写 lastChapter
     if (snap.position && snap.position.chapterId) setPosition(snap.position);
     mergePages(snap.pages);
     markSeenSoon(); // setPosition 时页数据还没合并进来，这里补记一次
     scheduleRefill();
+    scheduleJudge();
   } catch (err) {
     // 拿不到快照：标签页换成了别的站点，或内容脚本没有加载。丢掉旧页面的数据，免得界面上还显示上一本书。
     state.book = null;
@@ -670,6 +895,7 @@ function onRuntimeMessage(msg, sender) {
     // 位置消息可能比页数据先到：新到的页属于可见页所在的章时，补记一次看过的段落
     if (chaptersOfPages(state.position.visiblePageIds).some((ch) => touched.has(ch))) markSeenSoon();
     scheduleRefill();
+    scheduleJudge();
     scheduleRender();
   } else if (msg.type === MSG.POSITION) {
     applyBook(msg.book);
@@ -679,6 +905,11 @@ function onRuntimeMessage(msg, sender) {
   } else if (msg.type === MSG.STATIC_PAGES) {
     applyBook(msg.book); // 先对书：换了书会清掉旧书的页码表，再记新书的
     setStaticPages(msg.pages);
+    scheduleRender();
+  } else if (msg.type === MSG.BOOK_INFO) {
+    applyBook(msg.book); // 先对书：换了书会清掉旧书的书籍信息，再记新书的
+    setBookInfo(msg.info);
+    scheduleJudge();
     scheduleRender();
   }
 }
@@ -751,6 +982,7 @@ function renderHeader(ch) {
   $('status').textContent = `已加载 ${pageCount} 页 · 已分析 ${analyzed} 段 · 待分析 ${pending} 段 · ${running ? '分析中' : '空闲'}`;
   renderProgress(analyzed, pending, running);
   renderSectionTop(ch, seg, session, analyzer);
+  renderBookJudge();
 
   const notes = [];
   if (state.contentOk === false && state.hint) notes.push(state.hint);
@@ -766,7 +998,9 @@ function renderHeader(ch) {
   $('btn-analyze').disabled = !canRun;
   $('btn-checklist').disabled = !canRun;
   $('btn-checklist').textContent = state.ui.checklistBusy ? '生成中…' : '生成本章清单';
-  $('chk-auto').checked = Boolean(state.settings.autoAnalyze);
+  // "自动分析"改的是当前这本书。记录还没读出来时先禁用：这时改了，读出来的旧值会盖掉它
+  $('chk-auto').checked = bookAutoState() === true;
+  $('chk-auto').disabled = !state.book || !state.books.has(state.book.key);
   $('chk-highlight').checked = Boolean(state.settings.highlight);
   $('chk-legend').checked = state.settings.legend !== false;
 }
@@ -825,6 +1059,27 @@ function renderSectionTop(ch, seg, session, analyzer) {
   }
   el.hidden = !st;
   el.textContent = st ? sectionTopText(st) : '';
+}
+
+// 判断提示：正在判断，或者判断为不适合逐段分析（带"仍然分析"按钮，用户手动设过之后不再显示）；其他情况隐藏。
+// 文字和按钮是 init 里建好的固定节点，这里只改文字和显示，不重建：render 很频繁，重建按钮会让正在点的一次点击落空。
+// 文字里有模型给的类型和理由，只用 textContent。
+function renderBookJudge() {
+  const book = state.book;
+  const record = book ? state.books.get(book.key) : null;
+  let text = '';
+  let button = false;
+  if (book && state.judging.has(book.key)) {
+    text = '正在判断这本书适不适合逐段分析…';
+  } else if (record && record.auto === null && record.judge && record.judge.suitable === false) {
+    const { kind, reason } = record.judge;
+    const head = kind ? `判断为${kind}，不适合逐段分析` : '判断为不适合逐段分析的书';
+    text = reason ? `${head}：${reason}` : head;
+    button = true;
+  }
+  $('book-judge').hidden = !text;
+  judgeTextEl.textContent = text;
+  judgeButtonEl.hidden = !button;
 }
 
 function renderTabs() {
@@ -1166,6 +1421,40 @@ function refillText(r) {
   );
 }
 
+// 调试信息里的"书籍信息"：内容脚本从阅读器里读到的作者、得到的分类、简介字数。读不到时多半是阅读器改版了。
+function bookInfoText() {
+  const info = state.bookInfo;
+  if (!info) return '书籍信息：没有读到阅读器的书籍信息';
+  return `书籍信息：作者 ${info.author || '-'}，得到的分类 ${info.category || '-'}，简介 ${Array.from(info.intro).length} 字`;
+}
+
+// 调试信息里的"书籍判断"：判断结果、来源、时间，没有结果时说明是什么状态，最后写自动分析现在按什么来。
+function judgeText() {
+  const book = state.book;
+  if (!book) return '书籍判断：没有书';
+  const record = state.books.get(book.key);
+  let status;
+  if (!record) {
+    status = '这本书的记录还没读出来';
+  } else if (state.judging.has(book.key)) {
+    status = '正在判断';
+  } else if (record.judge) {
+    const j = record.judge;
+    const detail = [j.kind, j.reason].filter(Boolean).join('：');
+    const source = j.source === 'existing' ? '以前分析过' : '模型判断';
+    status = `${j.suitable ? '适合' : '不适合'}${detail ? `（${detail}）` : ''}，来源：${source}，时间：${j.at ? fmtTime(j.at) : '-'}`;
+  } else if (state.judgeFailed.has(book.key)) {
+    status = `判断失败（${state.judgeFailed.get(book.key)}），这次打开侧边栏期间按适合处理`;
+  } else {
+    status = '还没判断';
+  }
+  let basis = '按判断';
+  if (record && record.auto === true) basis = '手动打开';
+  else if (record && record.auto === false) basis = '手动关闭';
+  else if (state.settings.autoAnalyze !== true) basis = '全局设置关闭';
+  return `书籍判断：${status}。自动分析现在按：${basis}`;
+}
+
 function debugView(ch) {
   const out = [];
   const book = state.book;
@@ -1190,6 +1479,20 @@ function debugView(ch) {
     }),
   );
   out.push(h('div', { class: 'msg', text: refillText(state.refill) }));
+  out.push(h('div', { class: 'msg', text: bookInfoText() }));
+  out.push(h('div', { class: 'msg', text: judgeText() }));
+  out.push(
+    h(
+      'div',
+      { class: 'btn-row' },
+      h('button', {
+        type: 'button',
+        text: '重新判断',
+        disabled: !book || state.judging.has(book.key),
+        onclick: () => onRejudge().catch((e) => console.error('[dra]', e)),
+      }),
+    ),
+  );
 
   const seg = ch ? segmentOf(ch) : null;
   const session = viewSession(ch);
@@ -1337,6 +1640,8 @@ function refreshDebug() {
 }
 
 let debugBoxEl = null; // 设置页里装调试内容的容器（id 为 debug-box），settingsView 每次重画时更新
+let judgeTextEl = null; // 顶部判断提示里的文字和"仍然分析"按钮（id 为 book-judge 的容器里），init 里建好，之后只改文字和显示
+let judgeButtonEl = null;
 
 function field(label, input, note) {
   return h('div', { class: 'field' }, h('label', { text: label }), input, note ? h('div', { class: 'note', text: note }) : null);
@@ -1449,6 +1754,7 @@ function settingsView() {
       showMsg('已保存', false);
       scheduleRender();
       scheduleRefill({ force: true });
+      scheduleJudge(); // 新书可能是因为没有 API key 才没判断
     },
   });
   const testBtn = h('button', {
@@ -1548,6 +1854,45 @@ async function onClear() {
   scheduleRender();
 }
 
+// "仍然分析"：判断为不适合的书，用户决定还是要自动分析。和勾上"自动分析"一样，只影响这一本书。
+async function onForceAnalyze() {
+  const book = state.book;
+  if (!book) return;
+  try {
+    await saveBookRecord(book.key, { auto: true });
+  } finally {
+    scheduleRefill({ force: true });
+    scheduleRender();
+  }
+}
+
+// "自动分析"复选框：改的是当前这本书的记录，不再改全局设置。
+async function onToggleAuto(checked) {
+  const book = state.book;
+  if (!book) return;
+  try {
+    await saveBookRecord(book.key, { auto: checked });
+  } finally {
+    if (checked) scheduleRefill({ force: true });
+    scheduleRender();
+  }
+}
+
+// 设置页里的"重新判断"：清掉这本书的判断和手动设置，重新问一次模型（不走"以前分析过"的捷径）。
+// 和调试信息里别的按钮一样，只刷新调试信息那一块（refreshDebug 随渲染刷新），不重画整个设置页。
+async function onRejudge() {
+  const book = state.book;
+  if (!book) return;
+  state.judgeFailed.delete(book.key);
+  state.rejudge.add(book.key);
+  try {
+    await saveBookRecord(book.key, { auto: null, judge: null });
+  } finally {
+    scheduleJudge();
+    scheduleRender();
+  }
+}
+
 async function onAnalyze() {
   const ch = currentChapter();
   if (!ch) return;
@@ -1589,13 +1934,17 @@ async function onChecklist() {
 // ---------- 初始化 ----------
 
 function init() {
+  // 判断提示里的文字和按钮：建一次，之后只改文字和显示（见 renderBookJudge）
+  judgeTextEl = h('span', { class: 'book-judge-text' });
+  judgeButtonEl = h('button', {
+    type: 'button',
+    text: '仍然分析',
+    onclick: () => onForceAnalyze().catch((e) => console.error('[dra]', e)),
+  });
+  $('book-judge').replaceChildren(judgeTextEl, judgeButtonEl);
   $('btn-analyze').addEventListener('click', () => onAnalyze().catch((e) => console.error('[dra]', e)));
   $('btn-checklist').addEventListener('click', () => onChecklist().catch((e) => console.error('[dra]', e)));
-  $('chk-auto').addEventListener('change', async (e) => {
-    await saveSettings({ autoAnalyze: e.target.checked });
-    if (e.target.checked) scheduleRefill({ force: true });
-    scheduleRender();
-  });
+  $('chk-auto').addEventListener('change', (e) => onToggleAuto(e.target.checked).catch((err) => console.error('[dra]', err)));
   $('chk-highlight').addEventListener('change', async (e) => {
     await saveSettings({ highlight: e.target.checked });
     scheduleRender();
@@ -1627,6 +1976,7 @@ function init() {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[SETTINGS_KEY]) return;
     state.settings = normalizeSettings(changes[SETTINGS_KEY].newValue, DEFAULT_SETTINGS);
+    scheduleJudge();
     scheduleRender();
   });
 

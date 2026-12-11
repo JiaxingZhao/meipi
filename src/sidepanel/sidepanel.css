@@ -142,6 +142,26 @@ input[type='number'] {
   color: #5f6368;
 }
 
+/* 第一次打开一本书时判断的结果：正在判断，或者判断为不适合逐段分析（带"仍然分析"按钮） */
+.book-judge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: #f1f3f4;
+  color: #3c4043;
+  font-size: 12px;
+}
+.book-judge-text {
+  flex: 1;
+}
+.book-judge button {
+  flex: none;
+  padding: 1px 8px;
+  font-size: 12px;
+}
 .notice {
   margin: 4px 0;
   padding: 4px 8px;

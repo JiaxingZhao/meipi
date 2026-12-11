@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SUITABILITY_PROMPT,
+  normalizeBookInfo,
   cleanTitle,
   pickSample,
   buildSuitabilityMessage,
@@ -10,6 +11,7 @@ import {
   bookAuto,
 } from '../src/lib/suitability.js';
 import { parseModelJson } from '../src/lib/validate.js';
+import { BOOK_INFO_LIMITS, bookStateKey, sessionKey, STORAGE_PREFIX } from '../src/lib/config.js';
 
 // ---------- 提示词 ----------
 
@@ -40,6 +42,39 @@ test('提示词：示例输出能被校验接受，三个字段都在', () => {
   const v = validateSuitability(parsed.value);
   assert.equal(v.suitable, true);
   assert.ok(v.kind.length > 0 && v.reason.length > 0);
+});
+
+// ---------- 按书记录的存储 key ----------
+
+test('bookStateKey：以存储前缀开头，后面是 book:书 key，和 session 的前缀不冲突', () => {
+  assert.equal(bookStateKey('abc123'), 'dra:v1:book:abc123');
+  assert.ok(bookStateKey('abc').startsWith(STORAGE_PREFIX));
+  // 侧边栏判断"以前分析过"时按 sessionKey(书 key, '') 的前缀找 session，按书记录的 key 不能落在这个前缀下
+  assert.ok(!bookStateKey('abc').startsWith(sessionKey('abc', '')));
+  assert.ok(sessionKey('abc', 'Section1.xhtml').startsWith(sessionKey('abc', '')));
+});
+
+// ---------- normalizeBookInfo ----------
+
+test('normalizeBookInfo：只留四个字符串字段，去掉首尾空白，别的字段丢掉', () => {
+  const info = normalizeBookInfo({ title: ' 黑天鹅 ', author: '塔勒布', category: '心理学', intro: '简介', authorInfo: '作者介绍', secret: 'x' });
+  assert.deepEqual(info, { title: '黑天鹅', author: '塔勒布', category: '心理学', intro: '简介' });
+  assert.deepEqual(Object.keys(info), ['title', 'author', 'category', 'intro']);
+});
+
+test('normalizeBookInfo：不是字符串的字段当空串，四项都空或者不是普通对象时返回 null', () => {
+  assert.deepEqual(normalizeBookInfo({ title: 5, author: '塔勒布', category: null, intro: {} }), { title: '', author: '塔勒布', category: '', intro: '' });
+  for (const bad of [null, undefined, 'x', 5, [], [{ title: 'x' }], {}, { title: ' ', author: '', category: 1, intro: [] }]) {
+    assert.equal(normalizeBookInfo(bad), null, JSON.stringify(bad));
+  }
+});
+
+test('normalizeBookInfo：按 BOOK_INFO_LIMITS 截断各个字段，按字符数不拆代理对', () => {
+  const info = normalizeBookInfo({ title: 't'.repeat(300), author: 'a'.repeat(300), category: 'c'.repeat(300), intro: 'i'.repeat(900) });
+  assert.deepEqual({ title: info.title.length, author: info.author.length, category: info.category.length, intro: info.intro.length }, BOOK_INFO_LIMITS);
+  assert.equal(normalizeBookInfo({ intro: '😀'.repeat(600) }).intro, '😀'.repeat(BOOK_INFO_LIMITS.intro));
+  // 刚好在上限上不截
+  assert.equal(normalizeBookInfo({ category: 'c'.repeat(BOOK_INFO_LIMITS.category) }).category.length, BOOK_INFO_LIMITS.category);
 });
 
 // ---------- cleanTitle ----------

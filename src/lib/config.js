@@ -38,6 +38,13 @@ export function seenKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}seen:${bookKey}:${chapterId}`;
 }
 
+// 一本书的按书记录，值是 { auto, judge }（整理方式见 src/lib/suitability.js 的 normalizeBookRecord）：
+// auto 是用户在这本书上手动设的自动分析开关（true、false，没设过是 null），judge 是第一次打开这本书时判断
+// 适不适合逐段分析的结果（还没判断过是 null）。是书的属性，不是分析结果，所以"清除本章缓存"不清它。
+export function bookStateKey(bookKey) {
+  return `${STORAGE_PREFIX}book:${bookKey}`;
+}
+
 export function sessionKey(bookKey, chapterId) {
   return `${STORAGE_PREFIX}session:${bookKey}:${chapterId}`;
 }
@@ -196,6 +203,9 @@ export const DEFAULT_SETTINGS = {
   // 设置里已经保存过 temperature 的不变。
   temperature: 0,
   maxBatchChars: 4000,
+  // 新书还没有手动设置时的默认值：关掉的话，新书不自动分析，也不发判断请求。
+  // 侧边栏上的"自动分析"复选框现在改的是当前这本书（见 bookStateKey），不再改它，所以界面上没有地方改它，
+  // 只有旧版本存下来的设置里可能是 false。
   autoAnalyze: true,
   highlight: true,
   lineScheme: 'red', // 划线配色方案，取值见 src/content/line-style.js 的 SCHEME_IDS
