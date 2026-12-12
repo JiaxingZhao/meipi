@@ -2,6 +2,7 @@
   "name": "meipi",
   "version": "0.21.0",
   "private": true,
+  "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "description": "眉批：适用于得到电子书网页版的阅读辅助 Chrome 插件（非官方），无依赖、无构建步骤。",
   "scripts": {
