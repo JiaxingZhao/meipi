@@ -14,5 +14,5 @@ test('manifest.json、package.json 和 README 标题的版本号一致', () => {
   assert.equal(pkg, manifest);
   const [major, minor] = manifest.split('.');
   const title = read('README.md').split('\n')[0];
-  assert.equal(title, `# 得到读书助手 v${major}.${minor}`);
+  assert.equal(title, `# 眉批 v${major}.${minor}`);
 });

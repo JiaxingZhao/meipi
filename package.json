@@ -1,9 +1,9 @@
 {
-  "name": "dedao-reading-assistant",
+  "name": "meipi",
   "version": "0.21.0",
   "private": true,
   "type": "module",
-  "description": "得到读书助手：Chrome MV3 插件，无依赖、无构建步骤。",
+  "description": "眉批：适用于得到电子书网页版的阅读辅助 Chrome 插件（非官方），无依赖、无构建步骤。",
   "scripts": {
     "test": "node --test \"test/**/*.test.js\""
   }
