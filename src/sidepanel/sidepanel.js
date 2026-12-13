@@ -132,6 +132,9 @@ const state = {
     scopeOverride: null, // 手动生成清单后临时切到"本章"，不改设置里记住的范围；点范围按钮时清掉
     exportMsg: '',
     exportErr: false,
+    clearArmed: false, // "清除本章缓存"点过一次、正在等第二次确认
+    clearMsg: '', // 清除之后显示的结果，只在清除的那一章显示（clearMsgChapter）
+    clearMsgChapter: null,
   },
 };
 
@@ -1104,12 +1107,13 @@ function renderTabs() {
 }
 
 // force 为 false 时不重画设置页，免得用户正在输入的内容被冲掉；
-// 但设置页里的调试信息展开着时，仍然只刷新它自己那一块（refreshDebug）。
+// 但设置页里的"缓存"一节和展开着的调试信息，仍然只刷新它们自己那一块（refreshCache、refreshDebug）。
 function renderPanel(force) {
   const panel = $('panel');
   const tab = state.ui.tab;
   if (tab === 'settings' && !force) {
     refreshDebug();
+    refreshCache();
     return;
   }
   const scrollTop = panel.scrollTop;
@@ -1566,7 +1570,6 @@ function debugView(ch) {
         disabled: state.tab.id == null || !state.contentOk,
         onclick: onExport,
       }),
-      h('button', { type: 'button', text: state.ui.clearArmed ? '再点一次确认清除' : '清除本章缓存', disabled: !ch, onclick: onClear }),
     ),
   );
   if (state.ui.exportMsg) out.push(h('div', { class: 'msg' + (state.ui.exportErr ? ' err' : ''), text: state.ui.exportMsg }));
@@ -1643,7 +1646,7 @@ function debugView(ch) {
 
 // 设置页里的调试信息：只刷新 debug-box 里的内容，不重画整个设置页，没保存的输入不会被冲掉。
 // 调试信息收起、设置页没有显示时什么都不做（收起时不构建调试内容）。刷新前后保持面板的滚动位置。
-// 调试里的按钮（导出样本、清除本章缓存）和每次渲染都走这里，不调用 renderPanel(true)。
+// 调试里的按钮（导出样本）和每次渲染都走这里，不调用 renderPanel(true)。
 function refreshDebug() {
   // debug-box 是设置页重画时才创建的节点，不在 sidepanel.html 里，所以不用 $() 按 id 取，用最近一次创建时记下的引用
   const box = debugBoxEl;
@@ -1655,8 +1658,28 @@ function refreshDebug() {
 }
 
 let debugBoxEl = null; // 设置页里装调试内容的容器（id 为 debug-box），settingsView 每次重画时更新
+let cacheEls = null; // 设置页里"缓存"一节的按钮和结果文字，settingsView 每次重画时更新
 let judgeTextEl = null; // 顶部判断提示里的文字和"仍然分析"按钮（id 为 book-judge 的容器里），init 里建好，之后只改文字和显示
 let judgeButtonEl = null;
+
+// 设置页里"缓存"一节：按钮的文字和禁用状态、清除结果，随当前章和确认状态变。
+// 按钮和结果文字是 settingsView 建好的固定节点，这里只改文字和显示，不重建：render 很频繁，
+// 重建按钮会让正在点的一次点击落空（和顶部的判断提示一样）。
+function fillCache(els) {
+  const ch = currentChapter();
+  els.btn.textContent = state.ui.clearArmed ? '再点一次确认清除' : '清除本章缓存';
+  els.btn.disabled = !ch;
+  const shown = Boolean(state.ui.clearMsg) && state.ui.clearMsgChapter === ch;
+  els.msg.hidden = !shown;
+  els.msg.textContent = shown ? state.ui.clearMsg : '';
+}
+
+// 设置页没有显示时什么都不做。和 refreshDebug 一样，不重画设置页，没保存的输入不会被冲掉。
+function refreshCache() {
+  const els = cacheEls;
+  if (!els || !els.btn.isConnected || state.ui.tab !== 'settings') return;
+  fillCache(els);
+}
 
 function field(label, input, note) {
   return h('div', { class: 'field' }, h('label', { text: label }), input, note ? h('div', { class: 'note', text: note }) : null);
@@ -1785,6 +1808,13 @@ function settingsView() {
     },
   });
 
+  // 缓存：清除当前这一章的分析缓存，点两次确认。按钮是固定节点，由 refreshCache 随渲染更新文字和禁用状态
+  cacheEls = {
+    btn: h('button', { type: 'button', onclick: () => onClear().catch((e) => console.error('[dra]', e)) }),
+    msg: h('div', { class: 'msg', hidden: true }),
+  };
+  fillCache(cacheEls);
+
   // 调试信息：默认收起，展开状态记在 state.ui.debugOpen。内容放在 debug-box 里，由 refreshDebug 随渲染刷新；
   // 收起时清空，不构建调试内容。
   const debugBox = h('div', { id: 'debug-box' });
@@ -1824,13 +1854,17 @@ function settingsView() {
     field('每批字数上限', inputs.maxBatchChars),
     h('div', { class: 'btn-row' }, saveBtn, testBtn),
     msg,
+    h('h3', { text: '缓存' }),
+    h('div', { class: 'btn-row' }, cacheEls.btn),
+    h('div', { class: 'note', text: '清除当前这一章的分析结果和对话历史，之后会重新分析。' }),
+    cacheEls.msg,
     debugFold,
   ];
 }
 
 // ---------- 按钮 ----------
 
-// 导出样本和清除本章缓存两个按钮在设置页的调试信息里。它们只刷新调试信息那一块（refreshDebug），
+// 导出样本在设置页的调试信息里，清除本章缓存在设置页的"缓存"一节。它们只刷新各自那一块（refreshDebug、refreshCache），
 // 不调用 renderPanel(true)，否则会重画整个设置页，冲掉没保存的输入。
 async function onExport() {
   state.ui.exportErr = false;
@@ -1854,11 +1888,12 @@ async function onClear() {
   // 侧边栏里不一定支持 confirm 弹窗，改成点两次确认：第一次只改按钮文字，5 秒内再点才清除。
   if (!state.ui.clearArmed) {
     state.ui.clearArmed = true;
-    refreshDebug();
+    state.ui.clearMsg = '';
+    refreshCache();
     setTimeout(() => {
       if (!state.ui.clearArmed) return;
       state.ui.clearArmed = false;
-      refreshDebug();
+      refreshCache();
     }, 5000);
     return;
   }
@@ -1866,6 +1901,9 @@ async function onClear() {
   await analyzer.clearChapter(ch);
   state.errors.delete(ch);
   state.ui.checklistError = '';
+  state.ui.clearMsg = '已清除本章缓存';
+  state.ui.clearMsgChapter = ch;
+  refreshCache();
   scheduleRender();
 }
 
