@@ -70,6 +70,66 @@ test('createTraceLog：clear 清空记录，丢弃计数和起始时间重置；
   }
 });
 
+test('createTraceLog：连续相同的操作合并成一条，记次数和最后一次的时间', () => {
+  const now = clock(T0);
+  const log = createTraceLog({ now });
+  log.add('action', { name: '拿不到快照', detail: '切换标签页；不是得到页' });
+  now.set(T0 + 1000);
+  log.add('action', { name: '拿不到快照', detail: '切换标签页；不是得到页' });
+  now.set(T0 + 3000);
+  const e = log.add('action', { name: '拿不到快照', detail: '切换标签页；不是得到页' });
+  assert.deepEqual(e, { at: T0, type: 'action', name: '拿不到快照', detail: '切换标签页；不是得到页', repeat: 3, lastAt: T0 + 3000 });
+  assert.deepEqual(log.list(), [e]);
+  assert.equal(log.dropped(), 0);
+});
+
+test('createTraceLog：错误也合并；字段不同、类型不同、隔着别的事件都不合并', () => {
+  const log = createTraceLog();
+  log.add('error', { chapterId: 'c1', text: '超时' });
+  log.add('error', { chapterId: 'c1', text: '超时' });
+  log.add('error', { chapterId: 'c2', text: '超时' }); // 章不同
+  log.add('action', { name: '拿不到快照', detail: 'a' });
+  log.add('action', { name: '拿不到快照', detail: 'b' }); // detail 不同
+  log.add('action', { name: '拿不到快照' }); // 少一个字段
+  log.add('action', { name: '拿不到快照', detail: 'b' }); // 和上上条相同，但隔着一条
+  assert.deepEqual(
+    log.list().map((x) => [x.type, x.chapterId || x.detail || '-', x.repeat || 1]),
+    [['error', 'c1', 2], ['error', 'c2', 1], ['action', 'a', 1], ['action', 'b', 1], ['action', '-', 1], ['action', 'b', 1]],
+  );
+});
+
+test('createTraceLog：翻页、页加载这类事件字段相同也不合并；调用方传的 repeat、lastAt 不算数', () => {
+  const log = createTraceLog();
+  log.add('pages', { chapterId: 'c', count: 2 });
+  log.add('pages', { chapterId: 'c', count: 2 });
+  log.add('x');
+  log.add('x');
+  assert.equal(log.list().length, 4);
+
+  const l2 = createTraceLog();
+  const first = l2.add('action', { name: 'n', repeat: 5, lastAt: 1 });
+  assert.equal(first.repeat, undefined);
+  assert.equal(first.lastAt, undefined);
+  assert.equal(l2.add('action', { name: 'n', repeat: 9 }).repeat, 2);
+});
+
+test('createTraceLog：合并时换成新对象，之前 list() 拿到的记录不变；合并不占上限', () => {
+  const log = createTraceLog({ max: 2 });
+  log.add('action', { name: 'a' });
+  const before = log.list();
+  log.add('action', { name: 'a' });
+  assert.equal(before[0].repeat, undefined);
+  assert.equal(log.list()[0].repeat, 2);
+  for (let i = 0; i < 10; i++) log.add('action', { name: 'a' });
+  assert.equal(log.list().length, 1);
+  assert.equal(log.list()[0].repeat, 12);
+  assert.equal(log.dropped(), 0);
+  log.add('action', { name: 'b' });
+  log.add('action', { name: 'c' }); // 第三条才挤掉最旧的那条合并记录
+  assert.deepEqual(log.list().map((x) => x.name), ['b', 'c']);
+  assert.equal(log.dropped(), 1);
+});
+
 // ---------- visibleProgress ----------
 
 // 5 个段落：标题、三个正文、一个半截结尾。页：A 上有 h 和 p1，B 上有 p2 和 p3，C 上有 p4。
@@ -249,6 +309,19 @@ test('formatTrace：header、统计、时间线的结构；每行是 时间、�
   assert.deepEqual(lines(formatTrace({ header: ['h'], entries: [], now: at(1) })).slice(-2), ['时间线（从早到晚）：', '（没有记录）']);
   // 什么都不传也不报错
   assert.ok(formatTrace().includes('时间线（从早到晚）：'));
+});
+
+test('formatTrace：合并过的事件写连续几次和最后一次的时间，下一条的间隔从最后一次算起', () => {
+  const entries = [
+    { at: at(0), type: 'action', name: '拿不到快照', detail: '切换标签页', repeat: 4, lastAt: at(30) },
+    { at: at(32.5), type: 'action', name: '读到书', detail: '书 key k' },
+    { at: at(40), type: 'action', name: '高亮', detail: '开', repeat: 1, lastAt: at(40) }, // 只有一次时不写
+  ];
+  assert.deepEqual(lines(formatTrace({ entries, now: at(50) })).slice(-3), [
+    '09:30:05.123  +0.0s  [操作] 拿不到快照：切换标签页（连续 4 次，最后一次 09:30:35.123）',
+    '09:30:37.623  +2.5s  [操作] 读到书：书 key k',
+    '09:30:45.123  +7.5s  [操作] 高亮：开',
+  ]);
 });
 
 test('formatTrace：统计句，和 flipStats 的结果对得上', () => {
