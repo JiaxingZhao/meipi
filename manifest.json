@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "眉批",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "适用于得到电子书网页版的阅读辅助（非官方）：边读边划出重点，整理要点和术语，读得顺、省时间。",
   "permissions": ["sidePanel", "storage", "unlimitedStorage", "idle"],
   "host_permissions": ["https://*.dedao.cn/*", "https://api.deepseek.com/*", "https://open.bigmodel.cn/*", "https://dashscope.aliyuncs.com/*", "https://*.cn-beijing.maas.aliyuncs.com/*"],
