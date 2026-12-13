@@ -127,8 +127,29 @@ test('要点清单消息是固定字符串，写明最多 8 条、不收练习�
   assert.ok(a.includes('{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}'));
 });
 
-test('PROMPT_VERSION 是 12（版本 12：分号不再算句末，长句先在分号处切）', () => {
-  assert.equal(PROMPT_VERSION, 12);
+test('PROMPT_VERSION 是 13（版本 13：并列条目要一起判断划线）', () => {
+  assert.equal(PROMPT_VERSION, 13);
+});
+
+test('SYSTEM_PROMPT 说明并列的一组条目要一起判断划线：每条点明内容的那句要么都划要么都不划，放进同一类，分批时照前面的划法', () => {
+  const lines = SYSTEM_PROMPT.split('\n');
+  const rule = lines.find((l) => l.includes('并列的一组条目'));
+  assert.ok(rule, '找得到并列条目的划线规则');
+  for (const word of [
+    '列表的各项、几个步骤，或者"第一……第二……第三……"这样逐条讲的内容',
+    '要一起判断划线',
+    '每一条里点明这一条讲什么的那句，要么都划，要么都不划，一起划时放进同一类',
+    '这组条目里有的在前面批次已经发过时，后面的条目照前面的划法划',
+  ]) {
+    assert.ok(rule.includes(word), word);
+  }
+  // 规则在 key 说明里：排在"宁少勿多"那行之后，"另外输出"之前，这样它是对"一段通常一两句"的补充
+  const iRule = lines.indexOf(rule);
+  assert.ok(lines.findIndex((l) => l.includes('宁少勿多')) < iRule);
+  assert.ok(iRule < lines.findIndex((l) => l.startsWith('另外输出')));
+  assert.ok(lines.findIndex((l) => l.startsWith('- key：')) < iRule);
+  // skippable 那条"一组条目要一起判断"仍在，并列条目的划线规则是另加的一行
+  assert.ok(SYSTEM_PROMPT.includes('连在一起的一组条目（列表的各项、几个步骤）要一起判断，skippable 保持一致'));
 });
 
 test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须单独读得懂，半句要么同一句一起划要么都不划；sectionTop 的重点句也一样', () => {
