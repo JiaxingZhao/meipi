@@ -1880,3 +1880,102 @@ validate.js 本来就接受缺 reason、key、summary、skippable 的写法（�
 
 1. `feat(units): 切句时不在成对的括号里切开，提示词版本改为 11`（18be22f）：`units.js`、`config.js` 的注释、`prompt.js` 的版本号、`units.test.js`、`analyzer.test.js`、`prompt.test.js`。切句改动和版本号在同一笔里，回滚时一起回滚。
 2. `docs: 补充 v0.22 括号里不切句，版本号改为 0.22.0`：`manifest.json`、`package.json`、`docs/development.md`、`docs/plan.md`。
+
+## 30. v0.23：一键复制调试日志，清除缓存挪到设置页
+
+### 30.1 背景
+
+用户反映"体感上翻页之后才请求 AI，然后页面才变化"。现有的调试信息内容很多，但看不出时间先后，没法判断。这一版不修这个问题本身，先做一个工具：侧边栏记下按时间排的事件日志，一键复制成纯文本，用户粘贴给 AI，由 AI 判断"是不是翻页之后才请求"。
+
+另外把"清除本章缓存"从调试信息挪到设置页正文，不用展开调试信息就能用。
+
+提示词没动，`PROMPT_VERSION` 不变，打开过的章节不会重新分析。
+
+### 30.2 日志记什么
+
+日志是侧边栏里的一个环形缓冲（`src/lib/trace.js` 的 `createTraceLog`）：最近 300 条，超过时丢掉最旧的并记下丢了几条，只放在内存里，不写存储。侧边栏打开期间一直记，不管调试信息有没有展开。
+
+每条是 `{ at, type, ...字段 }`，类型和字段：
+
+- flip（翻页）：可见页集合变了、而且不为空时记。seq（翻页编号）、first（打开侧边栏或换书之后的第一个位置，不是读者翻页）、chapters、pageIds、known（算得出来吗）、reason（算不出来的原因：pages 页数据还没到，session 这一章的分析记录还没载入）、ready（可见页上的正文都分析好了吗）、paragraphs、pending、queued、blocked、previousReady（上一次翻页的内容翻页时没分析好、也没等到分析好，为 false）。
+- ready（就绪）：翻页时没分析好，之后某次检查发现可见页上没有待分析的段落了。seq、ms（距翻页的毫秒数）、chapters。
+- pages（页加载）：收到页消息或合并快照里的页之后，每章一条。chapterId、count（这次到了几页）、added（其中原来没有的）、removed（重新分页时删掉的旧页数）、pageIds、source（message 或 snapshot）。`mergePages` 改成返回 `{ touched, details }`，两处调用同步改了。
+- refill（补齐判断）：`evaluateRefill` 每次算出判断之后记。analyze、reason、reasonText、force、chapters、screen、ahead、leadPages、leadChars、targetScreens、targetChars、hold、holding，加上没分析的页分三类的数量 free、held、blocked 和 blocked 的页 id。连续两次内容完全一样时不重复记。可见页所在的章还没有页数据而提前返回时，记 `{ skipped: 'no-pages' }`，同样去重。
+- round-start、round-end、request-start、request-end：来自 analyzer 的 `onTrace`（见 30.3）。侧边栏给 request-start 另加 visiblePageCount：这次请求涉及的页里有几页是现在的可见页，直接回答"是不是翻到之后才请求"。
+- judge（书籍判断）：phase 为 request（发判断请求）、done（带 suitable 和 kind，不记模型给的理由）、fail（带错误文字）、existing（走"以前分析过"的捷径，不发请求），done 和 fail 带耗时。
+- action（操作）：立即分析、生成本章清单、清除本章缓存、仍然分析、勾选或取消自动分析、高亮、图例、重新判断、保存设置、换书（第一次读到书记"读到书"）、拿不到快照。保存设置只写改动了哪些字段，API key 只写"API key 有改动"。
+- error（错误）：`runAnalyze` 拿到 `summary.error`，以及生成清单失败。
+
+### 30.3 analyzer 的 onTrace
+
+`createAnalyzer` 新增可选依赖 `onTrace`，一律包在 try/catch 里，回调抛错只在控制台警告，不影响分析。不传时行为和以前一样。
+
+- round-start：`runOnce` 选好候选、算完留后之后。chapterId、candidates（这一轮要发的段落数）、held（留后的段落数）、includeTrailing、holdLastPage、supplement（补充轮的段落数）、batches（这一轮计划的批数，两组加起来）。为了报批数，两组的批次改成先全部算好再依次发送，分批规则没变。
+- round-end：`runOnce` 结束时，正常、出错、会话被清除后提前返回都有，字段 chapterId、error。
+- request-start：批次、单独的小节重点请求、清单请求每次调用 `callModel` 之前。kind、chapterId、paragraphIds（标题不算）、pageIds（这些段落 pageIds 的并集，按出现顺序去重）、chars、contextChars、supplement、sections。输出被截断拆成两半时每一半各发一次；内容为空时 `callModel` 里的重试算同一次请求。
+- request-end：每次写批次日志（`pushLog`）时。kind、chapterId、ms、paragraphs、chars、contextChars、usage、ok、error、sections、tops，加上 results（这次请求实际写进结果的段落数，失败是 0）。results 只给事件用，不写进存储里的批次日志。请求发出后会话被清除、结果被丢弃时没有批次日志，另补一条 ok 为 false 的 request-end，免得时间线上的请求一直没有结束。
+
+### 30.4 就绪怎么判断
+
+"可见页上的段落分析好了没有"由 `visibleProgress` 算（纯函数），输入这一章的段落、`selectCandidates` 在 `includeTrailing` 为 true 和 false 时各一份结果、`analyzer.getQueued` 和可见页：
+
+- paragraphs：可见页上的正文段落数（段落的 pageIds 和可见页有交集就算，标题不算）。
+- pending：其中还没分析的（在 includeTrailing 为 true 的候选里）。
+- queued：pending 里已经排上或正在请求的。一轮结束前，已经分析好的段落还留在排队集合里，所以只数还没分析的。
+- blocked：pending 里是半截结尾、又没排上的，现在发不了（在 includeTrailing 为 true 的候选里、不在 false 的里面）。queued 和 blocked 不重叠。
+
+侧边栏的 `visibleStatus` 在每个可见章上调用它再相加。数据不全时算不出来（known 为 false）：可见页所在的章没有页数据、可见页自己还没到（reason 为 pages），或这一章的分析记录还没从存储载入（reason 为 session，这时顺便触发载入）。分析记录用 `analyzer.peek` 取，不用 `viewSession`，后者没载入时给的是空记录，会让所有段落显得没分析。
+
+翻页时算一次：算得出来而且 pending 为 0，就算翻到时已就绪（ready 为 true）；其余都算没就绪，包括算不出来的。没就绪的记进 `state.flipWatch`，之后每次 `render()`（分析结果写入、页数据到达都会触发，本身有 60ms 防抖）检查一次：现在的可见页还是翻页时的可见页，算得出来，pending 为 0，就记一条 ready。没有没就绪的翻页时不计算。换书、清空日志、再翻页时丢掉。
+
+`flipStats` 按事件统计，翻页和就绪事件按 seq 配对（对应的翻页不在日志里的就绪事件不算）：翻页次数；翻到时已分析好的次数；翻到时没分析好的次数，其中后来分析好的次数和平均、最长秒数、没等到就又翻走了的次数（之后还有别的翻页事件，没有它的就绪事件）、到现在还没分析好的次数（日志里最后的翻页）。first 为 true 的位置不计入。
+
+pending 里包含半截结尾，所以翻到一页、它的最后一段还没加载完时，这次翻页算没就绪，直到后面的页加载进来；时间线上这一行会写"半截结尾暂时发不了 N 段"，能看出来。
+
+### 30.5 隐私
+
+- 日志里只有 id、数量、字数、耗时和错误文字，不放书的正文、提示词和模型输出。判断请求的内容（含书里的文字）不记，判断结果只记 suitable 和 kind，不记理由。
+- 复制出来的开头写服务商 id、模型名、temperature、每批字数上限、划线比例，不写 API key 和 baseUrl。保存设置只写改动了哪些字段。
+- 整段文字整理好之后，再把见过的所有 API key（包括后来改掉的，设置里每个服务商的）和形如 sk- 开头的串替换成"[已隐藏]"。接口返回的错误文字有时会带上被打码的 key，这是最后一道保险。
+- 日志只在内存里，关掉侧边栏就没了；只有点"复制调试日志"才会离开侧边栏，没有任何自动上传。
+
+### 30.6 界面
+
+调试信息（设置页最下面的折叠块）最上面新加"调试日志"：
+
+- 一行说明："已记录 N 条（从 HH:MM:SS 起，最多保留最近 300 条）。先点清空，翻几页，再点复制，粘贴给 AI 检查。"
+- 两个按钮"复制调试日志""清空日志"，下面一行结果文字（"已复制 N 条日志，共 X 字"，失败时"复制失败，请在下面的框里全选后手动复制"加原因）。
+- 用 `navigator.clipboard.writeText`，不加 manifest 权限。失败时按钮下面出现一个只读文本框，内容是整段日志，并选中全部。文本框只在复制失败后出现，点清空或再次复制成功时去掉。
+- 调试信息每次渲染都重建，所以复制结果文字和文本框的内容记在 `state.ui` 里；两个按钮和文本框都只建一次，重建时放回去同一个节点（按钮每次都新建的话，鼠标按下和抬起之间换了节点，这一次点击会落空）；文本框有焦点时调试信息不刷新，免得丢掉选区。
+- 按钮和"导出样本"一样只调用 `refreshDebug`，不调用 `renderPanel(true)`，免得冲掉设置页里没保存的输入。
+
+另外：
+
+- 页列表、分段预览、批次日志三个 details 改成默认收起，展开状态记在 `state.ui` 里（`foldBlock` 多了一个 class 参数，传 null 就是不带样式的普通 details）。
+- "清除本章缓存"从调试信息挪到设置页，"接口"一节后面新增一节"缓存"：按钮，一行说明"清除当前这一章的分析结果和对话历史，之后会重新分析。"，清除后显示"已清除本章缓存"（只在清除的那一章显示）。仍然点两次确认，第一次变成"再点一次确认清除"，5 秒内再点才清除；没有当前章时按钮禁用。设置页不随渲染整体重画，所以这一节也放在固定节点里，`refreshCache` 随渲染只改按钮的文字和禁用状态、结果文字的显示，和 `refreshDebug` 一起在 `renderPanel(false)` 的设置页分支里调用；`onClear` 里原来调用 `refreshDebug` 的地方改调它。
+
+### 30.7 测试
+
+- `test/analyzer.test.js` 新增 12 条 onTrace 测试：成功的一批依次收到四种事件且字段正确；标题不算、小节数和重点句数；后文字数、补充轮标记、留后和补充段落的数量；client 抛错时 request-end 的 ok 为 false、round-end 带错误文字；输出截断拆半时每一半各有一次请求；漏了几段时 results 只算写进结果的；单独的小节重点请求；清单请求的 kind 是 checklist（成功和失败）；请求进行中本章缓存被清除；回调抛错时分析照常完成；不传 onTrace 时存储里的结果和以前一样。
+- `test/trace.test.js` 新增 23 条：环形缓冲的上限、dropped、clear、起始时间；`visibleProgress` 的各种组合（没有可见页、全分析好、有半截结尾、有排上的、标题不算、跨页的段落）；`flipStats`（翻到时已就绪、后来就绪、没就绪又翻走、到现在没就绪、没有翻页、按 seq 配对、first 不计入、页数据没到）；时间格式（本地时间的构造函数，不随时区变）；`redactSecrets`；`formatTrace` 的结构、间隔、统计句、长列表截断、长文字截短和 key 替换，以及把每种事件（包括只有侧边栏才会产生的）各格式化一次，核对侧边栏、analyzer 的字段名和格式化代码对得上。
+- 侧边栏没有单测。开发时用假 DOM、假 chrome、假 fetch、加速的定时器在 node 里跑过真实的 `sidepanel.js`（脚本没有提交）：设置页"缓存"一节的两次确认、5 秒恢复、按钮节点在渲染间保持不变、调试信息里没有清除按钮；翻页、加页、补齐判断、请求的事件按先后记下，复制出来的文字里没有 key；复制失败出现文本框、有焦点时不重建、清空和再次复制成功后去掉；三个明细默认收起、展开后重建仍然展开；没开自动分析时翻页没就绪、之后勾选自动分析、分析好了记下就绪；接口报错时错误文字里的 key 被替换；改 key 和模型后保存，日志只写字段名；重新分页时页加载一行写着删掉了几页。
+- 全部测试 742 条变成 777 条。
+
+### 30.8 已知限制和要在浏览器里验证的点
+
+- 日志里的"可见页上已分析好"是按侧边栏内存里的结果算的，结果写入存储、正文上的划线画出来还要再过一点时间，两者不是同一个瞬间；就绪检查跟着渲染（60ms 防抖），所以"距翻页 N 秒"有几十毫秒的误差。
+- 翻页事件来自内容脚本的位置消息。内容脚本只在可见页集合变化时上报，没有防抖，所以翻页动画中间如果经过别的可见页组合，会各记成一次翻页，统计里的翻页次数偏多；要看实际的位置消息发得多密。
+- 半截结尾算没就绪：可见页上的最后一段还没加载完时，这次翻页要等后面的页加载进来才算就绪。正常情况下阅读器会预加载后面的页，所以这种情况多半只出现在已加载内容的最末尾。
+- 打开侧边栏之后的第一个位置不是读者翻页，记成"第一个位置"，不计入统计；打开侧边栏时如果阅读位置消息比页数据先到，这一行写"页数据还没到"。"第一个位置"靠"之前的可见页是空的"来判断：内容脚本没有可见页时不上报位置，侧边栏只在重置（换书、换标签页、拿不到快照）时才把可见页清空，所以阅读中间不会误判。
+- 复制失败时文本框自动选中全部：Chrome 侧边栏里 `navigator.clipboard.writeText` 在没有焦点或没有用户操作时会失败，从按钮点击触发一般没问题，没有在浏览器里验证。
+- 日志最多 300 条，翻得多时最早的会被丢掉，开头会写丢了几条；一次翻页大约产生 5 到 10 条，想看长时间的情况要在丢掉之前复制。
+
+### 30.9 提交
+
+五笔，每笔提交前跑全部测试：
+
+1. `feat(analyzer): 每轮分析和每次请求的开始、结束通知调用方（onTrace）`（f9c8f6f）：`analyzer.js`、`analyzer.test.js`。
+2. `feat(trace): 调试日志的记录、翻页就绪统计和整理成文字`（108a536）：`trace.js`、`trace.test.js`。
+3. `feat(sidepanel): 清除本章缓存挪到设置页`（c169603）：`sidepanel.js`。和下一笔改的是同一个文件里交错的地方（`debugView`、`onClear`），所以先做这一笔，再做记日志。
+4. `feat(sidepanel): 记录调试日志，调试信息里可以一键复制和清空，明细默认收起`（e021ee1）：`sidepanel.js`、`sidepanel.css`。
+5. `docs: 补充 v0.23 调试日志和清除缓存的位置，版本号改为 0.23.0`：`manifest.json`、`package.json`、`docs/development.md`、`docs/plan.md`。
