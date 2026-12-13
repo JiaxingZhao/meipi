@@ -127,15 +127,15 @@ test('要点清单消息是固定字符串，写明最多 8 条、不收练习�
   assert.ok(a.includes('{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}'));
 });
 
-test('PROMPT_VERSION 是 11（版本 11：切句时不在成对的括号里切开）', () => {
-  assert.equal(PROMPT_VERSION, 11);
+test('PROMPT_VERSION 是 12（版本 12：分号不再算句末，长句先在分号处切）', () => {
+  assert.equal(PROMPT_VERSION, 12);
 });
 
 test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须单独读得懂，半句要么同一句一起划要么都不划；sectionTop 的重点句也一样', () => {
   const keyRule = SYSTEM_PROMPT.split('\n').find((l) => l.includes('很长的句子会被切成几个编号'));
   assert.ok(keyRule, '找得到 key 里的新规则');
   for (const word of [
-    '前一个编号以逗号或冒号结尾，说明它和后一个编号是同一句',
+    '前一个编号以分号、逗号或冒号结尾，说明它和后一个编号是同一句',
     '同一句的几个编号离开彼此读不懂时，一起划，或者都不划',
     '一起划时放进同一类',
   ]) {

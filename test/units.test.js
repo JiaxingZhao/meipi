@@ -17,14 +17,16 @@ function toChars(text, { start = 0, step = 3, jumps = {} } = {}) {
 
 const texts = (units) => units.map((u) => u.text);
 const len = (s) => Array.from(s).length;
+// n 个没有任何标点的字
+const filler = (n) => '甲乙丙丁戊己庚辛壬癸'.repeat(Math.ceil(n / 10)).slice(0, n);
 
 test('SENTENCE 的默认阈值', () => {
   assert.deepEqual(SENTENCE, { maxChars: 80, minChars: 8, minClauseChars: 20 });
 });
 
-test('按句末标点切分：。！？；!?; 都算，start 和 end 是单元里真实字的 offset', () => {
-  const marks = ['。', '！', '？', '；', '!', '?', ';'];
-  const sentences = marks.map((m, i) => `这是第${'一二三四五六七'[i]}句话说完了${m}`); // 每句 10 个字
+test('按句末标点切分：。！？!? 都算，start 和 end 是单元里真实字的 offset', () => {
+  const marks = ['。', '！', '？', '!', '?'];
+  const sentences = marks.map((m, i) => `这是第${'一二三四五'[i]}句话说完了${m}`); // 每句 10 个字
   const chars = toChars(sentences.join(''), { start: 100 });
   const units = splitUnits(chars);
   assert.deepEqual(texts(units), sentences);
@@ -32,6 +34,64 @@ test('按句末标点切分：。！？；!?; 都算，start 和 end 是单元�
     assert.equal(u.start, 100 + i * 30);
     assert.equal(u.end, 100 + (i + 1) * 30);
   });
+});
+
+// ---------- 分号（v0.26 起不算句末）----------
+
+// 分号前后是同一个意思的两面，v0.26 以前切成两个编号，本节重点只选中前一半。
+const TWO_SIDES = '这条规律在两个方向上都成立：有些事情我们在实践中做得很好，却讲不清其中的道理；有些事情我们讲得头头是道，却在实践中总是做不好。';
+
+test('分号：不超过 maxChars 的句子里有分号也不切开，全角半角都一样', () => {
+  assert.ok(len(TWO_SIDES) <= SENTENCE.maxChars);
+  const units = splitUnits(toChars(TWO_SIDES, { start: 30 }));
+  assert.deepEqual(texts(units), [TWO_SIDES]);
+  assert.deepEqual([units[0].start, units[0].end], [30, 30 + len(TWO_SIDES) * 3]);
+
+  const half = '前面一半说的是这件事情;后面一半说的是另外一件事情。';
+  assert.deepEqual(texts(splitUnits(toChars(half))), [half]);
+});
+
+test('分号：超过 maxChars 的句子先在分号处切开，不会为了凑满 maxChars 在分号后面那半句的逗号处切开', () => {
+  const left = filler(20) + '，' + filler(19) + '；'; // 41 字
+  const right = filler(20) + '，' + filler(39) + '。'; // 61 字
+  const text = left + right;
+  assert.equal(len(text), 102);
+  assert.deepEqual(texts(splitUnits(toChars(text))), [left, right]);
+  // 分号如果和逗号同级，贪心合并会切成 62 字和 40 字，断在分号后面那半句的逗号处
+  const flat = filler(20) + '，' + filler(19) + '，' + right;
+  assert.deepEqual(splitUnits(toChars(flat)).map((u) => len(u.text)), [62, 40]);
+});
+
+test('分号：分号切出来的块贪心合并，合并后不超过 maxChars 的几块是一个编号', () => {
+  const part = filler(30) + '；'; // 31 字
+  const units = splitUnits(toChars(part + part + filler(30) + '。'));
+  assert.deepEqual(units.map((u) => len(u.text)), [62, 31]);
+  assert.ok(units[0].text.endsWith('；'));
+});
+
+test('分号：分号切出来的块还超过 maxChars 时，再在它里面的逗号处切', () => {
+  const left = filler(44) + '，' + filler(44) + '；'; // 90 字
+  const right = filler(29) + '。'; // 30 字
+  const units = splitUnits(toChars(left + right));
+  assert.deepEqual(units.map((u) => len(u.text)), [45, 45, 30]);
+  assert.ok(units[1].text.endsWith('；'));
+  assert.equal(units[2].text, right);
+});
+
+test('分号：长句里分号后面太短的半句并回前一块（minClauseChars），不再单独成为一个编号', () => {
+  const text = filler(70) + '；' + filler(14) + '。'; // 71 字加 15 字
+  assert.deepEqual(splitUnits(toChars(text)).map((u) => len(u.text)), [86]);
+});
+
+test('分号：后面紧跟的收尾符号归入前一块；成对括号里的分号不算切分点', () => {
+  const quoted = '他说：“' + filler(40) + '；”';
+  const rest = filler(50) + '。';
+  assert.deepEqual(texts(splitUnits(toChars(quoted + rest))), [quoted, rest]);
+
+  // 圆括号里 11 字，不超过 maxChars，里面的分号受保护；全句 94 字也没有别的切分点，整句一个编号
+  const paren = filler(40) + '（' + filler(5) + '；' + filler(5) + '）' + filler(40) + '。';
+  assert.equal(len(paren), 94);
+  assert.deepEqual(texts(splitUnits(toChars(paren))), [paren]);
 });
 
 test('句末标点后紧跟的收尾符号归入前一句', () => {
@@ -133,8 +193,6 @@ test('长句：单个分句本身超长时就让它超长，没有逗号的长�
 
 // ---------- 长句切开后不留半句（minClauseChars）----------
 
-// n 个没有任何标点的字
-const filler = (n) => '甲乙丙丁戊己庚辛壬癸'.repeat(Math.ceil(n / 10)).slice(0, n);
 const SHOT = '对短期交易者来说，止损应该近一些，而长期交易的止损可以宽松很多，这是一条交易规律。';
 
 test('minClauseChars：用户截图里的 41 字长句，默认阈值下是一个单元，不再只剩"这是一条交易规律。"', () => {

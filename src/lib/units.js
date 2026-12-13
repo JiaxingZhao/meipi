@@ -13,12 +13,16 @@
 import { SENTENCE } from './config.js';
 
 // 句末标点。省略号单独处理，因为连续的省略号当一个整体。
-const END_MARKS = new Set(['。', '！', '？', '；', '!', '?', ';']);
+// 分号不算句末：分号前后常常是同一个意思的两面（"有些……；有些……"），切开之后读者只看到一半。
+// v0.26 以前分号算句末，这样的句子会切成两个编号，本节重点只选中其中一个。
+const END_MARKS = new Set(['。', '！', '？', '!', '?']);
 const ELLIPSIS = '…';
 // 句末标点后面紧跟的收尾符号，归入前一句：
 // 直引号 "、」、』、全角右括号、半角右括号、】、》、〉、右单引号 ’、右双引号 ”、直单引号 '
 const CLOSERS = new Set(['"', '」', '』', '）', ')', '】', '》', '〉', '’', '”', "'"]);
-// 长句里再切分句的位置：逗号和冒号，全角半角都算。
+// 长句里再切分句的位置分两级：先在分号处切；切出来的块还超过 maxChars，再在逗号、冒号处切。
+// 全角半角都算。
+const SEMICOLONS = new Set(['；', ';']);
 const CLAUSE_MARKS = new Set(['，', ',', '：', ':']);
 
 // 成对的括号，切句时尽量不在括号里面切开。种类分开，只有同一种类的开括号和收尾括号才能配对：
@@ -42,7 +46,7 @@ const BRACKET_CLOSE = new Map([
 ]);
 // 第 1 步（按句末标点切）只管书名号：书名里的问号、句号不是句末。
 const SENTENCE_BRACKETS = new Set(['book', 'single']);
-// 第 2 步（长句里按逗号、冒号切）四种括号都管。
+// 第 2 步（长句里按分号、逗号、冒号切）四种括号都管。
 const CLAUSE_BRACKETS = new Set(['book', 'single', 'paren', 'square']);
 
 // 一个字符串里的每个码点都属于 set 才算（空串不算）。阅读器里一个 text 节点通常只有一个字，
@@ -146,10 +150,44 @@ function splitSentences(chars, maxChars) {
   return ranges;
 }
 
-// 第 2 步：把一个长句在逗号、冒号处切成分句，标点留在前一分句末尾，
-// 再从左往右贪心合并：当前块加上下一个分句不超过 maxChars 就合并，否则另起一块。
-// 单个分句本身超长时就让它超长。
-// 成对括号里面的逗号、冒号不算切分点：书名号、单书名号、圆括号、方头括号四种都管，
+// 在 [a, b) 里按 marks 里的标点切开，标点留在前一块末尾；guarded 里的下标不算切分点。
+// absorbClosers 为真时，标点后面紧跟的收尾符号（CLOSERS）也归入前一块。
+function cutAt(chars, a, b, marks, guarded, absorbClosers) {
+  const pieces = [];
+  let begin = a;
+  let i = a;
+  while (i < b) {
+    if (!onlyOf(chars[i].c, marks) || guarded.has(i)) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    if (absorbClosers) while (j < b && onlyOf(chars[j].c, CLOSERS)) j += 1;
+    pieces.push([begin, j]);
+    begin = j;
+    i = j;
+  }
+  if (begin < b) pieces.push([begin, b]);
+  return pieces;
+}
+
+// 从左往右贪心合并：当前块加上下一块不超过 maxChars 就合并，否则另起一块。单独一块超长时就让它超长。
+function mergeGreedy(chars, pieces, maxChars) {
+  const blocks = [];
+  for (const [pa, pb] of pieces) {
+    const last = blocks[blocks.length - 1];
+    if (last && lenOf(chars, last[0], pb) <= maxChars) last[1] = pb;
+    else blocks.push([pa, pb]);
+  }
+  return blocks;
+}
+
+// 第 2 步：把一个长句切成块，分两级：
+//   先在分号处切开（分号后面紧跟的收尾符号归入前一块，和以前分号算句末时一样），贪心合并；
+//   合并后还超过 maxChars 的块，再在它里面的逗号、冒号处切开、贪心合并。逗号、冒号的块不跨分号合并。
+// 这样长句优先在分号处断开，不会为了凑满 maxChars 在分号后面那半句的逗号处断开。
+// 标点都留在前一块末尾。
+// 成对括号里面的分号、逗号、冒号不算切分点：书名号、单书名号、圆括号、方头括号四种都管，
 // 括号只在这一个句子 [a, b) 里配对，跨句子的括号配不上，不保护；
 // 括号里面超过 maxChars 字时这一对照旧切，括号没配上对时也照旧切。
 // 第 3 步紧接在后面，只在这一个长句的块之间做：字数少于 minClauseChars 的块并入前一块，
@@ -157,21 +195,13 @@ function splitSentences(chars, maxChars) {
 // minClauseChars 为 0 时这一步什么都不做。
 function splitLong(chars, a, b, maxChars, minClauseChars) {
   const guarded = guardedIndexes(chars, a, b, CLAUSE_BRACKETS, maxChars);
-  const clauses = [];
-  let begin = a;
-  for (let i = a; i < b; i++) {
-    if (onlyOf(chars[i].c, CLAUSE_MARKS) && !guarded.has(i)) {
-      clauses.push([begin, i + 1]);
-      begin = i + 1;
-    }
-  }
-  if (begin < b) clauses.push([begin, b]);
-
   const blocks = [];
-  for (const [ca, cb] of clauses) {
-    const last = blocks[blocks.length - 1];
-    if (last && lenOf(chars, last[0], cb) <= maxChars) last[1] = cb;
-    else blocks.push([ca, cb]);
+  for (const [sa, sb] of mergeGreedy(chars, cutAt(chars, a, b, SEMICOLONS, guarded, true), maxChars)) {
+    if (lenOf(chars, sa, sb) > maxChars) {
+      blocks.push(...mergeGreedy(chars, cutAt(chars, sa, sb, CLAUSE_MARKS, guarded, false), maxChars));
+    } else {
+      blocks.push([sa, sb]);
+    }
   }
   return mergeShort(chars, blocks, minClauseChars);
 }
@@ -211,12 +241,12 @@ function mergeShort(chars, units, minChars) {
 }
 
 // 切句。规则按顺序执行：
-//   1. 按句末标点切（。！？；!?; 和省略号，连续的省略号当一个整体，后面紧跟的收尾符号归入这一句）
+//   1. 按句末标点切（。！？!? 和省略号，连续的省略号当一个整体，后面紧跟的收尾符号归入这一句；分号不算句末）
 //      书名号《》、〈〉配上对、里面不超过 maxChars 字时，里面的句末标点不算句末，不在书名中间切开；
 //      没配上对的书名号、里面超过 maxChars 字的书名号，里面的句末标点照旧切。
 //      圆括号和方头括号在这一步保持原样，不管：括号里以句号结尾通常是完整的插入句，在收尾括号后面切开是对的
-//   2. 字数超过 maxChars 的句子，在逗号、冒号处切成分句再贪心合并
-//      《》〈〉（）()【】配上对、里面不超过 maxChars 字时，里面的逗号、冒号不算切分点
+//   2. 字数超过 maxChars 的句子，先在分号处切开再贪心合并；还超过 maxChars 的块，再在逗号、冒号处切开再贪心合并
+//      《》〈〉（）()【】配上对、里面不超过 maxChars 字时，里面的分号、逗号、冒号不算切分点
 //      （括号只在这一个句子里配对；没配上对、或者里面超过 maxChars 字时照旧切）
 //   3. 同一个长句切出来的块之间，字数少于 minClauseChars 的块并入前一块，没有前一块时并入后一块
 //      （不跨句子；合并后可以超过 maxChars；opts 里没有 minClauseChars 时按 0 处理，不做这一步）
