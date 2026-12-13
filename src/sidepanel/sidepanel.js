@@ -1149,28 +1149,32 @@ async function bindActiveTab(reason) {
 // 重新找侧边栏所在窗口的当前标签页，并要一次快照。几个事件可能同时触发，这里串行执行：
 // 找的过程中又来的请求不并发执行，等这一次结束后再找一次（只记最后一次的原因），
 // 免得前一次的快照晚到、套在后一次找到的标签页上。
-let tabRefreshRunning = false;
+// 返回正在执行的那一轮：进行中又来的调用拿到的也是它，等补找的那一次也做完才结束，
+// 所以等它的调用方（比如初始化）都能等到绑好、快照到了再往下走。不会失败，出错只打日志。
+let tabRefreshRun = null;
 let tabRefreshNext = null;
-async function refreshTab(reason) {
-  if (tabRefreshRunning) {
+function refreshTab(reason) {
+  if (tabRefreshRun) {
     tabRefreshNext = reason || '-';
-    return;
+    return tabRefreshRun;
   }
-  tabRefreshRunning = true;
-  try {
+  tabRefreshRun = (async () => {
     let current = reason || '-';
-    while (current) {
-      tabRefreshNext = null;
-      try {
-        await bindActiveTab(current);
-      } catch (err) {
-        console.error('[dra] 找当前标签页出错', err);
+    try {
+      while (current) {
+        tabRefreshNext = null;
+        try {
+          await bindActiveTab(current);
+        } catch (err) {
+          console.error('[dra] 找当前标签页出错', err);
+        }
+        current = tabRefreshNext;
       }
-      current = tabRefreshNext;
+    } finally {
+      tabRefreshRun = null;
     }
-  } finally {
-    tabRefreshRunning = false;
-  }
+  })();
+  return tabRefreshRun;
 }
 
 function onRuntimeMessage(msg, sender) {

@@ -2006,7 +2006,7 @@ pending 里包含半截结尾，所以翻到一页、它的最后一段还没加
   - `shouldRefreshOnUpdate`：已绑定的标签页加载完成或网址变了，或者本窗口的当前标签页加载完成或网址变了（兜底）。
   - `shouldRebindOnMessage`：本窗口的当前标签页发来消息、侧边栏却没绑在它上面时重新找（兜底）。
 - 侧边栏打开时用 `chrome.windows.getCurrent()` 取一次所在窗口的 id，记在 `state.windowId`，之后不再变。侧边栏是点插件图标打开的，打开的那一刻用户正在用的就是这个窗口，所以就算 `getCurrent` 在侧边栏里指的是最后用过的窗口，打开时取到的也是对的。
-- 原来的 `refreshTab` 拆成 `bindActiveTab`（找标签页、要快照）和串行执行的 `refreshTab(reason)`：找的过程中又来的请求等这一次结束后再找一次，只记最后一次的原因，免得前一次的快照晚到、套在后一次找到的标签页上。
+- 原来的 `refreshTab` 拆成 `bindActiveTab`（找标签页、要快照）和串行执行的 `refreshTab(reason)`：找的过程中又来的请求等这一次结束后再找一次，只记最后一次的原因，免得前一次的快照晚到、套在后一次找到的标签页上。`refreshTab` 返回正在执行的那一轮，进行中又来的调用拿到的也是它，补找的那一次做完才结束，所以初始化等它之后再整体渲染时，标签页已经绑好、快照已经到了（和 v0.23 一样）。
 - 新增两个触发：`tabs.onReplaced` 里被替换的是已绑定的标签页；侧边栏的 `visibilitychange` 变回可见。
 - 调试日志：
   - `createTraceLog` 把连续相同的操作（action）和错误（error）合并成一条，记 `repeat` 和 `lastAt`；合并时换成新对象，之前 `list()` 拿到的不变；翻页、请求这些事件不合并。`formatTrace` 在合并过的行尾写"（连续 N 次，最后一次 HH:MM:SS.mmm）"，下一条的间隔从最后一次算起。
@@ -2031,4 +2031,5 @@ pending 里包含半截结尾，所以翻到一页、它的最后一段还没加
 
 1. `feat(trace): 连续相同的操作和错误合并成一条，记次数和最后一次的时间`（25f2719）：`trace.js`、`trace.test.js`。
 2. `fix(sidepanel): 侧边栏只跟自己所在窗口的当前标签页，别的窗口里切标签页不再把它拉走`（2a08528）：`panel-tab.js`、`panel-tab.test.js`、`sidepanel.js`。
-3. `docs: 补充 v0.24 侧边栏只跟自己所在的窗口，版本号改为 0.24.0`：`manifest.json`、`package.json`、`docs/development.md`、`docs/plan.md`。
+3. `docs: 补充 v0.24 侧边栏只跟自己所在的窗口，版本号改为 0.24.0`（17679b9）：`manifest.json`、`package.json`、`docs/development.md`、`docs/plan.md`。
+4. `fix(sidepanel): 找标签页进行中又来的调用也等这一轮做完`：`sidepanel.js`、`docs/development.md`、`docs/plan.md`。复查时发现第 2 笔里进行中又来的调用会马上返回，初始化可能在快照到之前就整体渲染，改成返回正在执行的那一轮；步骤 26 补上要留意的快照日志。
