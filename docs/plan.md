@@ -1980,3 +1980,55 @@ pending 里包含半截结尾，所以翻到一页、它的最后一段还没加
 3. `feat(sidepanel): 清除本章缓存挪到设置页`（c169603）：`sidepanel.js`。和下一笔改的是同一个文件里交错的地方（`debugView`、`onClear`），所以先做这一笔，再做记日志。
 4. `feat(sidepanel): 记录调试日志，调试信息里可以一键复制和清空，明细默认收起`（e021ee1）：`sidepanel.js`、`sidepanel.css`。
 5. `docs: 补充 v0.23 调试日志和清除缓存的位置，版本号改为 0.23.0`：`manifest.json`、`package.json`、`docs/development.md`、`docs/plan.md`。
+
+## 31. v0.24：侧边栏只跟自己所在窗口的当前标签页
+
+### 31.1 背景
+
+用户反映：闲置一段时间，或者去别的 Chrome 窗口用了一段时间，回到开着侧边栏的窗口后，侧边栏显示"未检测到阅读页"，刷新阅读页也没用，只能点插件图标收起侧边栏再打开。用户复制的调试日志里有将近 300 条"拿不到快照：Could not establish connection. Receiving end does not exist."，时间和用户在别的窗口里切换标签页对得上；中间有一次没重开侧边栏就恢复了（翻页编号接着往下数），那次是在原窗口里切了标签页。侧边栏的提示是"请打开得到电子书阅读页"，不是"请刷新阅读页"，说明它绑到的不是得到的页面。
+
+### 31.2 原因
+
+- `refreshTab` 用 `chrome.tabs.query({ active: true, lastFocusedWindow: true })` 找标签页，找的是最后用过的那个窗口里的当前标签页，不是侧边栏所在窗口的。
+- `chrome.tabs.onActivated` 对所有窗口都触发。用户在别的窗口里每切一次标签页，侧边栏就重新找一次，绑到别的窗口的页面上，要快照失败。
+- 回到原窗口只是窗口焦点变了，不触发 `onActivated`，侧边栏不会重新找。
+- 刷新阅读页时，`tabs.onUpdated` 和内容脚本发来的消息都只认已绑定的标签页 id，而它指向别的窗口的页面，两者都被丢掉。
+- 关掉侧边栏再打开时，侧边栏页面重新加载，初始化时用户刚在这个窗口点了插件图标，最后用过的窗口就是它，所以能绑对。
+
+日志里没有只因为闲置而失败的记录，所有失败都对得上别的窗口里的切换。
+
+### 31.3 改法
+
+- 新增 `src/lib/panel-tab.js`，纯函数：
+  - `activeTabQuery(ownWindowId)`：知道自己的窗口时 `{ active: true, windowId }`，不知道时退回 `{ active: true, currentWindow: true }`，不再用 `lastFocusedWindow`。
+  - `inPanelWindow(windowId, ownWindowId)`：`onActivated` 只理会侧边栏所在窗口里的切换；不知道自己的窗口时都理会。
+  - `isPanelActiveTab(tab, ownWindowId)`：是不是本窗口的当前标签页；不知道自己的窗口时一律不算。
+  - `shouldRefreshOnUpdate`：已绑定的标签页加载完成或网址变了，或者本窗口的当前标签页加载完成或网址变了（兜底）。
+  - `shouldRebindOnMessage`：本窗口的当前标签页发来消息、侧边栏却没绑在它上面时重新找（兜底）。
+- 侧边栏打开时用 `chrome.windows.getCurrent()` 取一次所在窗口的 id，记在 `state.windowId`，之后不再变。侧边栏是点插件图标打开的，打开的那一刻用户正在用的就是这个窗口，所以就算 `getCurrent` 在侧边栏里指的是最后用过的窗口，打开时取到的也是对的。
+- 原来的 `refreshTab` 拆成 `bindActiveTab`（找标签页、要快照）和串行执行的 `refreshTab(reason)`：找的过程中又来的请求等这一次结束后再找一次，只记最后一次的原因，免得前一次的快照晚到、套在后一次找到的标签页上。
+- 新增两个触发：`tabs.onReplaced` 里被替换的是已绑定的标签页；侧边栏的 `visibilitychange` 变回可见。
+- 调试日志：
+  - `createTraceLog` 把连续相同的操作（action）和错误（error）合并成一条，记 `repeat` 和 `lastAt`；合并时换成新对象，之前 `list()` 拿到的不变；翻页、请求这些事件不合并。`formatTrace` 在合并过的行尾写"（连续 N 次，最后一次 HH:MM:SS.mmm）"，下一条的间隔从最后一次算起。
+  - "拿不到快照"写明触发原因（打开侧边栏、切换标签页、页面加载完成或网址变了、本窗口的阅读页发来消息、Chrome 替换了标签页、侧边栏重新可见）和绑定的是不是得到的页面，不写网址和标签页 id。
+  - 日志开头加一行：绑定的标签页是不是得到的页面、内容脚本有没有响应、侧边栏所在窗口是否已确定。
+
+提示词没动，`PROMPT_VERSION` 不变。
+
+### 31.4 测试
+
+- `test/panel-tab.test.js` 新增 6 条：两个窗口的场景下，查询条件、切换标签页的过滤、本窗口当前标签页的判断、更新事件（包括绑错到别的窗口后刷新本窗口的阅读页能重新找）、消息触发的重新绑定，以及不知道自己的窗口时的退路。
+- `test/trace.test.js` 新增 5 条：连续相同的操作合并、错误也合并、字段或类型不同和隔着别的事件不合并、翻页这类事件不合并、调用方传的 `repeat` 和 `lastAt` 不算数、合并换新对象且不占上限、`formatTrace` 的写法和间隔。
+- 侧边栏没有单测，`node --check` 通过。全部测试 777 条变成 788 条。
+
+### 31.5 要在浏览器里验证的点
+
+- `chrome.windows.getCurrent()` 在侧边栏里取到的是侧边栏所在的窗口（按上面的分析，就算不是，打开时取到的也是对的）。
+- 两个窗口各开一个侧边栏时各管各的。
+- 侧边栏变回可见、页面被替换这两个兜底只是多要一次快照，正常情况下不影响什么；变回可见时快照会让日志里多几行"页加载（快照）"。
+
+### 31.6 提交
+
+1. `feat(trace): 连续相同的操作和错误合并成一条，记次数和最后一次的时间`（25f2719）：`trace.js`、`trace.test.js`。
+2. `fix(sidepanel): 侧边栏只跟自己所在窗口的当前标签页，别的窗口里切标签页不再把它拉走`（2a08528）：`panel-tab.js`、`panel-tab.test.js`、`sidepanel.js`。
+3. `docs: 补充 v0.24 侧边栏只跟自己所在的窗口，版本号改为 0.24.0`：`manifest.json`、`package.json`、`docs/development.md`、`docs/plan.md`。
