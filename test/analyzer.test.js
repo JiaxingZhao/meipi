@@ -2882,3 +2882,269 @@ test('client 失败时批次日志的 usage 是零，没有 reasoning 字段', a
   assert.equal(log.ok, false);
   assert.deepEqual(log.usage, { promptHit: 0, promptMiss: 0, completion: 0 });
 });
+
+// ---------- onTrace：每轮分析和每次请求的开始、结束通知（v0.23） ----------
+
+// 和 setup 一样，但可以传 onTrace，并把收到的事件按顺序记下来（events）。
+function setupTrace({ handler, onTrace, storage = mockStorage() } = {}) {
+  const events = [];
+  const client = makeClient(handler);
+  const analyzer = createAnalyzer({
+    bookKey: BOOK,
+    bookTitle: '示例之书',
+    client,
+    storage,
+    now: () => 1700000000000,
+    getSettings: () => ({ maxBatchChars: 4000 }),
+    onTrace: onTrace || ((e) => events.push(structuredClone(e))),
+  });
+  return { analyzer, client, storage, events };
+}
+
+const typesOf = (events) => events.map((e) => e.type);
+
+test('onTrace：成功的一批依次收到 round-start、request-start、request-end、round-end，字段正确', async () => {
+  const { analyzer, events } = setupTrace();
+  const list = [para(0, { pageIds: ['pgA'] }), para(1, { pageIds: ['pgA', 'pgB'] }), para(2, { pageIds: ['pgB'] })];
+  const summary = await analyzer.analyzePending(CH, list);
+  assert.equal(summary.error, null);
+  assert.deepEqual(typesOf(events), ['round-start', 'request-start', 'request-end', 'round-end']);
+
+  assert.deepEqual(events[0], {
+    type: 'round-start',
+    chapterId: CH,
+    candidates: 3,
+    held: 0,
+    includeTrailing: false,
+    holdLastPage: false,
+    supplement: 0,
+    batches: 1,
+  });
+  assert.deepEqual(events[1], {
+    type: 'request-start',
+    kind: 'batch',
+    chapterId: CH,
+    paragraphIds: ['p0', 'p100', 'p200'],
+    pageIds: ['pgA', 'pgB'], // 并集，按出现顺序去重
+    chars: 30,
+    contextChars: 0,
+    supplement: false,
+    sections: 0,
+  });
+  assert.deepEqual(events[2], {
+    type: 'request-end',
+    chapterId: CH,
+    kind: 'batch',
+    ms: 7,
+    paragraphs: 3,
+    chars: 30,
+    contextChars: 0,
+    usage: { promptHit: 60, promptMiss: 40, completion: 20 },
+    ok: true,
+    error: null,
+    sections: 0,
+    tops: 0,
+    results: 3,
+  });
+  assert.deepEqual(events[3], { type: 'round-end', chapterId: CH, error: null });
+});
+
+test('onTrace：标题不算分析的段落；后文字数、小节数、重点句数写进事件；批次日志里没有 results 字段', async () => {
+  const list = [heading(0, '甲'), withUnits(para(0), 2), heading(1, '乙'), withUnits(para(1), 2), withUnits(para(2), 2)];
+  const { analyzer, events, storage } = setupTrace({
+    handler: ({ ids }) => ({ content: sectionContent(ids, { sectionTop: [{ id: 'p0', n: 1 }] }) }),
+  });
+  await analyzer.analyzePending(CH, list);
+  const start = events.find((e) => e.type === 'request-start');
+  assert.deepEqual(start.paragraphIds, ['p0', 'p100', 'p200']);
+  assert.equal(start.chars, 30);
+  assert.equal(start.sections, 1); // 甲被乙的小标题结束了，这一批里列出甲
+  const end = events.find((e) => e.type === 'request-end');
+  assert.deepEqual([end.sections, end.tops, end.results, end.paragraphs], [1, 1, 3, 3]);
+  assert.ok(!Object.hasOwn(storage.map.get(SKEY).batches[0], 'results'));
+});
+
+test('onTrace：这一批后面的后文字数、补充轮标记、留后和补充段落的数量', async () => {
+  const { analyzer, events } = setupTrace();
+  // 先分析靠后的一段，之后位置更靠前的是补充轮
+  await analyzer.analyzePending(CH, [para(0, { start: 1000, pageIds: ['pgA'] })]);
+  events.length = 0;
+  const list = [
+    para(1, { start: 100, pageIds: ['pgA'] }),
+    para(2, { start: 200, pageIds: ['pgA'] }),
+    para(0, { start: 1000, pageIds: ['pgA'] }),
+    para(3, { start: 2000, pageIds: ['pgB'] }),
+    para(4, { start: 2100, pageIds: ['pgC'] }), // 最后一页，又不是可见页：留后
+    para(5, { start: 2200, pageIds: ['pgC'] }),
+  ];
+  await analyzer.analyzePending(CH, list, { holdLastPage: true, visiblePageIds: ['pgA'] });
+  assert.deepEqual(events[0], {
+    type: 'round-start',
+    chapterId: CH,
+    candidates: 3,
+    held: 2,
+    includeTrailing: false,
+    holdLastPage: true,
+    supplement: 2,
+    batches: 2, // 补充轮一批，正常段落一批
+  });
+  const starts = events.filter((e) => e.type === 'request-start');
+  assert.deepEqual(starts.map((e) => [e.supplement, e.paragraphIds, e.contextChars]), [
+    [true, ['p100', 'p200'], 0], // 补充轮没有后文
+    [false, ['p2000'], 20], // 留后的两段成为后文
+  ]);
+});
+
+test('onTrace：client 抛错时 request-end 的 ok 为 false，round-end 带错误文字', async () => {
+  const { analyzer, events } = setupTrace({
+    handler: () => {
+      throw new ApiError(401, 'Authentication Fails', 'http');
+    },
+  });
+  const summary = await analyzer.analyzePending(CH, paras(2));
+  assert.equal(summary.error, '401 Authentication Fails');
+  assert.deepEqual(typesOf(events), ['round-start', 'request-start', 'request-end', 'round-end']);
+  const end = events[2];
+  assert.equal(end.ok, false);
+  assert.equal(end.error, '401 Authentication Fails');
+  assert.equal(end.results, 0);
+  assert.equal(end.ms, 0);
+  assert.deepEqual(end.usage, { promptHit: 0, promptMiss: 0, completion: 0 });
+  assert.deepEqual(events[3], { type: 'round-end', chapterId: CH, error: '401 Authentication Fails' });
+});
+
+test('onTrace：输出被截断拆成两半时，每一半各发一次 request-start 和 request-end', async () => {
+  const { analyzer, events } = setupTrace({
+    handler: ({ idx }) => (idx === 0 ? { content: '{"paragraphs":[{"id":"p0"', finishReason: 'length' } : undefined),
+  });
+  await analyzer.analyzePending(CH, paras(4));
+  const starts = events.filter((e) => e.type === 'request-start');
+  assert.deepEqual(starts.map((e) => e.paragraphIds), [['p0', 'p100', 'p200', 'p300'], ['p0', 'p100'], ['p200', 'p300']]);
+  const ends = events.filter((e) => e.type === 'request-end');
+  assert.deepEqual(ends.map((e) => [e.ok, e.results]), [[false, 0], [true, 2], [true, 2]]);
+  assert.ok(ends[0].error.includes('length'));
+  // 一轮只有一个开始、一个结束
+  assert.equal(events.filter((e) => e.type === 'round-start').length, 1);
+  assert.equal(events.at(-1).type, 'round-end');
+});
+
+test('onTrace：模型漏了几段时，results 只算真正写进结果的段落', async () => {
+  const { analyzer, events } = setupTrace({ handler: ({ ids }) => ({ content: validContent(ids, { omit: ['p100'] }) }) });
+  await analyzer.analyzePending(CH, paras(3));
+  const end = events.find((e) => e.type === 'request-end');
+  assert.deepEqual([end.ok, end.results, end.paragraphs], [true, 2, 3]);
+  assert.ok(end.error.includes('1 段缺失'));
+});
+
+test('onTrace：单独的小节重点请求，kind 是 section，没有段落', async () => {
+  const { analyzer, events } = setupTrace({
+    handler: ({ ids, last }) =>
+      isSectionRequest(last)
+        ? { content: '{"sectionTop":[{"id":"p500","n":3}]}' }
+        : { content: sectionContent(ids, { keys: { p500: { claim: [3] } }, sectionTop: [] }) },
+  });
+  const list = twoSections();
+  await analyzer.analyzePending(CH, list);
+  events.length = 0;
+  await analyzer.analyzePending(CH, list, { includeTrailing: true });
+  assert.deepEqual(typesOf(events), ['round-start', 'request-start', 'request-end', 'round-end']);
+  assert.deepEqual(events[0].candidates, 0);
+  assert.equal(events[0].batches, 0);
+  assert.equal(events[0].includeTrailing, true);
+  assert.deepEqual(events[1], {
+    type: 'request-start',
+    kind: 'section',
+    chapterId: CH,
+    paragraphIds: [],
+    pageIds: [],
+    chars: 0,
+    contextChars: 0,
+    supplement: false,
+    sections: 1,
+  });
+  assert.deepEqual([events[2].kind, events[2].ok, events[2].sections, events[2].tops, events[2].results], ['section', true, 1, 1, 0]);
+});
+
+test('onTrace：生成清单先有分析那一轮，再有 kind 为 checklist 的请求', async () => {
+  const { analyzer, events } = setupTrace({
+    handler: ({ last }) => {
+      if (last.includes('要点清单')) {
+        return { content: JSON.stringify({ overview: '概要', checklist: [{ point: '要点甲', paragraphIds: ['p0'] }] }) };
+      }
+      return undefined;
+    },
+  });
+  const r = await analyzer.generateChecklist(CH, paras(2));
+  assert.equal(r.ok, true);
+  assert.deepEqual(typesOf(events), ['round-start', 'request-start', 'request-end', 'round-end', 'request-start', 'request-end']);
+  assert.equal(events[1].kind, 'batch');
+  assert.deepEqual(events[4], {
+    type: 'request-start',
+    kind: 'checklist',
+    chapterId: CH,
+    paragraphIds: [],
+    pageIds: [],
+    chars: 0,
+    contextChars: 0,
+    supplement: false,
+    sections: 0,
+  });
+  assert.deepEqual([events[5].kind, events[5].ok, events[5].error, events[5].results], ['checklist', true, null, 0]);
+});
+
+test('onTrace：清单请求失败时 request-end 的 ok 为 false', async () => {
+  const { analyzer, events } = setupTrace({ handler: ({ last }) => (last.includes('要点清单') ? { content: 'not json' } : undefined) });
+  const r = await analyzer.generateChecklist(CH, paras(2));
+  assert.equal(r.ok, false);
+  const end = events.at(-1);
+  assert.deepEqual([end.type, end.kind, end.ok], ['request-end', 'checklist', false]);
+  assert.ok(end.error);
+});
+
+test('onTrace：请求进行中本章缓存被清除：request-end 说明结果丢弃，round-end 照常发出', async () => {
+  const gate = deferred();
+  const { analyzer, client, events } = setupTrace({
+    handler: async ({ idx }) => {
+      if (idx === 0) await gate.promise;
+    },
+  });
+  const running = analyzer.analyzePending(CH, paras(2));
+  await until(() => client.calls.length === 1);
+  await analyzer.clearChapter(CH);
+  gate.resolve();
+  await running;
+  assert.deepEqual(typesOf(events), ['round-start', 'request-start', 'request-end', 'round-end']);
+  assert.equal(events[2].ok, false);
+  assert.ok(events[2].error.includes('已被清除'));
+  assert.deepEqual(events[3], { type: 'round-end', chapterId: CH, error: null });
+});
+
+test('onTrace：回调抛错不影响分析，只在控制台警告', async () => {
+  const warns = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warns.push(args);
+  try {
+    const { analyzer, storage } = setupTrace({
+      onTrace: () => {
+        throw new Error('回调坏了');
+      },
+    });
+    const summary = await analyzer.analyzePending(CH, paras(3));
+    assert.deepEqual(summary, { runs: 1, error: null });
+    const session = storage.map.get(SKEY);
+    assert.deepEqual(Object.keys(session.results), ['p0', 'p100', 'p200']);
+    assert.equal(session.batches.length, 1);
+    assert.ok(warns.length >= 4); // 每个事件一次
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test('onTrace：不传时和以前一样（结果、对话历史、批次日志）', async () => {
+  const withTrace = setupTrace();
+  const without = setup();
+  await withTrace.analyzer.analyzePending(CH, paras(3));
+  await without.analyzer.analyzePending(CH, paras(3));
+  assert.deepEqual(withTrace.storage.map.get(SKEY), without.storage.map.get(SKEY));
+  assert.deepEqual(withTrace.storage.map.get(RKEY), without.storage.map.get(RKEY));
+});

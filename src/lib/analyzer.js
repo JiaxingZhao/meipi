@@ -27,6 +27,14 @@
 // 这会改动前面批次已经写好的 spans，所以那一批的选句（mark-select.js 按批分组）可能因此变化。这是已知的取舍：
 // 预加载通常领先于阅读位置，被改动的多半是读者还没读到的页。
 //
+// onTrace(event)：可选的跟踪回调，侧边栏用它记按时间排的调试日志。事件是普通对象，字段只有 id、数量、字数、耗时、错误文字，
+// 不含正文、提示词和模型输出。回调抛错只在控制台警告，不影响分析。事件有四种：
+//   round-start  一轮开始（选好段落、算完留后之后）：chapterId、candidates、held、includeTrailing、holdLastPage、supplement、batches
+//   round-end    一轮结束（正常、出错、会话被清除时提前返回都有）：chapterId、error
+//   request-start  每次请求发出之前：kind（batch、section、checklist）、chapterId、paragraphIds、pageIds、chars、contextChars、supplement、sections
+//   request-end    每次写批次日志时：kind、chapterId、ms、paragraphs、chars、contextChars、usage、ok、error、sections、tops、results
+//   内容为空时 callModel 里的重试算同一次请求，不单独通知；输出被截断拆成两半时，每一半各发一次请求。
+//
 // session 里记着 promptVersion。读出来的 session 版本与当前 PROMPT_VERSION 不一致（包括没有这个字段的
 // v0.1 旧数据）就整个丢弃、按空 session 处理：旧对话历史是旧格式，和新提示词混用会让模型照着旧格式输出 key。
 // 存储里的旧数据在下次 persist 时被覆盖。
@@ -374,6 +382,7 @@ export function createAnalyzer({
   now = () => Date.now(),
   getSettings = () => DEFAULT_SETTINGS,
   onChange = () => {},
+  onTrace = () => {},
 }) {
   const sessions = new Map(); // chapterId -> session（内存缓存，与存储保持一致）
   const flows = new Map(); // chapterId -> { promise, rerun, inflight, sectionInflight, queued }
@@ -485,11 +494,74 @@ export function createAnalyzer({
     onChange(session.chapterId);
   }
 
-  function pushLog(session, entry) {
+  // 通知调用方。回调出错不能影响分析流程。
+  function trace(event) {
+    try {
+      onTrace(event);
+    } catch (err) {
+      console.warn('[dra] onTrace 回调出错', err);
+    }
+  }
+
+  // results：这次请求实际写进结果的段落数，只给跟踪事件用，不写进存储里的批次日志。
+  function pushLog(session, entry, results = 0) {
     session.batches.push({ at: now(), ...entry });
     if (session.batches.length > ANALYZE.maxBatchLogs) {
       session.batches.splice(0, session.batches.length - ANALYZE.maxBatchLogs);
     }
+    trace({
+      type: 'request-end',
+      chapterId: session.chapterId,
+      kind: entry.kind || 'batch',
+      ms: entry.ms ?? 0,
+      paragraphs: entry.paragraphs ?? 0,
+      chars: entry.chars ?? 0,
+      contextChars: entry.contextChars ?? 0,
+      usage: entry.usage,
+      ok: entry.ok === true,
+      error: entry.error ?? null,
+      sections: entry.sections ?? 0,
+      tops: entry.tops ?? 0,
+      results,
+    });
+  }
+
+  // 请求发出之前通知。pageIds 是这些段落 pageIds 的并集，按出现顺序去重。
+  function traceRequestStart(session, kind, { texts = [], chars = 0, contextChars = 0, supplement = false, sections = 0 } = {}) {
+    const pageIds = [];
+    for (const p of texts) {
+      for (const id of Array.isArray(p.pageIds) ? p.pageIds : []) if (!pageIds.includes(id)) pageIds.push(id);
+    }
+    trace({
+      type: 'request-start',
+      kind,
+      chapterId: session.chapterId,
+      paragraphIds: texts.map((p) => p.id),
+      pageIds,
+      chars,
+      contextChars,
+      supplement,
+      sections,
+    });
+  }
+
+  // 请求发出之后会话被清除了，结果丢弃：没有批次日志，补一条结束通知，免得时间线上的请求一直没有结束。
+  function traceDiscarded(session, kind, call) {
+    trace({
+      type: 'request-end',
+      chapterId: session.chapterId,
+      kind,
+      ms: call.ms,
+      paragraphs: 0,
+      chars: 0,
+      contextChars: 0,
+      usage: call.usage,
+      ok: false,
+      error: '本章缓存已被清除，结果丢弃',
+      sections: 0,
+      tops: 0,
+      results: 0,
+    });
   }
 
   function markFailed(session, ids) {
@@ -641,6 +713,7 @@ export function createAnalyzer({
     flow.sectionInflight = new Set(listed.map((s) => s.id));
     onChange(session.chapterId);
 
+    traceRequestStart(session, 'batch', { texts, chars, contextChars, supplement: isSupplement, sections: listed.length });
     let call;
     try {
       call = await callModel(messages);
@@ -650,7 +723,10 @@ export function createAnalyzer({
       await persist(session);
       throw err;
     }
-    if (isStale(session)) return;
+    if (isStale(session)) {
+      traceDiscarded(session, 'batch', call);
+      return;
+    }
 
     const { resp, parsed } = call;
     countUsage(session, call);
@@ -733,7 +809,7 @@ export function createAnalyzer({
     } else {
       tops = applySectionTops(session, ctx, listed, v.sectionTop);
     }
-    pushLog(session, { ...logBase, tops, ok: true, error: note });
+    pushLog(session, { ...logBase, tops, ok: true, error: note }, okIds.length);
     await persist(session);
   }
 
@@ -770,6 +846,7 @@ export function createAnalyzer({
     flow.sectionInflight = new Set(listed.map((s) => s.id));
     onChange(session.chapterId);
 
+    traceRequestStart(session, 'section', { sections: listed.length });
     let call;
     try {
       call = await callModel(messages);
@@ -778,7 +855,10 @@ export function createAnalyzer({
       await persist(session);
       throw err;
     }
-    if (isStale(session)) return;
+    if (isStale(session)) {
+      traceDiscarded(session, 'section', call);
+      return;
+    }
     countUsage(session, call);
 
     const { resp, parsed } = call;
@@ -827,8 +907,10 @@ export function createAnalyzer({
 
     await syncRanges(session, paragraphs);
     let candidates = selectCandidates(session, paragraphs, { includeTrailing });
+    let heldCount = 0;
     if (holdLastPage === true && includeTrailing !== true) {
       const held = heldIds(paragraphs, candidates, visiblePageIds);
+      heldCount = held.size;
       if (held.size > 0) candidates = candidates.filter((p) => !held.has(p.id));
     }
     // includeTrailing 为 true 表示这一章读完了（章节切换、生成清单）：最后一节也算结束，可以选重点
@@ -846,23 +928,38 @@ export function createAnalyzer({
     // 这一轮排上的全部段落（留后的不算），包括还没发出的批次。flow.inflight 只是正在请求的这一批，
     // 侧边栏判断要不要补齐时要把整轮都算作已经覆盖，不能拿它代替。这一轮结束（包括出错中止）后清空。
     flow.queued = new Set(candidates.map((p) => p.id));
+    // 两组的批次先全部算好再依次发送：开始通知里要报这一轮计划的批数
+    const plans = groups.map((group) =>
+      group.ids.size === 0 ? [] : planBatches(paragraphs, group.ids, { maxChars, maxParagraphs: ANALYZE.maxBatchParagraphs }),
+    );
+    trace({
+      type: 'round-start',
+      chapterId,
+      candidates: candidates.length,
+      held: heldCount,
+      includeTrailing: includeTrailing === true,
+      holdLastPage: holdLastPage === true,
+      supplement: groups[0].ids.size,
+      batches: plans.reduce((n, batches) => n + batches.length, 0),
+    });
+    let error = null;
     try {
-      for (const group of groups) {
-        if (group.ids.size === 0) continue;
-        const batches = planBatches(paragraphs, group.ids, { maxChars, maxParagraphs: ANALYZE.maxBatchParagraphs });
-        for (const batch of batches) {
+      for (let g = 0; g < groups.length; g++) {
+        for (const batch of plans[g]) {
           if (isStale(session)) return { error: null };
-          await processBatch(session, flow, batch, group.isSupplement, ctx);
+          await processBatch(session, flow, batch, groups[g].isSupplement, ctx);
         }
       }
       // 所有批次都跑完、没有接口错误，而且还有已经结束的小节没处理：单独请求一次。没有待分析段落时也要检查。
       await sectionTopRequest(session, flow, ctx);
     } catch (err) {
-      return { error: errorText(err) };
+      error = errorText(err);
+      return { error };
     } finally {
       flow.inflight = new Set();
       flow.sectionInflight = new Set();
       flow.queued = new Set();
+      trace({ type: 'round-end', chapterId, error });
     }
     return { error: null };
   }
@@ -935,6 +1032,7 @@ export function createAnalyzer({
       ...session.messages,
       { role: 'user', content: buildChecklistMessage() },
     ];
+    traceRequestStart(session, 'checklist');
     let call;
     try {
       call = await callModel(messages);
@@ -944,7 +1042,10 @@ export function createAnalyzer({
       onChange(chapterId);
       return { ok: false, error: errorText(err) };
     }
-    if (isStale(session)) return { ok: false, error: '本章缓存已被清除' };
+    if (isStale(session)) {
+      traceDiscarded(session, 'checklist', call);
+      return { ok: false, error: '本章缓存已被清除' };
+    }
     countUsage(session, call);
 
     const logBase = { kind: 'checklist', ms: call.ms, paragraphs: 0, chars: 0, usage: call.usage };
