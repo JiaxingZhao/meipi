@@ -43,12 +43,13 @@ export function makePage({
       o += step;
     });
   });
-  const pxBottom = (pageIndex + 1) * pageHeight;
+  // 和阅读器一样，页 id 最后那个数是页顶像素：第一页（pageIndex 0）是 0
+  const pxTop = pageIndex * pageHeight;
   return {
-    pageId: `${chapterId}-${beginOffset}-${pxBottom}`,
+    pageId: `${chapterId}-${beginOffset}-${pxTop}`,
     chapterId,
     beginOffset,
-    pxBottom,
+    pxTop,
     pageHeight,
     pageIndex,
     glyphs,

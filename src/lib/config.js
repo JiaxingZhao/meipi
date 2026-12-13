@@ -74,7 +74,7 @@ export const MSG = {
 // 书籍信息（MSG.BOOK_INFO 里的 info）各字段的字符数上限：内容脚本整理消息、侧边栏再校验时都按它截断。
 export const BOOK_INFO_LIMITS = { title: 200, author: 100, category: 50, intro: 500 };
 
-// 页块 id 的格式：<章节id>-<起始偏移>-<页底像素>
+// 页块 id 的格式：<章节id>-<起始偏移>-<页顶像素>
 export const PAGE_ID_RE = /^(.+?\.x?html)-(\d+)-(\d+)$/;
 
 // 分段阈值。字数类阈值以字号的倍数计，字节类阈值以 offset 字节计。

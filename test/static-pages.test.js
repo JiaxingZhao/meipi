@@ -424,8 +424,9 @@ test('读 bookDetail 时抛异常（getter 抛错）不发，也不影响页码�
 
 // ---------- content.js 转发书籍信息 ----------
 
-// content.js 是 classic script，同样用 node:vm 在假的页面环境里执行：没有页块，不画高亮，只看消息转发和快照。
-function loadContent(key = 'abc') {
+// content.js 是 classic script，同样用 node:vm 在假的页面环境里执行：默认没有页块，不画高亮，只看消息转发和快照。
+// blocks 是假的页块（见 fakeBlock），初始化时 content.js 会扫描一次，把提取出的页数据发给侧边栏。
+function loadContent(key = 'abc', { blocks = [] } = {}) {
   const sent = [];
   const windowListeners = [];
   const runtimeListeners = [];
@@ -443,6 +444,7 @@ function loadContent(key = 'abc') {
     URLSearchParams,
     setTimeout: () => 0,
     clearTimeout() {},
+    getComputedStyle: () => ({ backgroundColor: '' }),
     MutationObserver: class {
       observe() {}
       disconnect() {}
@@ -462,7 +464,7 @@ function loadContent(key = 'abc') {
       title: '黑天鹅 - 得到APP',
       body: {},
       documentElement: { clientWidth: 1000, clientHeight: 800 },
-      querySelectorAll: () => [],
+      querySelectorAll: (selector) => (selector === 'div.book-chapter-wrapper > div[id]' ? blocks : []),
     },
   };
   runInNewContext(read('content.js'), sandbox, { filename: 'content.js' });
@@ -544,4 +546,52 @@ test('content.js 的快照里带书籍信息：没收到过是 null，收到后�
   env.location.search = '?id=other';
   assert.equal(env.snapshot().bookInfo, null);
   assert.equal(env.snapshot().staticPages, null);
+});
+
+// ---------- content.js 提取页数据 ----------
+
+// 假的页块：阅读器的 div（id 是页 id）> svg（height 是页高）> text[offset]（每个字一个）。
+// 只实现 content.js 读到的方法。glyphs 是 [offset, 字]，字都在同一行。height 为 null 时 svg 不带 height。
+function fakeBlock(id, height, glyphs) {
+  const attrs = (o) => ({
+    getAttribute: (name) => (Object.hasOwn(o, name) ? String(o[name]) : null),
+    hasAttribute: (name) => Object.hasOwn(o, name),
+  });
+  const texts = glyphs.map(([offset, c], i) => ({
+    ...attrs({ offset, len: 3, x: 40 + i * 20, y: 100, width: 20, height: 22, style: 'font-size: 20px' }),
+    textContent: c,
+  }));
+  const svg = {
+    ...attrs(height == null ? {} : { height }),
+    querySelectorAll: (selector) => (selector === 'text[offset]' ? texts : []),
+    querySelector: () => null,
+  };
+  return {
+    id,
+    querySelector: (selector) => (selector === 'svg' ? svg : null),
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+  };
+}
+
+test('content.js 的页序号：页 id 最后那个数是页顶像素，章节第一页的序号是 0', () => {
+  // 页 id 的格式照阅读器的实际样子：章节第一页是 <章节>-<起始偏移>-0，第二页的最后那个数是页高
+  const env = loadContent('abc', {
+    blocks: [
+      fakeBlock('chapter08.xhtml-356-0', 1281, [[356, '甲']]),
+      fakeBlock('chapter08.xhtml-2851-1281', 1281, [[2851, '乙']]),
+      fakeBlock('chapter08.xhtml-5728-2562', 1281, [[5728, '丙']]),
+      fakeBlock('chapter08.xhtml-8902-3843', null, [[8902, '丁']]), // 读不到页高：序号为 null
+    ],
+  });
+  const pages = env.ofType(MSG.PAGES).flatMap((m) => plain(m.pages));
+  assert.deepEqual(
+    pages.map((p) => [p.pageId, p.chapterId, p.beginOffset, p.pxTop, p.pageHeight, p.pageIndex]),
+    [
+      ['chapter08.xhtml-356-0', 'chapter08.xhtml', 356, 0, 1281, 0],
+      ['chapter08.xhtml-2851-1281', 'chapter08.xhtml', 2851, 1281, 1281, 1],
+      ['chapter08.xhtml-5728-2562', 'chapter08.xhtml', 5728, 2562, 1281, 2],
+      ['chapter08.xhtml-8902-3843', 'chapter08.xhtml', 8902, 3843, 0, null],
+    ],
+  );
+  assert.deepEqual(pages[1].glyphs.map((g) => [g.o, g.l, g.c, g.fs]), [[2851, 3, '乙', 20]]);
 });

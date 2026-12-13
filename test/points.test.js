@@ -31,13 +31,13 @@ const CH3 = 'Section0003.xhtml';
 const CH4 = 'Section0004.xhtml';
 const CH10 = 'Section0010.xhtml';
 
-// 页 id：<章节id>-<起始偏移>-<页底像素>
-const pg = (ch, begin, bottom = 1000) => `${ch}-${begin}-${bottom}`;
+// 页 id：<章节id>-<起始偏移>-<页顶像素>
+const pg = (ch, begin, top = 1000) => `${ch}-${begin}-${top}`;
 const map = (obj) => new Map(Object.entries(obj));
 
-test('pageOrder：解析章节、起始偏移、页底，解析不了返回 null', () => {
-  assert.deepEqual(pageOrder(pg(CH3, 120, 2000)), { section: CH3, begin: 120, bottom: 2000 });
-  assert.deepEqual(pageOrder('Text/ch1.html-0-900'), { section: 'Text/ch1.html', begin: 0, bottom: 900 });
+test('pageOrder：解析章节、起始偏移、页顶，解析不了返回 null', () => {
+  assert.deepEqual(pageOrder(pg(CH3, 120, 2000)), { section: CH3, begin: 120, top: 2000 });
+  assert.deepEqual(pageOrder('Text/ch1.html-0-900'), { section: 'Text/ch1.html', begin: 0, top: 900 });
   for (const bad of ['', 'abc', 'Section1.xhtml-1', 'Section1.xhtml-a-b', null, undefined, 5, {}]) {
     assert.equal(pageOrder(bad), null, String(bad));
   }

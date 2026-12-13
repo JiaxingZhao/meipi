@@ -1,12 +1,13 @@
 // 分段：把同一章的若干页数据切成段落。纯函数，不依赖 DOM 和 chrome。
 //
 // 输入的 Page 结构（由 content.js 生成）：
-//   { pageId, chapterId, beginOffset, pxBottom, pageHeight, pageIndex,
+//   { pageId, chapterId, beginOffset, pxTop, pageHeight, pageIndex,
 //     glyphs: [{ o, l, c, x, y, w, t, h, fs }], images: [{ o, x, y, w, h }] }
+//   pxTop 是页块 id 最后那个数（这一页顶端在章内的像素位置），pageIndex 是章内第几页，章节第一页为 0。
 // 输出的 Paragraph 结构：
 //   { id, chapterId, start, end, text, kind, pageIds, signals, partialStart, partialEnd, firstPageIndex, units }
 //   firstPageIndex 是段落第一个字所在页的 pageIndex（章内第几页，从 0 开始），页数据里没有 pageIndex 时为 null。
-//   跨页的段落取起始页。侧边栏用它显示"第几页"。
+//   跨页的段落取起始页。分段用它判断已加载的第一段是不是完整段落：章节第一页上的第一段一定是。
 //   units 是正文段落按句子切出来的单元 [{ start, end, text }]（见 units.js），标题段落为空数组。
 
 import { SEGMENT } from './config.js';

@@ -37,7 +37,7 @@ export function chapterComparator(staticByChapter) {
 // 把已加载的页按书序排好，返回页 id 数组。
 //   pagesByChapter：Map(章节 id -> 页 id 数组)，侧边栏的 pagesByChapterMap()。
 //   compare：章节比较函数。
-// 先按 compare 排章，同一章内按页 id 里的起始偏移，再按页底像素。解析不了的页 id 丢掉，重复的只留一个。
+// 先按 compare 排章，同一章内按页 id 里的起始偏移，再按页顶像素。解析不了的页 id 丢掉，重复的只留一个。
 export function orderLoadedPages(pagesByChapter, compare = compareChapters) {
   const seen = new Set();
   const rows = [];
@@ -51,7 +51,7 @@ export function orderLoadedPages(pagesByChapter, compare = compareChapters) {
       rows.push({ id, o });
     }
   }
-  rows.sort((x, y) => compare(x.o.section, y.o.section) || x.o.begin - y.o.begin || x.o.bottom - y.o.bottom);
+  rows.sort((x, y) => compare(x.o.section, y.o.section) || x.o.begin - y.o.begin || x.o.top - y.o.top);
   return rows.map((r) => r.id);
 }
 

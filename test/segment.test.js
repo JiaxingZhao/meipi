@@ -236,6 +236,12 @@ test('partialStart：范围内第一段按 pageIndex、缩进、标题判断', (
   // 不是第一页，也没有缩进：可能是上一页延续下来的半截
   page = makePage({ pageIndex: 2, lines: [{ text: chars(10, 0) }, { text: chars(4, 1) }] });
   assert.equal(segmentChapter([page]).paragraphs[0].partialStart, true);
+  // 章内第二页（pageIndex 1）也一样。v0.25 以前第二页的序号被算成 0，页首接着第一页的半截被当成了完整段落
+  page = makePage({ pageIndex: 1, lines: [{ text: chars(5, 0) }, { text: chars(10, 1), x: 80, gapBefore: 9 }] });
+  assert.deepEqual(
+    segmentChapter([page]).paragraphs.map((p) => p.partialStart),
+    [true, false],
+  );
 
   // 不是第一页，但首字有缩进
   page = makePage({ pageIndex: 2, lines: [{ text: chars(8, 0), x: 80 }, { text: chars(10, 1) }] });
@@ -395,13 +401,15 @@ test('跨页段落：units 的 offset 取真实字的 offset，句子可以跨�
 // ---------- 重新分页：新旧版式的页重叠时删掉旧页 ----------
 
 // 同一段正文按某种版式分页：lines 是全部的行，groups 是每页放几行，页和页首尾相接（下一页的 beginOffset 等于上一页的 endOffset）。
-// 不同版式用不同的 pageHeight，页底像素不同，页 id 就不同，和真实的重新分页一样。
+// 不同版式用不同的 pageHeight，页顶像素不同，页 id 就不同，和真实的重新分页一样。
+// 页从章内第二页（pageIndex 1）排起：章节第一页的页顶像素总是 0，两套版式的第一页 id 相同，
+// 重新分页后按 id 直接覆盖（见 mergePages），这里要测的是 id 不同、偏移范围交错的页。
 function paginate(lines, groups, pageHeight, chapterId) {
   const pages = [];
   let at = 0;
   let begin = 0;
   groups.forEach((n, i) => {
-    const page = makePage({ chapterId, beginOffset: begin, pageIndex: i, pageHeight, lines: lines.slice(at, at + n) });
+    const page = makePage({ chapterId, beginOffset: begin, pageIndex: i + 1, pageHeight, lines: lines.slice(at, at + n) });
     pages.push(page);
     begin = page.endOffset;
     at += n;
@@ -466,7 +474,7 @@ test('overlappedPages：新版式的页和旧版式的几页交错重叠时，�
   assert.deepEqual(overlappedPages(existing, [b[3]]), [a[2].pageId]);
   // b2 是第 3-5 行，碰旧版式第一页（第 3 行）和第二页（第 4-5 行）
   assert.deepEqual(overlappedPages(existing, [b[1]]).sort(), [a[0].pageId, a[1].pageId].sort());
-  // 起始偏移相同、页底像素不同也算重叠：a[0] 和 b[0] 都从 0 开始
+  // 起始偏移相同、页顶像素不同也算重叠：a[0] 和 b[0] 都从 0 开始
   assert.equal(a[0].beginOffset, b[0].beginOffset);
   assert.notEqual(a[0].pageId, b[0].pageId);
   // 已有的页可以是数组

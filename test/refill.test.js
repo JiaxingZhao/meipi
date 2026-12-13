@@ -15,7 +15,7 @@ const S1 = 'Section1.xhtml';
 const S2 = 'Section2.xhtml';
 const S10 = 'Section10.xhtml';
 
-// 页 id：<章节id>-<起始偏移>-<页底像素>，第 i 页的偏移和页底都随 i 增大
+// 页 id：<章节id>-<起始偏移>-<页顶像素>，第 i 页的偏移和页顶都随 i 增大
 const page = (ch, i) => `${ch}-${i * 100}-${i * 1000}`;
 const pages = (ch, from, to) => Array.from({ length: to - from + 1 }, (_, k) => page(ch, from + k));
 
@@ -62,7 +62,7 @@ test('chapterComparator：只有一边在表里时退回 compareChapters', () =>
 
 // ---------- orderLoadedPages ----------
 
-test('orderLoadedPages：跨章按章排，同一章内按起始偏移再按页底像素', () => {
+test('orderLoadedPages：跨章按章排，同一章内按起始偏移再按页顶像素', () => {
   const byChapter = new Map([
     [S2, [page(S2, 2), page(S2, 1)]],
     [S1, [`${S1}-500-3000`, `${S1}-100-2000`, `${S1}-100-1000`]],

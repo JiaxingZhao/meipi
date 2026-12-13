@@ -2,7 +2,7 @@
 // 不碰 DOM、不碰 chrome，也不依赖时间。
 //
 // 几个约定：
-// 页 id 的格式是 <章节id>-<起始偏移>-<页底像素>（见 config.js 的 PAGE_ID_RE），
+// 页 id 的格式是 <章节id>-<起始偏移>-<页顶像素>（见 config.js 的 PAGE_ID_RE），
 // 同一章里按起始偏移排序就是阅读顺序，章节之间按章节 id 里的数字排序。
 // 段落 id 是 'p' + 章内字节偏移，不同章之间会重复，所以凡是跨章的地方都要带上章节 id。
 // 要点是 { point, ids }，ids 是要点出自的段落 id。
@@ -11,11 +11,11 @@
 
 import { PAGE_ID_RE } from './config.js';
 
-// 从页 id 解析出 { section, begin, bottom }：章节 id、起始偏移、页底像素。解析不了返回 null。
+// 从页 id 解析出 { section, begin, top }：章节 id、起始偏移、页顶像素。解析不了返回 null。
 export function pageOrder(pageId) {
   const m = PAGE_ID_RE.exec(typeof pageId === 'string' ? pageId : '');
   if (!m) return null;
-  return { section: m[1], begin: Number(m[2]), bottom: Number(m[3]) };
+  return { section: m[1], begin: Number(m[2]), top: Number(m[3]) };
 }
 
 // 章节 id 里的第一段数字，用来给章节排序，如 Section0012.xhtml 得到 12。没有数字返回 null。
@@ -33,7 +33,7 @@ export function compareChapters(a, b) {
   return a < b ? -1 : 1;
 }
 
-// 把页 id 按书序排好（先章节，再起始偏移，再页底像素），解析不了的丢掉，去重。
+// 把页 id 按书序排好（先章节，再起始偏移，再页顶像素），解析不了的丢掉，去重。
 function sortPages(pageIds) {
   const seen = new Set();
   const rows = [];
@@ -45,7 +45,7 @@ function sortPages(pageIds) {
     rows.push({ id, o });
   }
   rows.sort(
-    (x, y) => compareChapters(x.o.section, y.o.section) || x.o.begin - y.o.begin || x.o.bottom - y.o.bottom,
+    (x, y) => compareChapters(x.o.section, y.o.section) || x.o.begin - y.o.begin || x.o.top - y.o.top,
   );
   return rows.map((r) => r.id);
 }

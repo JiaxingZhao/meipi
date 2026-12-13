@@ -171,16 +171,20 @@
       images.push({ o, x: num(im, 'x', 0), y: num(im, 'y', 0), w: num(im, 'width', 0), h: num(im, 'height', 0) });
     }
 
+    // 页块 id 最后那个数是这一页顶端在章内的像素位置：章节第一页是 0，第二页是页高，依此类推，
+    // 所以章内页序号 = 它除以页高，第一页是 0。
+    // v0.25 以前把它当成页底，序号多减了 1，第一页算成 -1、第二页算成 0；分段把序号为 0 的页当成章首，
+    // 侧边栏拿到的页从第二页开始时，第二页页首接着第一页的半截段落被当成完整段落发给了模型。
     const beginOffset = parseInt(m[2], 10);
-    const pxBottom = parseInt(m[3], 10);
+    const pxTop = parseInt(m[3], 10);
     const pageHeight = num(svg, 'height', 0);
     return {
       pageId: el.id,
       chapterId: m[1],
       beginOffset,
-      pxBottom,
+      pxTop,
       pageHeight,
-      pageIndex: pageHeight > 0 ? Math.round(pxBottom / pageHeight) - 1 : null,
+      pageIndex: pageHeight > 0 ? Math.round(pxTop / pageHeight) : null,
       glyphs,
       images,
     };
