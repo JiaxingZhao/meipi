@@ -127,29 +127,37 @@ test('要点清单消息是固定字符串，写明最多 8 条、不收练习�
   assert.ok(a.includes('{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}'));
 });
 
-test('PROMPT_VERSION 是 13（版本 13：并列条目要一起判断划线）', () => {
-  assert.equal(PROMPT_VERSION, 13);
+test('PROMPT_VERSION 是 14（版本 14：并列条目的划线规则补上判断标准和 minor 一致，小节名单的开头加上例外）', () => {
+  assert.equal(PROMPT_VERSION, 14);
 });
 
-test('SYSTEM_PROMPT 说明并列的一组条目要一起判断划线：每条点明内容的那句要么都划要么都不划，放进同一类，分批时照前面的划法', () => {
+test('SYSTEM_PROMPT 说明并列的一组条目要一起判断划线：有一条值得划就每条都划，放进同一类、minor 相同，序数词不算指代，跨批照已经发过的划', () => {
   const lines = SYSTEM_PROMPT.split('\n');
-  const rule = lines.find((l) => l.includes('并列的一组条目'));
+  const rule = lines.find((l) => l.includes('并列的一组条目（定义见 skippable）'));
   assert.ok(rule, '找得到并列条目的划线规则');
   for (const word of [
-    '列表的各项、几个步骤，或者"第一……第二……第三……"这样逐条讲的内容',
-    '要一起判断划线',
-    '每一条里点明这一条讲什么的那句，要么都划，要么都不划，一起划时放进同一类',
-    '这组条目里有的在前面批次已经发过时，后面的条目照前面的划法划',
+    '划线要一致，判断时把整组一起看',
+    '每一条里点明这一条讲什么的那句，有一条值得划，就每条都划；都不值得划时，每条都不划',
+    '都划时放进同一类，是否放进 minor 也要相同',
+    '几条写在同一段里时，这一段的要点句可以超过两句',
+    '条目开头的"第一""其次""最后"不算指代前文的词',
+    '条目里其他的句子照常按划线的标准判断',
+    '这组条目有的在前面批次已经发过时，照已经发过的条目划：那一句划没划、放在哪一类、在不在 minor 里，都和它们相同',
   ]) {
     assert.ok(rule.includes(word), word);
   }
-  // 规则在 key 说明里：排在"宁少勿多"那行之后，"另外输出"之前，这样它是对"一段通常一两句"的补充
+  // v0.28 的"要么都划，要么都不划"没有选择标准，"后面的条目照前面的划法"对不上补充轮，都已换掉
+  assert.ok(!SYSTEM_PROMPT.includes('后面的条目照前面的划法划'));
+  // 规则在 key 说明里：排在"宁少勿多"那行之后，"另外输出"之前，这样它是对"一段通常一两句"的补充；
+  // 也排在"指代前文"那行之前，序数词的例外先于那条规则出现
   const iRule = lines.indexOf(rule);
-  assert.ok(lines.findIndex((l) => l.includes('宁少勿多')) < iRule);
-  assert.ok(iRule < lines.findIndex((l) => l.startsWith('另外输出')));
   assert.ok(lines.findIndex((l) => l.startsWith('- key：')) < iRule);
-  // skippable 那条"一组条目要一起判断"仍在，并列条目的划线规则是另加的一行
-  assert.ok(SYSTEM_PROMPT.includes('连在一起的一组条目（列表的各项、几个步骤）要一起判断，skippable 保持一致'));
+  assert.ok(lines.findIndex((l) => l.includes('宁少勿多')) < iRule);
+  assert.ok(iRule < lines.findIndex((l) => l.includes('划线句要单独读得懂')));
+  assert.ok(iRule < lines.findIndex((l) => l.startsWith('另外输出')));
+  // "并列的一组条目"只在 skippable 里定义一次，划线规则引用它
+  assert.equal(SYSTEM_PROMPT.split('并列的一组条目指').length - 1, 1);
+  assert.ok(!SYSTEM_PROMPT.includes('连在一起的一组条目'));
 });
 
 test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须单独读得懂，半句要么同一句一起划要么都不划；sectionTop 的重点句也一样', () => {
@@ -485,7 +493,7 @@ test('SYSTEM_PROMPT 说明 skippable 的标准：读者不读不会少知道什�
   assert.ok(i >= 0);
   assert.ok(lines[i].includes('读者不读这一段，不会少知道什么，也不影响看懂后面的内容，填 true；否则填 false。拿不准时填 false。'));
   // 两条通用规则放在两张清单前面，免得和"可以填 true"的清单项同一缩进、被读成可以填 true 的两类
-  assert.ok(lines[i + 1].startsWith('  连在一起的一组条目（列表的各项、几个步骤）要一起判断'));
+  assert.ok(lines[i + 1].startsWith('  并列的一组条目要一起判断，skippable 保持一致'));
   assert.equal(lines[i + 2], '  下面的段落填 false：');
   const block = lines.slice(i, lines.findIndex((l) => l.startsWith('- reason：'))).join('\n');
   for (const word of [
@@ -497,7 +505,9 @@ test('SYSTEM_PROMPT 说明 skippable 的标准：读者不读不会少知道什�
     '下面的段落可以填 true：',
     'repeat 和 filler。',
     'evidence 和 example：它支撑的论点在前文已经讲清楚',
-    '连在一起的一组条目（列表的各项、几个步骤）要一起判断，skippable 保持一致',
+    '并列的一组条目要一起判断，skippable 保持一致，不要只跳过其中几条：有一条不能跳过，整组都填 false，前面批次已经发过的条目也算',
+    // v0.29 起"并列的一组条目"只在这里定义一次，key 里的划线规则引用它
+    '并列的一组条目指作者逐条列出的几个观点、原因、问题、做法或步骤，比如列表的各项，或者"第一……第二……第三……"这样逐条讲的内容，可以都写在一段里，也可以每条占一段',
     '拿不准时填 false。',
   ]) {
     assert.ok(block.includes(word), word);
@@ -569,13 +579,13 @@ test('buildBatchMessage：小节名单在段落之后、结尾句之前，每节
     [
       '[p110] 第一段的文字。',
       '[p200] 第二段的文字。',
-      '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句。每行是一个小节的小标题和它的全部段落 id：',
+      '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句，没有明确核心的小节不给。每行是一个小节的小标题和它的全部段落 id：',
       '- 「第一节 起点」：p26673、p26931、p27689',
       '- （没有小标题）：p27700、p28100',
       BATCH_TAIL,
     ].join('\n'),
   );
-  assert.equal(SECTIONS_HEAD, '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句。每行是一个小节的小标题和它的全部段落 id：');
+  assert.equal(SECTIONS_HEAD, '下面这些小节已经结束，请在 sectionTop 里给出每节的重点句，没有明确核心的小节不给。每行是一个小节的小标题和它的全部段落 id：');
   // 名单列出这一节的全部段落 id，不是首尾两个
   assert.ok(!msg.includes(' 到 '));
   // 名单行不会被当成段落行

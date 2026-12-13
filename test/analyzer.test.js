@@ -1174,11 +1174,11 @@ test('新建的 session 带当前的 promptVersion，并随 persist 写入存储
   assert.equal(emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }).promptVersion, PROMPT_VERSION);
   await analyzer.analyzePending(CH, paras(1));
   assert.equal(storage.map.get(SKEY).promptVersion, PROMPT_VERSION);
-  assert.equal(PROMPT_VERSION, 13);
+  assert.equal(PROMPT_VERSION, 14);
 });
 
-test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2、v0.6 的版本号 4、v0.8 的版本号 5、v0.9 的版本号 6、v0.11 的版本号 7、v0.14 的版本号 8、v0.15 的版本号 9、v0.19 的版本号 10、v0.22 的版本号 11、v0.26 的版本号 12 和其他版本号都一样', async () => {
-  for (const version of [undefined, 1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, '6', '7', '8', '9', '10', '11', '12', '13', null]) {
+test('promptVersion 与当前不同的旧 session 被丢弃：没有这个字段（v0.1 的旧数据）、v0.2 的版本号 2、v0.6 的版本号 4、v0.8 的版本号 5、v0.9 的版本号 6、v0.11 的版本号 7、v0.14 的版本号 8、v0.15 的版本号 9、v0.19 的版本号 10、v0.22 的版本号 11、v0.26 的版本号 12、v0.28 的版本号 13 和其他版本号都一样', async () => {
+  for (const version of [undefined, 1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, '6', '7', '8', '9', '10', '11', '12', '13', '14', null]) {
     const storage = mockStorage();
     const old = {
       bookKey: BOOK,
