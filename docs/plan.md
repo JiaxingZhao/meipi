@@ -39,7 +39,7 @@ div.reader-book-wrapper
 
 - 每个字是一个 `<text>`，文字内容就是这个字。
 - `offset`/`len`：中文是 3，ASCII 是 1，所以 offset 应该是该字在章节源文件里的 UTF-8 字节位置。两个相邻字之间 offset 不连续，说明中间有 HTML 标签。
-- 页块 id 的格式是 `<章节id>-<起始偏移>-<页底像素>`，正则写成 `^(.+?\.x?html)-(\d+)-(\d+)$`。页底像素是页高（svg height，1289）的整数倍，所以 `页序号 = round(页底像素 / 页高) - 1`，第一页的序号是 0。
+- 页块 id 的格式是 `<章节id>-<起始偏移>-<页底像素>`，正则写成 `^(.+?\.x?html)-(\d+)-(\d+)$`。页底像素是页高（svg height，1289）的整数倍，所以 `页序号 = round(页底像素 / 页高) - 1`，第一页的序号是 0。（v0.25 更正：最后那个数是页顶像素，章节第一页是 0，页序号应为 `round(页顶像素 / 页高)`，见第 32 节。）
 - DOM 里只保留当前章附近的约 9 页，翻页时会增删页块，是一个滑动窗口。页面接口一次返回 4 页，返回内容是加密的。插件只读 DOM，不调用这个接口，也不解密。
 - 章节容器带 `user-select: none`，但这不影响内容脚本读取。
 - 用户装了 Relingo 插件，它会改这些页块，比如加 `data-relingo-block="true"`。插件必须忽略 Relingo 造成的 DOM 变动。
@@ -112,7 +112,7 @@ LLM 调用放在侧边栏页面里，不放 service worker。原因是 MV3 的 s
 ```
 Glyph = { o, l, c, x, y, w, t, h, fs }   offset、len、字符、x、y、width、top、height、字号
 Image = { o, x, y, w, h }
-Page  = { pageId, chapterId, beginOffset, pxBottom, pageHeight, pageIndex, glyphs: Glyph[], images: Image[] }
+Page  = { pageId, chapterId, beginOffset, pxBottom, pageHeight, pageIndex, glyphs: Glyph[], images: Image[] }   // v0.25 起 pxBottom 改名 pxTop，见第 32 节
 Book  = { key, title, url }
 ```
 
@@ -2035,4 +2035,54 @@ pending 里包含半截结尾，所以翻到一页、它的最后一段还没加
 3. `docs: 补充 v0.24 侧边栏只跟自己所在的窗口，版本号改为 0.24.0`（17679b9）：`manifest.json`、`package.json`、`docs/development.md`、`docs/plan.md`。
 4. `fix(sidepanel): 找标签页进行中又来的调用也等这一轮做完`（2f230fb）：`sidepanel.js`、`docs/development.md`、`docs/plan.md`。复查时发现第 2 笔里进行中又来的调用会马上返回，初始化可能在快照到之前就整体渲染，改成返回正在执行的那一轮；步骤 26 补上要留意的快照日志。
 5. `feat(trace): 连续拿不到快照时不管触发原因是否相同都合并成一条，按原因分别计数`（148b1e1）：`trace.js`、`trace.test.js`、`sidepanel.js`。
-6. `docs: 补充调试日志按原因分别计数的说明`：`docs/development.md`、`docs/plan.md`。
+6. `docs: 补充调试日志按原因分别计数的说明`（067a800）：`docs/development.md`、`docs/plan.md`。
+
+## 32. v0.25：章内页序号改正，清掉跨页段落的碎片结果
+
+### 32.1 背景
+
+用户截图：章节第一页（左页，章标题所在页）最后一段跨到第二页（右页），右页页首只剩一句几个字的段尾，这几个字变灰了，侧边栏段落 tab 里单独有一张卡片，判成"修饰过渡、可跳过"，理由是"承接上文的过渡短语"；左页上这一段的前大半没有任何划线。
+
+调试信息里的页列表：这一章的页 id 依次是 `chapter08.xhtml-356-0`、`chapter08.xhtml-2851-1281`、`chapter08.xhtml-5728-2562`……，idx 一列是 -1、0、1、2、3。分段预览里这一段是完整的一段（2449 之后直接是 2899，中间没有以 2851 开头的段落），批次日志里有一批 1 段 140 字，正是这整段的补充分析。
+
+### 32.2 原因
+
+- 页块 id 最后那个数是页顶像素，章节第一页是 0。第 1 节按页底像素理解，`content.js` 算 `round(px / 页高) - 1`，第一页成了 -1，第二页成了 0。
+- `segment.js` 判断已加载的第一段是不是完整段落时，把"所在页序号为 0"当成章首页（章首页的第一段一定完整）。序号错位后，第二页被当成了章首页。
+- 打开或重开侧边栏时，阅读器的滑动窗口里常常已经没有章节第一页，侧边栏拿到的页从第二页开始，第二页页首接着第一页的那一小截就被当成完整段落（`partialStart` 为 false）发给了模型。模型只看到几个字，判成可跳过。
+- 之后往回翻、第一页加载回来，分段恢复正常，整段（id 是它在第一页的起点）作为补充轮分析了一次。但那一小截的结果（id 是第二页的起点）还在存储里，内容脚本按结果存下的范围画线，不看当前分段，所以那几个字一直是灰的，侧边栏也一直有那张卡片。
+
+页序号只用在这一处判断和调试信息的页列表上，别的地方不受影响。
+
+### 32.3 改法
+
+- `content.js`：`pxBottom` 改名 `pxTop`，`pageIndex = round(pxTop / pageHeight)`，章节第一页为 0。`points.js` 解析页 id 得到的 `bottom` 改名 `top`，只用于排序，结果不变；各处"页底像素"的说明改成"页顶像素"。
+- 碎片结果：一条结果的范围被另一条起点更靠前的结果完全盖住（`r.start < x.start` 且 `r.end >= x.end`），x 就是碎片。正确分段出来的段落互不重叠，所以这样判断不会误伤；部分重叠的两条都留着。
+  - `analyzer.js` 新增 `coveredResults(results)`（碎片 id 到盖住它的结果 id 的映射，盖住它的不止一条时取结束最靠后的）和 `dropCoveredResults(session)`：删掉碎片；要点和本章清单里引用碎片的出处改成盖住它的那段（去重）；小节重点记录里选在碎片上的句子去掉（那句的 3 级划线本来就记在碎片的结果里）。
+  - 读入本章（`loadSession`）时清一次，有删掉的就写回存储（正文上画线读的是存储里的结果）；每批结果写完、应用小节重点之前再清一次。删掉时调试日志记一条操作"清掉碎片结果"，写章节 id 和段落 id。
+  - 整段还没分析时不删，那一小截照旧显示，等整段分析完再清，不会出现空档。
+- 被盖住的段落不再分析：`sections.js` 新增 `coveredByResult(p, results)`，`selectCandidates` 排除这样的段落，`readySections` 和 `sectionTopStatus` 把它算作"永远不会分析"（有着落）。否则当前分段里如果还切出那一小截，清掉它的结果后它会再被分析一次，分析完又被清掉，反复发请求。
+
+提示词没动，`PROMPT_VERSION` 不变。
+
+已知没处理的两种情况：
+- 整段当初是作为半截结尾（`partialEnd`）分析的（章节切换或生成清单时会这样），它存下的终点停在第一页，盖不住第二页页首那一小截，碎片不会被清掉。这时用"清除本章缓存"重新分析这一章。
+- 当前分段里如果还切出被盖住的那一小截，侧边栏段落 tab 里它的卡片会一直显示"待分析"（`statusOf` 没有为它单列状态）。只影响显示，不会发请求；页序号改正之后只在分段判断出错的少数版式下出现。
+
+### 32.4 测试
+
+- `test/static-pages.test.js`：content.js 的 vm 测试环境可以放假的页块，新增 1 条，按实际的页 id 格式检查 `pxTop` 和 `pageIndex`（章节第一页为 0，读不到页高时为 null）。这条在旧公式下失败。
+- `test/segment.test.js`：`partialStart` 那条补上章内第二页、页首没有缩进的情况；重新分页的测试数据从章内第二页排起（章节第一页的页顶像素总是 0，两套版式的第一页 id 相同，按 id 直接覆盖）。`test/helpers.js` 的 `makePage` 按页顶像素生成页 id。
+- `test/sections.test.js` 新增 2 条：`coveredByResult` 的各种情况；被盖住的段落在小节里算有着落。
+- `test/analyzer.test.js` 新增 7 条：`coveredResults`、`dropCoveredResults`、`selectCandidates` 排除被盖住的段落、读入时清理并写回存储和记日志、没有碎片时不写存储、整段分析完一起清掉碎片、整段已有结果时碎片段落不再发请求。
+- 全部测试 791 条变成 801 条。
+
+### 32.5 要在浏览器里验证的点
+
+见 `docs/development.md` 的步骤 27：页列表的 idx 从 0 开始；出过问题的那一页刷新后不再变灰，日志里有一行"清掉碎片结果"；重开侧边栏时拿到的页不从章节第一页开始，第一段显示"头半"，不会被分析。
+
+### 32.6 提交
+
+1. `fix(content): 页序号按页 id 里的页顶像素算，章节第一页为 0`（a1657fb）：`content.js`、`segment.js`、`points.js`、`refill.js`、`config.js` 的说明和对应测试。
+2. `fix(analyzer): 清掉被整段结果盖住的碎片结果，被盖住的段落不再分析`（6604f16）：`analyzer.js`、`sections.js` 和对应测试。
+3. `docs: 补充 v0.25 章内页序号和碎片清理，版本号改为 0.25.0`：`manifest.json`、`package.json`、`docs/development.md`、`docs/plan.md`。
