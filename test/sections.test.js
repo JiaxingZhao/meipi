@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { sectionsOf, readySections, sectionTopStatus } from '../src/lib/sections.js';
+import { sectionsOf, readySections, sectionTopStatus, coveredByResult } from '../src/lib/sections.js';
 import { ANALYZE } from '../src/lib/config.js';
 
 // 构造段落。id 是 'p' + 序号，len 是正文字数。
@@ -189,6 +189,33 @@ test('readySections：失败次数用完的段落永远不会分析，不拦着�
   assert.deepEqual(readySections(TWO, { results: {}, failures: { p1: 2, p2: 3 }, maxFailures: 2 }), []);
   // 默认的 maxFailures 取 ANALYZE.maxFailures
   assert.deepEqual(readySections(TWO, { results: resultsOf('p1'), failures: { p2: ANALYZE.maxFailures } }).map((s) => s.id), ['p1']);
+});
+
+// 带偏移的段落：p2 落在 p1 的结果范围里面，是当初页不全时切出来的碎片（v0.25）
+const ranged = (n, start, end) => text(n, 100, { start, end });
+const COVER = [head(0, 'A'), ranged(1, 100, 400), ranged(2, 300, 400), head(3, 'B'), ranged(4, 500, 600)];
+
+test('coveredByResult：段落被一条起点更靠前的结果完全盖住才算；部分重叠、起点相同、缺偏移都不算', () => {
+  const results = { p1: { start: 100, end: 400 } };
+  assert.equal(coveredByResult({ start: 300, end: 400 }, results), true);
+  assert.equal(coveredByResult({ start: 300, end: 350 }, results), true);
+  assert.equal(coveredByResult({ start: 300, end: 450 }, results), false); // 终点在外面
+  assert.equal(coveredByResult({ start: 100, end: 300 }, results), false); // 起点相同，就是它自己
+  assert.equal(coveredByResult({ start: 50, end: 90 }, results), false);
+  assert.equal(coveredByResult({ start: 300 }, results), false);
+  assert.equal(coveredByResult({ start: 300, end: 400 }, { bad: { start: 'x', end: 400 }, nil: null }), false);
+  assert.equal(coveredByResult(null, results), false);
+  assert.equal(coveredByResult({ start: 300, end: 400 }, null), false);
+});
+
+test('readySections、sectionTopStatus：被更前面的结果盖住的段落永远不会分析，算有着落', () => {
+  const results = { p1: { start: 100, end: 400, label: 'evidence', skippable: false } };
+  assert.deepEqual(readySections(COVER, { results }).map((s) => s.id), ['p1']);
+  assert.equal(sectionTopStatus(COVER, 'p1', { results }).kind, 'ready');
+  // 盖不住时照常等它分析
+  const short = { p1: { start: 100, end: 350, label: 'evidence', skippable: false } };
+  assert.deepEqual(readySections(COVER, { results: short }), []);
+  assert.equal(sectionTopStatus(COVER, 'p1', { results: short }).kind, 'waiting');
 });
 
 test('readySections：done 里的小节不再 ready，done 可以是 Set、数组或以小节 id 为键的对象', () => {

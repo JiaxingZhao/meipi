@@ -28,11 +28,12 @@
 // 预加载通常领先于阅读位置，被改动的多半是读者还没读到的页。
 //
 // onTrace(event)：可选的跟踪回调，侧边栏用它记按时间排的调试日志。事件是普通对象，字段只有 id、数量、字数、耗时、错误文字，
-// 不含正文、提示词和模型输出。回调抛错只在控制台警告，不影响分析。事件有四种：
+// 不含正文、提示词和模型输出。回调抛错只在控制台警告，不影响分析。事件有五种：
 //   round-start  一轮开始（选好段落、算完留后之后）：chapterId、candidates、held、includeTrailing、holdLastPage、supplement、batches
 //   round-end    一轮结束（正常、出错、会话被清除时提前返回都有）：chapterId、error
 //   request-start  每次请求发出之前：kind（batch、section、checklist）、chapterId、paragraphIds、pageIds、chars、contextChars、supplement、sections
 //   request-end    每次写批次日志时：kind、chapterId、ms、paragraphs、chars、contextChars、usage、ok、error、sections、tops、results
+//   action       清掉碎片结果时（见 coveredResults）：name 为"清掉碎片结果"，detail 是章节 id 和删掉的段落 id
 //   内容为空时 callModel 里的重试算同一次请求，不单独通知；输出被截断拆成两半时，每一半各发一次请求。
 //
 // session 里记着 promptVersion。读出来的 session 版本与当前 PROMPT_VERSION 不一致（包括没有这个字段的
@@ -43,7 +44,7 @@ import { ANALYZE, DEFAULT_SETTINGS, LABEL_IDS, MARK_TYPE_IDS, resultKey, session
 import { termKey, termsInText } from './points.js';
 import { PROMPT_VERSION, SYSTEM_PROMPT, buildBatchMessage, buildChecklistMessage, buildSectionTopMessage } from './prompt.js';
 import { heldIds } from './refill.js';
-import { readySections } from './sections.js';
+import { coveredByResult, readySections } from './sections.js';
 import { parseModelJson, validateBatch, validateChecklist, validateSectionTop } from './validate.js';
 
 function zeroUsage() {
@@ -165,6 +166,51 @@ export function mergeKeyPoints(list, incoming) {
   return list;
 }
 
+// 碎片结果：范围被另一条起点更靠前的结果完全盖住的结果。返回 Map（碎片 id -> 盖住它的结果 id），按碎片的起点排序。
+// 正确分段出来的段落互不重叠，出现这种情况，是因为分析某一段时侧边栏拿到的页不全，把一个跨页段落从页首切开了，
+// 后半截被当成完整段落分析、存下了结果（v0.25 以前页序号算错，第二页页首就会这样）；之后前一页加载回来，
+// 整段从更前面开始又分析了一次，盖住了那半截。正文上画线是按结果存下的范围画的，不清掉的话，那半截会一直按
+// 只看到半截时的判断画（比如被判成可跳过、变灰）。
+// 只看 start、end 都是有限数的结果。盖住它的结果不止一条时，取结束位置最靠后的那条。
+// 部分重叠（起点在前一条里面、终点在外面）不算，两条都留着。
+export function coveredResults(results) {
+  const rows = Object.entries(results && typeof results === 'object' ? results : {})
+    .filter(([, r]) => r && Number.isFinite(r.start) && Number.isFinite(r.end))
+    .map(([id, r]) => ({ id, start: r.start, end: r.end }))
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+  const out = new Map();
+  let widest = null; // 已经看过的（起点更靠前的）结果里，结束位置最靠后的那条
+  for (const row of rows) {
+    if (widest && widest.start < row.start && widest.end >= row.end) {
+      out.set(row.id, widest.id);
+      continue;
+    }
+    if (!widest || row.end > widest.end) widest = row;
+  }
+  return out;
+}
+
+// 删掉 session 里的碎片结果（见 coveredResults），直接修改 session，返回删掉的 id 数组（按起点排序），没有碎片时是空数组。
+// 引用了碎片的要点和本章清单，出处改成盖住它的那段（去重）；小节重点里选在碎片上的句子去掉，
+// 那句的 3 级划线本来就记在碎片的结果里，跟着一起删了。调用方负责保存。
+export function dropCoveredResults(session) {
+  const covered = coveredResults(session && session.results);
+  if (covered.size === 0) return [];
+  for (const id of covered.keys()) delete session.results[id];
+  const remap = (ids) => [...new Set(ids.map((id) => covered.get(id) || id))];
+  for (const kp of Array.isArray(session.keyPoints) ? session.keyPoints : []) {
+    if (kp && Array.isArray(kp.ids)) kp.ids = remap(kp.ids);
+  }
+  const items = session.checklist && Array.isArray(session.checklist.checklist) ? session.checklist.checklist : [];
+  for (const item of items) {
+    if (item && Array.isArray(item.paragraphIds)) item.paragraphIds = remap(item.paragraphIds);
+  }
+  for (const rec of Object.values(session.sectionTops && typeof session.sectionTops === 'object' ? session.sectionTops : {})) {
+    if (rec && Array.isArray(rec.picks)) rec.picks = rec.picks.filter((pk) => !(Array.isArray(pk) && covered.has(pk[0])));
+  }
+  return [...covered.keys()];
+}
+
 function cleanTexts(list) {
   return [...new Set((Array.isArray(list) ? list : []).filter((x) => typeof x === 'string'))];
 }
@@ -250,7 +296,7 @@ export function summarizeResults(results) {
 }
 
 // 选出这一轮要分析的段落：
-// 正文段落、还没有结果、失败次数不到上限、不是半截开头；
+// 正文段落、还没有结果、失败次数不到上限、不是半截开头、没有被起点更靠前的结果完全盖住（见 sections.js 的 coveredByResult）；
 // includeTrailing 为 false 时，再排除半截结尾（最后一段可能还没加载完）。
 export function selectCandidates(session, paragraphs, { includeTrailing = false, maxFailures = ANALYZE.maxFailures } = {}) {
   return (paragraphs || []).filter(
@@ -259,7 +305,8 @@ export function selectCandidates(session, paragraphs, { includeTrailing = false,
       !Object.hasOwn(session.results, p.id) &&
       (session.failures[p.id] || 0) < maxFailures &&
       !p.partialStart &&
-      (includeTrailing || !p.partialEnd),
+      (includeTrailing || !p.partialEnd) &&
+      !coveredByResult(p, session.results),
   );
 }
 
@@ -413,7 +460,18 @@ export function createAnalyzer({
       await storage.remove(resultKey(bookKey, chapterId));
       onChange(chapterId);
     }
+    // 以前存下的碎片结果（见 coveredResults）读入时就清掉，并且写回存储：正文上的画线读的是存储里的结果，只改内存不够。
+    const dropped = dropCoveredResults(session);
+    if (dropped.length) {
+      traceDropped(chapterId, dropped);
+      await persist(session);
+    }
     return session;
+  }
+
+  // 清掉碎片结果时在调试日志里记一条操作，只写段落 id，不含正文。
+  function traceDropped(chapterId, ids) {
+    trace({ type: 'action', name: '清掉碎片结果', detail: `${chapterId}：${ids.join('、')}（被起点更靠前的整段结果盖住）` });
   }
 
   function normalizeTerms(stored) {
@@ -796,6 +854,10 @@ export function createAnalyzer({
     }
     markFailed(session, v.missing);
     mergeKeyPoints(session.keyPoints, v.keyPoints);
+    // 这一批的整段可能盖住了以前存下的碎片结果（见 coveredResults），一起清掉。放在应用 sectionTop 之前：
+    // 选在碎片上的重点句找不到结果，自然不会标上。
+    const dropped = dropCoveredResults(session);
+    if (dropped.length) traceDropped(session.chapterId, dropped);
     if (addTerms(session.chapterId, v.terms)) await persistTerms();
     // 本批的结果写完之后再应用 sectionTop：重点句可能在本批的段落里，也可能在前面批次的段落里（改的是前面那一批的结果）。
     // 本批缺失的段落（v.missing）下次重试时，它所在的小节已经记为处理过，不会再选；缺失很少见，不为它特殊处理。

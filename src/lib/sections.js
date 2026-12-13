@@ -22,6 +22,19 @@ function toSet(value) {
   return new Set();
 }
 
+// 段落 p 是不是已经被一条起点更靠前的结果完全盖住：results 里有一条结果 r，r.start < p.start 且 r.end >= p.end。
+// 正确分段出来的段落互不重叠，出现这种情况，说明 p 的文字已经作为前面那段的一部分分析过了，p 是当初页不全时
+// 切出来的碎片（见 analyzer.js 的 coveredResults）。这样的段落不再分析，在小节里也算有着落：
+// 否则碎片的结果刚被清掉，它又会被当成新段落分析一次，分析完又被清掉，反复发请求。
+// p 自己有结果时这里不管，调用方先判断。start、end 不是有限数的段落和结果都不算。
+export function coveredByResult(p, results) {
+  if (!p || !Number.isFinite(p.start) || !Number.isFinite(p.end)) return false;
+  for (const r of Object.values(results && typeof results === 'object' ? results : {})) {
+    if (r && Number.isFinite(r.start) && Number.isFinite(r.end) && r.start < p.start && r.end >= p.end) return true;
+  }
+  return false;
+}
+
 // 这个段落 id 的结果是不是模型标出来的小标题（label 为 heading）。
 function isHeadingResult(results, id) {
   return Boolean(results && typeof results === 'object' && Object.hasOwn(results, id) && results[id] && results[id].label === 'heading');
@@ -84,7 +97,8 @@ export function sectionsOf(paragraphs, { maxChars, results } = {}) {
 //   2. 每个正文段落都有着落，满足下面任意一条：
 //        results 里已有结果；
 //        在 batchIds 里，也就是这一批正要发送的段落；
-//        永远不会分析：partialStart 为 true，或者 failures[id] 已达到 maxFailures。
+//        永远不会分析：partialStart 为 true，或者 failures[id] 已达到 maxFailures，
+//          或者已经被一条起点更靠前的结果完全盖住（见 coveredByResult）。
 //      partialEnd 的段落不算有着落，除非它有结果或者在 batchIds 里。
 //   3. 不在 done 里。done 是已经处理过的小节 id，Set、数组或以小节 id 为键的对象都行。
 //   4. 至少有一个段落不是"永远不会分析"的：整节都没法分析的小节没有东西可选。
@@ -113,7 +127,7 @@ export function readySections(
         continue;
       }
       const p = byId.get(id);
-      const never = Boolean(p && p.partialStart) || (fail[id] || 0) >= maxFailures;
+      const never = Boolean(p && p.partialStart) || (fail[id] || 0) >= maxFailures || coveredByResult(p, res);
       if (!never) return false; // 还没有着落：没结果、不在这一批里，将来还会分析
     }
     return analyzable;
@@ -161,7 +175,7 @@ export function sectionTopStatus(
   const landed = section.ids.every((id) => {
     if (Object.hasOwn(res, id)) return true;
     const p = byId.get(id);
-    return Boolean(p && p.partialStart) || (fail[id] || 0) >= maxFailures;
+    return Boolean(p && p.partialStart) || (fail[id] || 0) >= maxFailures || coveredByResult(p, res);
   });
   return landed ? out('ready') : out('waiting');
 }

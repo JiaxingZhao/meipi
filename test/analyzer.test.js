@@ -1,6 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createAnalyzer, planBatches, splitBatch, selectCandidates, emptySession, keySentences, summarizeResults, contextAfter } from '../src/lib/analyzer.js';
+import {
+  createAnalyzer,
+  planBatches,
+  splitBatch,
+  selectCandidates,
+  emptySession,
+  keySentences,
+  summarizeResults,
+  contextAfter,
+  coveredResults,
+  dropCoveredResults,
+} from '../src/lib/analyzer.js';
 import { PROMPT_VERSION, SYSTEM_PROMPT, SUPPLEMENT_NOTE, KNOWN_TERMS_HEAD, BATCH_TAIL, SECTIONS_HEAD, CONTEXT_HEAD } from '../src/lib/prompt.js';
 import { ApiError } from '../src/lib/deepseek.js';
 import { ANALYZE, sessionKey, resultKey, termsKey } from '../src/lib/config.js';
@@ -3147,4 +3158,120 @@ test('onTrace：不传时和以前一样（结果、对话历史、批次日志�
   await without.analyzer.analyzePending(CH, paras(3));
   assert.deepEqual(withTrace.storage.map.get(SKEY), without.storage.map.get(SKEY));
   assert.deepEqual(withTrace.storage.map.get(RKEY), without.storage.map.get(RKEY));
+});
+
+// ---------- 碎片结果：被起点更靠前的整段结果盖住的结果（v0.25） ----------
+
+// 存储里的一条结果，范围是 [start, end)
+const storedResult = (start, end, extra = {}) => ({ start, end, label: 'evidence', skippable: false, summary: 's', reason: '', batch: 1, spans: [], ...extra });
+// 存储里的 session，带上给定的结果；画线用的精简结果（RKEY）也一并放好，和真实存储一致
+function storeSession(storage, results, extra = {}) {
+  const s = { ...emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: '示例之书' }), results, ...extra };
+  storage.map.set(SKEY, s);
+  storage.map.set(RKEY, Object.fromEntries(Object.entries(results).map(([id, r]) => [id, { start: r.start, end: r.end, label: r.label, skippable: r.skippable, spans: [] }])));
+}
+const dropActions = (events) => events.filter((e) => e.type === 'action' && e.name === '清掉碎片结果');
+
+test('coveredResults：范围被起点更靠前的结果完全盖住的才是碎片，映射到盖住它的那条；部分重叠、缺偏移的不算', () => {
+  const results = {
+    p100: { start: 100, end: 200 },
+    p150: { start: 150, end: 200 }, // 终点相同也算盖住
+    p160: { start: 160, end: 180 },
+    p190: { start: 190, end: 250 }, // 起点在 p100 里面、终点在外面：部分重叠，不算
+    p210: { start: 210, end: 240 }, // 被 p190 盖住：盖住它的取结束位置最靠后的那条
+    p300: { start: 300, end: 330 },
+    bad: { start: 'x', end: 400 },
+    nil: null,
+  };
+  assert.deepEqual([...coveredResults(results)], [
+    ['p150', 'p100'],
+    ['p160', 'p100'],
+    ['p210', 'p190'],
+  ]);
+  assert.deepEqual([...coveredResults({ p0: { start: 0, end: 30 }, p100: { start: 100, end: 130 } })], []);
+  assert.equal(coveredResults(null).size, 0);
+  assert.equal(coveredResults({}).size, 0);
+});
+
+test('dropCoveredResults：删掉碎片，要点和清单的出处改指向盖住它的那段并去重，选在碎片上的重点句去掉', () => {
+  const session = {
+    ...emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }),
+    results: { p450: storedResult(450, 480), p470: storedResult(470, 480, { skippable: true }), p600: storedResult(600, 630) },
+    keyPoints: [
+      { point: '甲', ids: ['p470'] },
+      { point: '乙', ids: ['p450', 'p470', 'p600'] },
+    ],
+    checklist: { overview: '', checklist: [{ point: '丙', paragraphIds: ['p470', 'p600'] }], covered: [], at: 1 },
+    sectionTops: { p450: { picks: [['p470', 1], ['p450', 2]], at: 1 }, p600: { picks: [], at: 1 } },
+  };
+  assert.deepEqual(dropCoveredResults(session), ['p470']);
+  assert.deepEqual(Object.keys(session.results), ['p450', 'p600']);
+  assert.deepEqual(session.keyPoints, [
+    { point: '甲', ids: ['p450'] },
+    { point: '乙', ids: ['p450', 'p600'] },
+  ]);
+  assert.deepEqual(session.checklist.checklist, [{ point: '丙', paragraphIds: ['p450', 'p600'] }]);
+  assert.deepEqual(session.sectionTops, { p450: { picks: [['p450', 2]], at: 1 }, p600: { picks: [], at: 1 } });
+  // 没有碎片时什么也不改
+  const before = structuredClone(session);
+  assert.deepEqual(dropCoveredResults(session), []);
+  assert.deepEqual(session, before);
+});
+
+test('selectCandidates：被起点更靠前的结果盖住的段落不再分析，免得清掉碎片之后又把它分析一遍', () => {
+  const session = { ...emptySession({ bookKey: BOOK, chapterId: CH, bookTitle: 'x' }), results: { p450: storedResult(450, 480) } };
+  const frag = para(4, { start: 470, end: 480 });
+  const longer = para(5, { start: 475, end: 500 }); // 终点在外面：不算盖住
+  const later = para(6, { start: 600 });
+  assert.deepEqual(selectCandidates(session, [frag, longer, later]).map((p) => p.id), ['p475', 'p600']);
+});
+
+test('碎片结果：读入本章时清掉以前存下的碎片，写回存储（画线用的结果里也没有了），调试日志记一条', async () => {
+  const storage = mockStorage();
+  storeSession(storage, { p450: storedResult(450, 480), p470: storedResult(470, 480, { skippable: true }) }, { keyPoints: [{ point: '甲', ids: ['p470'] }] });
+  const { analyzer, events } = setupTrace({ storage });
+  const session = await analyzer.getSession(CH);
+  assert.deepEqual(Object.keys(session.results), ['p450']);
+  assert.deepEqual(session.keyPoints, [{ point: '甲', ids: ['p450'] }]);
+  assert.deepEqual(Object.keys(storage.map.get(SKEY).results), ['p450']);
+  assert.deepEqual(Object.keys(storage.map.get(RKEY)), ['p450']);
+  const actions = dropActions(events);
+  assert.equal(actions.length, 1);
+  assert.match(actions[0].detail, /p470/);
+  // 再读一次用的是内存里的，不再清、不再记
+  await analyzer.getSession(CH);
+  assert.equal(dropActions(events).length, 1);
+});
+
+test('碎片结果：没有碎片时读入本章不写存储、不记日志', async () => {
+  const storage = mockStorage();
+  storeSession(storage, { p450: storedResult(450, 480), p600: storedResult(600, 630) });
+  const before = structuredClone(storage.map.get(SKEY));
+  const { analyzer, events } = setupTrace({ storage });
+  await analyzer.getSession(CH);
+  assert.deepEqual(storage.map.get(SKEY), before);
+  assert.equal(dropActions(events).length, 0);
+});
+
+test('碎片结果：这一批的整段盖住了以前存下的碎片，写完结果一起清掉', async () => {
+  const storage = mockStorage();
+  storeSession(storage, { p470: storedResult(470, 480, { skippable: true }) }); // 只有页首那半截的结果
+  const { analyzer, client, events } = setupTrace({ storage });
+  const full = para(4, { start: 450, end: 480 }); // 前一页加载回来后，整段从 450 开始
+  const summary = await analyzer.analyzePending(CH, [full]);
+  assert.equal(summary.error, null);
+  assert.deepEqual(client.calls.map((c) => c.ids), [['p450']]);
+  assert.deepEqual(Object.keys(storage.map.get(SKEY).results), ['p450']);
+  assert.deepEqual(Object.keys(storage.map.get(RKEY)), ['p450']);
+  assert.match(dropActions(events)[0].detail, /p470/);
+});
+
+test('碎片结果：整段已经有结果时，分段里还切出来的碎片不会再发请求', async () => {
+  const storage = mockStorage();
+  storeSession(storage, { p450: storedResult(450, 480) });
+  const { analyzer, client } = setupTrace({ storage });
+  const frag = para(4, { start: 470, end: 480 });
+  await analyzer.analyzePending(CH, [frag], { includeTrailing: true });
+  assert.equal(client.calls.length, 0);
+  assert.deepEqual(Object.keys(storage.map.get(SKEY).results), ['p450']);
 });
