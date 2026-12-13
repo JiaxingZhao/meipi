@@ -25,6 +25,7 @@ import { chatJson, testConnection } from '../lib/deepseek.js';
 import { PROMPT_VERSION } from '../lib/prompt.js';
 import { createTraceLog, visibleProgress, formatTrace, clockText, dateTimeText } from '../lib/trace.js';
 import { parseModelJson } from '../lib/validate.js';
+import { activeTabQuery, inPanelWindow, shouldRefreshOnUpdate, shouldRebindOnMessage } from '../lib/panel-tab.js';
 import {
   SUITABILITY_PROMPT,
   cleanTitle,
@@ -84,6 +85,8 @@ const SEEN_MARK_DEBOUNCE_MS = 150; // 页数据到达后补记看过的段落的
 const TRACE_MAX = 300; // 调试日志最多保留最近这么多条（见 trace.js）
 
 const state = {
+  // 侧边栏所在窗口的 id，打开时取一次，拿不到时是 null；只跟这个窗口里的当前标签页走（见 src/lib/panel-tab.js）
+  windowId: null,
   tab: { id: null, url: '' },
   book: null,
   contentOk: null, // true：内容脚本有响应；false：没有；null：还不知道
@@ -1063,7 +1066,17 @@ function setPosition(pos) {
   markSeen();
 }
 
-async function requestSnapshot() {
+// 重新找标签页的原因，写进"拿不到快照"的调试日志，看得出是什么事件让侧边栏去找的
+const REFRESH_REASONS = {
+  init: '打开侧边栏',
+  activated: '切换标签页',
+  updated: '页面加载完成或网址变了',
+  message: '本窗口的阅读页发来消息，但侧边栏没绑在它上面',
+  replaced: 'Chrome 替换了已绑定的标签页',
+  visible: '侧边栏重新可见',
+};
+
+async function requestSnapshot(reason) {
   if (state.tab.id == null) {
     state.contentOk = false;
     state.hint = '请打开得到电子书阅读页';
@@ -1087,30 +1100,86 @@ async function requestSnapshot() {
     scheduleJudge();
   } catch (err) {
     // 拿不到快照：标签页换成了别的站点，或内容脚本没有加载。丢掉旧页面的数据，免得界面上还显示上一本书。
-    trace('action', { name: '拿不到快照', detail: String(err && err.message ? err.message : err) });
+    // 日志里不写网址和标签页 id，只写原因和是不是得到的页面，同一种情况连续出现时会合并成一条（见 trace.js）。
+    const dedao = isDedao(state.tab.url);
+    trace('action', {
+      name: '拿不到快照',
+      detail: `${REFRESH_REASONS[reason] || reason || '-'}；${dedao ? '得到的页面，但没有插件脚本' : '不是得到的页面'}；${
+        err && err.message ? err.message : err
+      }`,
+    });
     state.book = null;
     resetBookData();
     state.contentOk = false;
-    state.hint = isDedao(state.tab.url)
-      ? '请刷新阅读页（插件装好之前打开的页面没有加载插件脚本）'
-      : '请打开得到电子书阅读页';
+    state.hint = dedao ? '请刷新阅读页（插件装好之前打开的页面没有加载插件脚本）' : '请打开得到电子书阅读页';
   }
 }
 
-async function refreshTab() {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+// 侧边栏所在窗口的 id，打开时取一次。侧边栏是点插件图标打开的，打开的那一刻这个窗口就是用户正在用的窗口，
+// 所以取一次之后不再变；拿不到时留 null，找标签页退回 currentWindow（见 panel-tab.js）。
+let windowReady = null;
+function loadOwnWindow() {
+  if (!windowReady) {
+    windowReady = chrome.windows
+      .getCurrent()
+      .then((win) => {
+        state.windowId = win && Number.isInteger(win.id) ? win.id : null;
+      })
+      .catch((err) => {
+        console.warn('[dra] 拿不到侧边栏所在的窗口', err);
+        state.windowId = null;
+      });
+  }
+  return windowReady;
+}
+
+async function bindActiveTab(reason) {
+  await loadOwnWindow();
+  const [tab] = await chrome.tabs.query(activeTabQuery(state.windowId));
   const id = tab ? tab.id : null;
   if (id !== state.tab.id) {
     state.book = null;
     resetBookData();
   }
   state.tab = { id, url: (tab && tab.url) || '' };
-  await requestSnapshot();
+  await requestSnapshot(reason);
   scheduleRender();
 }
 
+// 重新找侧边栏所在窗口的当前标签页，并要一次快照。几个事件可能同时触发，这里串行执行：
+// 找的过程中又来的请求不并发执行，等这一次结束后再找一次（只记最后一次的原因），
+// 免得前一次的快照晚到、套在后一次找到的标签页上。
+let tabRefreshRunning = false;
+let tabRefreshNext = null;
+async function refreshTab(reason) {
+  if (tabRefreshRunning) {
+    tabRefreshNext = reason || '-';
+    return;
+  }
+  tabRefreshRunning = true;
+  try {
+    let current = reason || '-';
+    while (current) {
+      tabRefreshNext = null;
+      try {
+        await bindActiveTab(current);
+      } catch (err) {
+        console.error('[dra] 找当前标签页出错', err);
+      }
+      current = tabRefreshNext;
+    }
+  } finally {
+    tabRefreshRunning = false;
+  }
+}
+
 function onRuntimeMessage(msg, sender) {
-  if (!msg || !sender || !sender.tab || sender.tab.id !== state.tab.id) return;
+  if (!msg || !sender || !sender.tab) return;
+  if (sender.tab.id !== state.tab.id) {
+    // 本窗口的当前标签页发来消息，侧边栏却没绑在它上面：重新找一次。别的窗口、后台标签页发来的消息照旧不理。
+    if (shouldRebindOnMessage(sender.tab, state.tab.id, state.windowId)) refreshTab('message');
+    return;
+  }
   if (msg.type === MSG.PAGES) {
     state.contentOk = true;
     state.hint = '';
@@ -1716,6 +1785,9 @@ function traceHeader(now) {
     `插件版本 ${chrome.runtime.getManifest().version}，提示词版本 ${PROMPT_VERSION}，复制时间 ${dateTimeText(now)}`,
     `服务商 ${s.provider}，模型 ${s.model}，temperature ${s.temperature}，每批字数上限 ${s.maxBatchChars}，划线比例 ${Math.round(currentRatio() * 100)}%`,
     `书名：${book ? book.title : '没有书'}，书 key：${book ? book.key : '-'}`,
+    `绑定的标签页：${state.tab.id == null ? '没有' : isDedao(state.tab.url) ? '得到的页面' : '不是得到的页面'}，` +
+      `内容脚本${state.contentOk === true ? '有响应' : state.contentOk === false ? '没有响应' : '还不知道'}，` +
+      `侧边栏所在窗口${state.windowId != null ? '已确定，只跟这个窗口的当前标签页' : '没拿到，按 currentWindow 找当前标签页'}`,
     `当前可见页：${visible.length > 0 ? visible.join(', ') : '不知道'}`,
     `这本书自动分析：${auto === true ? '开' : auto === false ? '关' : '还不知道'}，canAuto：${canAuto() ? '是' : '否'}`,
     `补齐目标：${ANALYZE.leadScreens} 屏且 ${ANALYZE.leadChars} 字`,
@@ -2379,11 +2451,23 @@ function init() {
     flushSeen().catch(() => {});
   });
 
+  // 一打开就取侧边栏所在的窗口：这一刻用户正在用的就是这个窗口
+  loadOwnWindow();
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
-  chrome.tabs.onActivated.addListener(() => refreshTab().catch((e) => console.error('[dra]', e)));
-  chrome.tabs.onUpdated.addListener((tabId, info) => {
-    if (tabId !== state.tab.id) return;
-    if (info.status === 'complete' || info.url) refreshTab().catch((e) => console.error('[dra]', e));
+  // 切换标签页的事件对所有窗口都会触发，只理会侧边栏所在窗口里的（见 panel-tab.js 开头的说明）
+  chrome.tabs.onActivated.addListener(({ windowId }) => {
+    if (inPanelWindow(windowId, state.windowId)) refreshTab('activated');
+  });
+  chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+    if (shouldRefreshOnUpdate({ tabId, info, tab, boundTabId: state.tab.id, ownWindowId: state.windowId })) refreshTab('updated');
+  });
+  // 已绑定的标签页被 Chrome 换成了新的 id（比如页面被丢弃后重新载入）：按新的重新找
+  chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+    if (removedTabId === state.tab.id) refreshTab('replaced');
+  });
+  // 侧边栏从隐藏变回可见（比如窗口最小化后恢复）：重新找一次，顺便要一次最新的快照
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshTab('visible');
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[SETTINGS_KEY]) return;
@@ -2394,7 +2478,7 @@ function init() {
   });
 
   loadSettings()
-    .then(() => refreshTab())
+    .then(() => refreshTab('init'))
     .then(() => {
       render();
       renderPanel(true);
