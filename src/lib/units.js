@@ -21,6 +21,30 @@ const CLOSERS = new Set(['"', '」', '』', '）', ')', '】', '》', '’', '�
 // 长句里再切分句的位置：逗号和冒号，全角半角都算。
 const CLAUSE_MARKS = new Set(['，', ',', '：', ':']);
 
+// 成对的括号，切句时尽量不在括号里面切开。种类分开，只有同一种类的开括号和收尾括号才能配对：
+// 书名号《》是一种，单书名号〈〉是一种，圆括号是一种（全角（）和半角()算同一种，可以混着配，
+// 排版里"（1934—1941)"这样的写法不少见），方头括号【】是一种。
+// 引号（“”‘’「」『』和直引号）不算：引用的话可能很长，需要在里面切。
+// 键必须是单个括号字符。一个 text 节点里有多个码点时查不到，当作普通字，和判断标点的方式一致。
+const BRACKET_OPEN = new Map([
+  ['《', 'book'],
+  ['〈', 'single'],
+  ['（', 'paren'],
+  ['(', 'paren'],
+  ['【', 'square'],
+]);
+const BRACKET_CLOSE = new Map([
+  ['》', 'book'],
+  ['〉', 'single'],
+  ['）', 'paren'],
+  [')', 'paren'],
+  ['】', 'square'],
+]);
+// 第 1 步（按句末标点切）只管书名号：书名里的问号、句号不是句末。
+const SENTENCE_BRACKETS = new Set(['book', 'single']);
+// 第 2 步（长句里按逗号、冒号切）四种括号都管。
+const CLAUSE_BRACKETS = new Set(['book', 'single', 'paren', 'square']);
+
 // 一个字符串里的每个码点都属于 set 才算（空串不算）。阅读器里一个 text 节点通常只有一个字，
 // 但万一有多个码点，也能按整体判断。
 function onlyOf(c, set) {
@@ -62,14 +86,50 @@ function lenOf(chars, a, b) {
   return n;
 }
 
+// 在 chars 的下标区间 [a, b) 里给括号配对，返回受保护的字下标集合（Set）：
+// 括号里面的字，切句时不能当切分点。kinds 是要管的括号种类，其余种类的括号当普通字。
+// 配对规则：
+//   遇到开括号入栈。遇到收尾括号时，从栈顶往下找同种类的开括号：
+//   找到了，就把它和它上面没配上的开括号一起弹出，记下这一对；找不到，忽略这个收尾括号。
+//   扫完以后栈里剩下的开括号都没配上，不起作用。
+//   所以"（《A，B）》"里（和）配对，《被丢掉，》被忽略。
+// 一对括号里面的字数（去掉首尾空白，按码点计）不超过 maxChars 时，括号里的字都受保护；
+// 超过时这一对不保护，照旧可以切，但里面嵌套的、不超长的括号仍然各自保护。
+function guardedIndexes(chars, a, b, kinds, maxChars) {
+  const guarded = new Set();
+  const stack = []; // 还没配上的开括号：{ index, kind }
+  for (let i = a; i < b; i++) {
+    const c = chars[i].c;
+    const openKind = BRACKET_OPEN.get(c);
+    if (openKind !== undefined) {
+      if (kinds.has(openKind)) stack.push({ index: i, kind: openKind });
+      continue;
+    }
+    const closeKind = BRACKET_CLOSE.get(c);
+    if (closeKind === undefined || !kinds.has(closeKind)) continue;
+    let k = stack.length - 1;
+    while (k >= 0 && stack[k].kind !== closeKind) k -= 1;
+    if (k < 0) continue; // 没有能配的开括号
+    const open = stack[k].index;
+    stack.length = k; // 弹出这个开括号和它上面没配上的开括号
+    if (lenOf(chars, open + 1, i) <= maxChars) {
+      for (let j = open + 1; j < i; j++) guarded.add(j);
+    }
+  }
+  return guarded;
+}
+
 // 第 1 步：按句末标点切。返回 [a, b) 区间列表，覆盖整个 chars。
-function splitSentences(chars) {
+// 书名号《》、〈〉里面不超过 maxChars 字时，里面的句末标点不算句末，不在书名中间切开。
+// 圆括号和方头括号在这一步不管：括号里以句号结尾通常是完整的插入句，在收尾括号后面切开是对的。
+function splitSentences(chars, maxChars) {
   const ranges = [];
   const n = chars.length;
+  const guarded = guardedIndexes(chars, 0, n, SENTENCE_BRACKETS, maxChars);
   let begin = 0;
   let i = 0;
   while (i < n) {
-    if (!isEndMark(chars[i].c)) {
+    if (!isEndMark(chars[i].c) || guarded.has(i)) {
       i += 1;
       continue;
     }
@@ -89,14 +149,18 @@ function splitSentences(chars) {
 // 第 2 步：把一个长句在逗号、冒号处切成分句，标点留在前一分句末尾，
 // 再从左往右贪心合并：当前块加上下一个分句不超过 maxChars 就合并，否则另起一块。
 // 单个分句本身超长时就让它超长。
+// 成对括号里面的逗号、冒号不算切分点：书名号、单书名号、圆括号、方头括号四种都管，
+// 括号只在这一个句子 [a, b) 里配对，跨句子的括号配不上，不保护；
+// 括号里面超过 maxChars 字时这一对照旧切，括号没配上对时也照旧切。
 // 第 3 步紧接在后面，只在这一个长句的块之间做：字数少于 minClauseChars 的块并入前一块，
 // 第一块太短时并入后一块。合并之后可以超过 maxChars，宁可长一点，也不留读不懂的半句。
 // minClauseChars 为 0 时这一步什么都不做。
 function splitLong(chars, a, b, maxChars, minClauseChars) {
+  const guarded = guardedIndexes(chars, a, b, CLAUSE_BRACKETS, maxChars);
   const clauses = [];
   let begin = a;
   for (let i = a; i < b; i++) {
-    if (onlyOf(chars[i].c, CLAUSE_MARKS)) {
+    if (onlyOf(chars[i].c, CLAUSE_MARKS) && !guarded.has(i)) {
       clauses.push([begin, i + 1]);
       begin = i + 1;
     }
@@ -148,7 +212,12 @@ function mergeShort(chars, units, minChars) {
 
 // 切句。规则按顺序执行：
 //   1. 按句末标点切（。！？；!?; 和省略号，连续的省略号当一个整体，后面紧跟的收尾符号归入这一句）
+//      书名号《》、〈〉配上对、里面不超过 maxChars 字时，里面的句末标点不算句末，不在书名中间切开；
+//      没配上对的书名号、里面超过 maxChars 字的书名号，里面的句末标点照旧切。
+//      圆括号和方头括号在这一步保持原样，不管：括号里以句号结尾通常是完整的插入句，在收尾括号后面切开是对的
 //   2. 字数超过 maxChars 的句子，在逗号、冒号处切成分句再贪心合并
+//      《》〈〉（）()【】配上对、里面不超过 maxChars 字时，里面的逗号、冒号不算切分点
+//      （括号只在这一个句子里配对；没配上对、或者里面超过 maxChars 字时照旧切）
 //   3. 同一个长句切出来的块之间，字数少于 minClauseChars 的块并入前一块，没有前一块时并入后一块
 //      （不跨句子；合并后可以超过 maxChars；opts 里没有 minClauseChars 时按 0 处理，不做这一步）
 //   4. 只有空白的单元并入相邻单元（放在第 5 步前面做，这样 minChars 为 0 时也成立）
@@ -160,7 +229,7 @@ export function splitUnits(chars, opts = SENTENCE) {
   const { maxChars, minChars, minClauseChars = 0 } = opts;
 
   let units = [];
-  for (const [a, b] of splitSentences(chars)) {
+  for (const [a, b] of splitSentences(chars, maxChars)) {
     if (lenOf(chars, a, b) > maxChars) units.push(...splitLong(chars, a, b, maxChars, minClauseChars));
     else units.push([a, b]);
   }

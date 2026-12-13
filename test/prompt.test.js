@@ -127,8 +127,8 @@ test('要点清单消息是固定字符串，写明最多 8 条、不收练习�
   assert.ok(a.includes('{"overview":"……","checklist":[{"point":"……","paragraphIds":["p……"]}]}'));
 });
 
-test('PROMPT_VERSION 是 10（版本 10：输出里不写空字段）', () => {
-  assert.equal(PROMPT_VERSION, 10);
+test('PROMPT_VERSION 是 11（版本 11：切句时不在成对的括号里切开）', () => {
+  assert.equal(PROMPT_VERSION, 11);
 });
 
 test('SYSTEM_PROMPT 说明长句会被切成几个编号：划线的编号必须单独读得懂，半句要么同一句一起划要么都不划；sectionTop 的重点句也一样', () => {
