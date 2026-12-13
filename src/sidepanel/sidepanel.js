@@ -140,7 +140,9 @@ const state = {
     scopeOverride: null, // 手动生成清单后临时切到"本章"，不改设置里记住的范围；点范围按钮时清掉
     exportMsg: '',
     exportErr: false,
-    clearArmed: false, // "清除本章缓存"点过一次、正在等第二次确认
+    // "清除本章缓存"点过一次、正在等第二次确认时，记下点第一次时的书和章 { bookKey, chapterId }，没有时是 null。
+    // 第二次点时当前书和章必须还是它，否则当作重新点第一次，不会清掉另一章。
+    clearArmed: null,
     clearMsg: '', // 清除之后显示的结果，只在清除的那一章显示（clearMsgChapter）
     clearMsgChapter: null,
     traceMsg: '', // 调试日志的复制结果文字，调试信息每次刷新都重建，要记在这里
@@ -1985,7 +1987,7 @@ let judgeButtonEl = null;
 // 重建按钮会让正在点的一次点击落空（和顶部的判断提示一样）。
 function fillCache(els) {
   const ch = currentChapter();
-  els.btn.textContent = state.ui.clearArmed ? '再点一次确认清除' : '清除本章缓存';
+  els.btn.textContent = clearArmedHere() ? '再点一次确认清除' : '清除本章缓存';
   els.btn.disabled = !ch;
   const shown = Boolean(state.ui.clearMsg) && state.ui.clearMsgChapter === ch;
   els.msg.hidden = !shown;
@@ -2210,23 +2212,42 @@ async function onExport() {
   refreshDebug();
 }
 
+// 点第一次之后 5 秒自动取消确认的定时器。重新点第一次、确认清除时都先清掉旧的，
+// 免得上一次留下的定时器提前取消这一次的确认。
+let clearTimer = null;
+
+// 点过第一次、而且点的就是现在这本书的这一章。翻到别的章或换了书之后不算，按钮恢复成"清除本章缓存"。
+function clearArmedHere() {
+  const armed = state.ui.clearArmed;
+  const ch = currentChapter();
+  return Boolean(armed && state.book && armed.bookKey === state.book.key && armed.chapterId === ch);
+}
+
+function disarmClear() {
+  clearTimeout(clearTimer);
+  clearTimer = null;
+  state.ui.clearArmed = null;
+}
+
 async function onClear() {
   const ch = currentChapter();
   const analyzer = currentAnalyzer();
   if (!ch || !analyzer) return;
-  // 侧边栏里不一定支持 confirm 弹窗，改成点两次确认：第一次只改按钮文字，5 秒内再点才清除。
-  if (!state.ui.clearArmed) {
-    state.ui.clearArmed = true;
+  // 侧边栏里不一定支持 confirm 弹窗，改成点两次确认：第一次只改按钮文字，5 秒内在同一章再点才清除。
+  // 点第一次之后翻到了别的章，再点算重新点第一次，确认的是新的这一章。
+  if (!clearArmedHere()) {
+    disarmClear();
+    state.ui.clearArmed = { bookKey: state.book.key, chapterId: ch };
     state.ui.clearMsg = '';
     refreshCache();
-    setTimeout(() => {
-      if (!state.ui.clearArmed) return;
-      state.ui.clearArmed = false;
+    clearTimer = setTimeout(() => {
+      clearTimer = null;
+      state.ui.clearArmed = null;
       refreshCache();
     }, 5000);
     return;
   }
-  state.ui.clearArmed = false;
+  disarmClear();
   trace('action', { name: '清除本章缓存', detail: `章 ${ch}` });
   await analyzer.clearChapter(ch);
   state.errors.delete(ch);
