@@ -473,3 +473,12 @@ details > summary {
   color: #80868b;
   font-size: 11px;
 }
+
+/* 复制调试日志失败时显示整段日志的文本框 */
+textarea.trace-text {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace;
+  resize: vertical;
+}

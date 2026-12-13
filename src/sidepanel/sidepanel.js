@@ -22,6 +22,8 @@ import { sectionTopStatus } from '../lib/sections.js';
 import { createAnalyzer, selectCandidates, emptySession, keySentences, summarizeResults } from '../lib/analyzer.js';
 import { chapterComparator, orderLoadedPages, heldIds, pagesOf, refillDecision, recheckAfterRun } from '../lib/refill.js';
 import { chatJson, testConnection } from '../lib/deepseek.js';
+import { PROMPT_VERSION } from '../lib/prompt.js';
+import { createTraceLog, visibleProgress, formatTrace, clockText, dateTimeText } from '../lib/trace.js';
 import { parseModelJson } from '../lib/validate.js';
 import {
   SUITABILITY_PROMPT,
@@ -79,6 +81,7 @@ const JUDGE_MAX_TOKENS = 300; // 判断请求的输出上限，只输出一小�
 const RENDER_DEBOUNCE_MS = 60;
 const SEEN_SAVE_DEBOUNCE_MS = 1000; // 看过的段落写回存储的去抖
 const SEEN_MARK_DEBOUNCE_MS = 150; // 页数据到达后补记看过的段落的去抖（页数据是一页一条消息，不能每条都重新分段）
+const TRACE_MAX = 300; // 调试日志最多保留最近这么多条（见 trace.js）
 
 const state = {
   tab: { id: null, url: '' },
@@ -120,6 +123,11 @@ const state = {
   seenTimer: null,
   seenMarkTimer: null,
   termsRequested: new Set(), // 已经请求过读取术语缓存的 bookKey
+  // 调试日志：翻页之后还没分析好的那一次翻页 { seq, at, key }（key 是当时的可见页），可见页上的段落都分析好了就记一条"就绪"。
+  // 再翻页、换书、清空日志时丢掉。flipSeq 是翻页事件的编号，只增不减。
+  flipWatch: null,
+  flipSeq: 0,
+  refillSig: '', // 上一条补齐判断日志的内容，连续两次一样时不重复记
   ui: {
     uncoveredOpen: false, // "之后记下的"折叠块是否展开（render 会重建 DOM，展开状态要记在这里）
     allPointsOpen: false, // "阅读中记下的全部"折叠块是否展开
@@ -135,8 +143,31 @@ const state = {
     clearArmed: false, // "清除本章缓存"点过一次、正在等第二次确认
     clearMsg: '', // 清除之后显示的结果，只在清除的那一章显示（clearMsgChapter）
     clearMsgChapter: null,
+    traceMsg: '', // 调试日志的复制结果文字，调试信息每次刷新都重建，要记在这里
+    traceErr: false,
+    traceText: '', // 复制失败时显示的整段日志；为空表示不显示文本框
+    pagesOpen: false, // 调试信息里页列表、分段预览、批次日志三个折叠块是否展开，默认收起
+    segmentsOpen: false,
+    batchesOpen: false,
   },
 };
+
+// 调试日志：侧边栏打开期间一直记，不管调试信息有没有展开；只在内存里，不写存储。事件和字段见 src/lib/trace.js。
+// 日志里不放书的正文、提示词和模型输出，只记 id、数量、字数、耗时和错误文字。
+const traceLog = createTraceLog({ max: TRACE_MAX });
+
+function trace(type, data) {
+  traceLog.add(type, data);
+}
+
+// 记日志的代码出错不能影响侧边栏本来的流程
+function safely(fn) {
+  try {
+    fn();
+  } catch (err) {
+    console.warn('[dra] 记录调试日志出错', err);
+  }
+}
 
 // ---------- 小工具 ----------
 
@@ -221,22 +252,46 @@ function analyzerFor(book) {
       storage,
       getSettings: () => state.settings,
       onChange: () => scheduleRender(),
+      onTrace: onAnalyzerTrace,
     });
     state.analyzers.set(book.key, a);
   }
   return a;
 }
 
+// analyzer 的一轮分析、每次请求的开始和结束，原样记进调试日志。
+// 请求开始时另外算一个字段：这次请求涉及的页里有几页是现在的可见页，直接回答"是不是翻到之后才请求"。
+function onAnalyzerTrace(event) {
+  const { type, ...data } = event;
+  if (type === 'request-start') {
+    const visible = new Set(state.position.visiblePageIds);
+    data.visiblePageCount = Array.isArray(data.pageIds) ? data.pageIds.filter((id) => visible.has(id)).length : 0;
+  }
+  trace(type, data);
+}
+
 function currentAnalyzer() {
   return state.book ? analyzerFor(state.book) : null;
 }
 
+// 见过的所有 API key（包括后来改掉的）。调试日志整理成文字时要把它们替换掉，改掉的旧 key 也可能留在之前的错误文字里。
+const knownKeys = new Set();
+
+function rememberKeys() {
+  const s = state.settings;
+  for (const k of [s.apiKey, ...Object.values(s.profiles || {}).map((p) => p && p.apiKey)]) {
+    if (typeof k === 'string' && k.trim()) knownKeys.add(k);
+  }
+}
+
 async function loadSettings() {
   state.settings = normalizeSettings(await storage.get(SETTINGS_KEY), DEFAULT_SETTINGS);
+  rememberKeys();
 }
 
 async function saveSettings(patch) {
   state.settings = { ...state.settings, ...patch };
+  rememberKeys();
   await storage.set(SETTINGS_KEY, state.settings);
 }
 
@@ -309,6 +364,8 @@ function resetBookData() {
   state.refillTimer = null;
   state.refillForce = false;
   state.refill = null;
+  state.flipWatch = null;
+  state.refillSig = '';
 }
 
 // 内容脚本上报的 book 与当前不同（翻到别的书）时，丢弃旧书的页数据。
@@ -316,6 +373,7 @@ function resetBookData() {
 function applyBook(book) {
   if (!book || !book.key) return;
   if (!state.book || state.book.key !== book.key) {
+    trace('action', { name: state.book ? '换书' : '读到书', detail: `书 key ${book.key}` });
     resetBookData();
     state.bookSince = Date.now();
   }
@@ -337,8 +395,12 @@ function setStaticPages(raw) {
 // 页 id 相同的页直接覆盖。重新分页（改窗口宽度、开关侧边栏、改字号）之后页 id 全变，
 // 新到的页和旧版式里已有的页偏移范围重叠，要把旧页删掉，否则新旧两套页会在分段时交错拼在一起（判断见 segment.js 的 overlappedPages）。
 // 段落 id 是章节加段落起始偏移，和分页无关，所以分析结果不受影响。
+// 返回 { touched, details }：touched 是这次有页到达的章节 id 的集合；details 是每章一项
+// { chapterId, count, added, removed, pageIds }，给调试日志用：count 是这次到了几页，added 是其中原来没有的，
+// removed 是重新分页时删掉的旧页数。
 function mergePages(pages) {
   const touched = new Set();
+  const details = [];
   const incoming = new Map(); // chapterId -> 这次新到的这一章的页
   for (const p of pages || []) {
     if (!p || !p.chapterId || !p.pageId) continue;
@@ -352,12 +414,28 @@ function mergePages(pages) {
       m = new Map();
       state.pages.set(ch, m);
     }
-    for (const id of overlappedPages(m, list)) m.delete(id);
+    const known = new Set(m.keys());
+    const gone = overlappedPages(m, list);
+    for (const id of gone) m.delete(id);
     for (const p of list) m.set(p.pageId, p);
     touched.add(ch);
+    details.push({
+      chapterId: ch,
+      count: list.length,
+      added: list.filter((p) => !known.has(p.pageId)).length,
+      removed: gone.length,
+      pageIds: list.map((p) => p.pageId),
+    });
   }
   for (const ch of touched) state.versions.set(ch, (state.versions.get(ch) || 0) + 1);
-  return touched;
+  return { touched, details };
+}
+
+// 页到达之后记进调试日志，每章一条。source：message（页消息）或 snapshot（快照）。
+function tracePages(details, source) {
+  safely(() => {
+    for (const d of details) trace('pages', { ...d, source });
+  });
 }
 
 function segmentOf(chapterId) {
@@ -557,8 +635,12 @@ async function runAnalyze(chapterId, includeTrailing, opts = {}) {
   if (!seg) return null;
   const analyzer = analyzerFor(book);
   const summary = await analyzer.analyzePending(chapterId, seg.paragraphs, { ...opts, includeTrailing });
-  if (summary.error) state.errors.set(chapterId, summary.error);
-  else state.errors.delete(chapterId);
+  if (summary.error) {
+    state.errors.set(chapterId, summary.error);
+    trace('error', { chapterId, text: summary.error });
+  } else {
+    state.errors.delete(chapterId);
+  }
   scheduleRender();
   return summary;
 }
@@ -625,6 +707,16 @@ function refillChapters(visible, compare) {
   return own;
 }
 
+// 补齐判断记进调试日志。和上一条补齐判断的内容完全一样（除了时间）时不重复记。
+function traceRefill(data) {
+  safely(() => {
+    const sig = JSON.stringify(data);
+    if (sig === state.refillSig) return;
+    state.refillSig = sig;
+    trace('refill', data);
+  });
+}
+
 async function evaluateRefill(force) {
   const book = state.book;
   if (!book || !canAuto()) return;
@@ -633,7 +725,10 @@ async function evaluateRefill(force) {
   const visible = state.position.visiblePageIds;
   const compare = chapterComparator(state.staticPages ? state.staticPages.byChapter : null);
   const chapters = refillChapters(visible, compare);
-  if (!chapters) return;
+  if (!chapters) {
+    traceRefill({ skipped: 'no-pages', force: Boolean(force) });
+    return;
+  }
   const order = orderLoadedPages(new Map(chapters.map((ch) => [ch, [...state.pages.get(ch).keys()]])), compare);
 
   // 没分析的段落按三类收集它们所在的页（名词见 refill.js 开头）：
@@ -676,6 +771,25 @@ async function evaluateRefill(force) {
     force,
   });
   state.refill = { ...d, at: Date.now() };
+  traceRefill({
+    analyze: d.analyze,
+    reason: d.reason,
+    reasonText: REFILL_REASONS[d.reason] || '',
+    force: Boolean(force),
+    chapters: d.chapters,
+    screen: d.screen,
+    ahead: d.ahead,
+    leadPages: d.leadPages,
+    leadChars: d.leadChars,
+    targetScreens: d.targetScreens,
+    targetChars: d.targetChars,
+    hold: d.hold,
+    holding: d.holding,
+    free: free.size,
+    held: held.size,
+    blocked: blocked.size,
+    blockedPageIds: [...blocked],
+  });
   scheduleRender(); // 调试信息里的"后文余量"要刷新
   if (!d.analyze) return;
   for (const ch of d.chapters) {
@@ -787,6 +901,7 @@ async function maybeJudge() {
   const before = state.books.get(key);
   if (!state.rejudge.has(key) && !(before && before.retry) && (await bookHasAnalysis(book))) {
     if (needsJudge(key)) {
+      trace('judge', { phase: 'existing' });
       await saveBookRecord(key, { judge: { suitable: true, kind: '', reason: '这本书以前分析过', at: Date.now(), source: 'existing' } });
     }
     scheduleRefill();
@@ -799,6 +914,8 @@ async function maybeJudge() {
   scheduleRender();
   try {
     let judge = null;
+    const started = Date.now();
+    trace('judge', { phase: 'request' });
     try {
       const resp = await client({
         messages: [
@@ -812,8 +929,11 @@ async function maybeJudge() {
       const v = validateSuitability(parsed.value);
       if (!v) throw new Error('返回的内容里没有合法的 suitable 字段');
       judge = { ...v, at: Date.now(), source: 'model' };
+      // 只记适不适合和类型，不记模型给的理由
+      trace('judge', { phase: 'done', suitable: v.suitable, kind: v.kind, ms: Date.now() - started });
     } catch (err) {
       const text = String(err && err.message ? err.message : err);
+      trace('judge', { phase: 'fail', error: text, ms: Date.now() - started });
       state.judgeFailed.set(key, text);
       console.warn('[dra] 判断这本书适不适合逐段分析失败，这次打开期间按适合处理', text);
     }
@@ -831,12 +951,95 @@ async function maybeJudge() {
   }
 }
 
+// ---------- 调试日志：翻页和就绪 ----------
+// 翻页：可见页集合变了、而且不为空。记下翻到时可见页上的正文段落分析好了没有（visibleStatus）。
+// 没分析好的，之后每次渲染（分析结果写入、页数据到达都会触发渲染）检查一次，可见页上没有待分析的段落了就记一条"就绪"，
+// 带上距离翻页的毫秒数。再翻页时，上一次还没就绪的就是"没等到就又翻走了"，flipStats 从事件的先后看得出来。
+
+// 可见页上的正文段落分析得怎么样，用内存里已有的数据算，不读存储。返回
+// { known, reason, chapters, paragraphs, pending, queued, blocked }（后四项见 trace.js 的 visibleProgress，多章相加）：
+//   known 为 false 表示算不出来：reason 是 pages（可见页所在的章或可见页自己的页数据还没到）或 session
+//   （这一章的分析记录还没从存储载入，这时顺便触发载入，载入后会渲染）。
+// 用 analyzer.peek 取分析记录，不用 viewSession：后者没载入时给的是空记录，所有段落都会显得没分析。
+function visibleStatus(visible) {
+  const analyzer = currentAnalyzer();
+  const chapters = chaptersOfPages(visible);
+  const out = { known: true, reason: null, chapters, paragraphs: 0, pending: 0, queued: 0, blocked: 0 };
+  if (!analyzer || chapters.length === 0) return { ...out, known: false, reason: 'pages' };
+  for (const ch of chapters) {
+    const ids = visible.filter((id) => {
+      const o = pageOrder(id);
+      return o && o.section === ch;
+    });
+    const loaded = state.pages.get(ch);
+    const seg = segmentOf(ch);
+    if (!seg || !loaded || ids.some((id) => !loaded.has(id))) return { ...out, known: false, reason: 'pages' };
+    const session = analyzer.peek(ch);
+    if (!session) {
+      ensureSession(ch);
+      return { ...out, known: false, reason: 'session' };
+    }
+    const open = selectCandidates(session, seg.paragraphs, { includeTrailing: true });
+    const send = selectCandidates(session, seg.paragraphs, { includeTrailing: false });
+    const p = visibleProgress(seg.paragraphs, open, send, analyzer.getQueued(ch), ids);
+    out.paragraphs += p.paragraphs;
+    out.pending += p.pending;
+    out.queued += p.queued;
+    out.blocked += p.blocked;
+  }
+  return out;
+}
+
+// first 为 true 表示翻页之前不知道阅读位置（打开侧边栏或换书之后的第一个位置），不是读者翻页，统计时不算。
+function recordFlip(first) {
+  const visible = state.position.visiblePageIds;
+  if (visible.length === 0 || !state.book) return;
+  safely(() => {
+    const st = visibleStatus(visible);
+    const seq = ++state.flipSeq;
+    const ready = st.known && st.pending === 0;
+    trace('flip', {
+      seq,
+      first,
+      chapters: st.chapters,
+      pageIds: [...visible],
+      known: st.known,
+      reason: st.reason,
+      ready,
+      paragraphs: st.paragraphs,
+      pending: st.pending,
+      queued: st.queued,
+      blocked: st.blocked,
+      previousReady: !state.flipWatch,
+    });
+    state.flipWatch = ready || first ? null : { seq, at: Date.now(), key: visible.join('|') };
+  });
+}
+
+// 每次渲染时调用，只有存在没就绪的翻页时才算。现在的可见页必须还是翻页时的可见页：
+// 位置被清空（比如换书）时没有可见页，算出来的待分析数是 0，不能当成就绪。
+function checkFlipReady() {
+  const watch = state.flipWatch;
+  if (!watch) return;
+  const visible = state.position.visiblePageIds;
+  if (visible.length === 0 || visible.join('|') !== watch.key) return;
+  safely(() => {
+    const st = visibleStatus(visible);
+    if (!st.known || st.pending > 0) return;
+    trace('ready', { seq: watch.seq, ms: Date.now() - watch.at, chapters: st.chapters });
+    state.flipWatch = null;
+  });
+}
+
 function setPosition(pos) {
   const prev = currentChapter();
   const prevVisible = state.position.visiblePageIds;
   const prevKey = prevVisible.join('|');
   state.position = { chapterId: pos.chapterId || null, visiblePageIds: pos.visiblePageIds || [] };
-  if (state.position.visiblePageIds.join('|') !== prevKey) state.ui.scrollToVisible = true;
+  if (state.position.visiblePageIds.join('|') !== prevKey) {
+    state.ui.scrollToVisible = true;
+    recordFlip(prevVisible.length === 0);
+  }
   const now = currentChapter();
   // 离开一章时，只有离开前停在这一章的末尾才收尾：把它已加载的剩余段落（含可能没加载完的最后一段）分析掉，
   // 最后一节当作已结束去选重点。从目录跳走、翻目录浏览时不在章末，那一章没读的内容不提前分析，
@@ -876,12 +1079,13 @@ async function requestSnapshot() {
     if (snap.bookInfo != null) setBookInfo(snap.bookInfo);
     // 先设位置再合并页：setPosition 比较的是"上一次所在章节"，合并页会改写 lastChapter
     if (snap.position && snap.position.chapterId) setPosition(snap.position);
-    mergePages(snap.pages);
+    tracePages(mergePages(snap.pages).details, 'snapshot');
     markSeenSoon(); // setPosition 时页数据还没合并进来，这里补记一次
     scheduleRefill();
     scheduleJudge();
   } catch (err) {
     // 拿不到快照：标签页换成了别的站点，或内容脚本没有加载。丢掉旧页面的数据，免得界面上还显示上一本书。
+    trace('action', { name: '拿不到快照', detail: String(err && err.message ? err.message : err) });
     state.book = null;
     resetBookData();
     state.contentOk = false;
@@ -909,7 +1113,8 @@ function onRuntimeMessage(msg, sender) {
     state.contentOk = true;
     state.hint = '';
     applyBook(msg.book);
-    const touched = mergePages(msg.pages);
+    const { touched, details } = mergePages(msg.pages);
+    tracePages(details, 'message');
     // 位置消息可能比页数据先到：新到的页属于可见页所在的章时，补记一次看过的段落
     if (chaptersOfPages(state.position.visiblePageIds).some((ch) => touched.has(ch))) markSeenSoon();
     scheduleRefill();
@@ -980,6 +1185,7 @@ function render() {
   const ch = currentChapter();
   ensureSession(ch);
   ensureTerms();
+  checkFlipReady();
   renderHeader(ch);
   renderTabs();
   renderPanel(false);
@@ -1314,11 +1520,12 @@ function termsSection(texts) {
 }
 
 // 折叠块。open 状态记在 state.ui 里：render 每次都重建 DOM，不记的话用户展开后一刷新又收起来。
-function foldBlock(title, openKey, children) {
+// cls 是 details 的 class，默认是 fold（要点页和调试信息的样式）；传 null 就是不带 class 的普通 details。
+function foldBlock(title, openKey, children, cls = 'fold') {
   return h(
     'details',
     {
-      class: 'fold',
+      class: cls,
       open: state.ui[openKey],
       ontoggle: (e) => {
         state.ui[openKey] = e.target.open;
@@ -1474,8 +1681,114 @@ function judgeText() {
   return `书籍判断：${status}。自动分析现在按：${basis}`;
 }
 
+// ---------- 调试日志：复制和清空 ----------
+
+// 复制失败时显示整段日志的只读文本框，和两个按钮一样只建一次，调试信息每次刷新重建时放回去同一个节点：
+// 渲染很频繁，按钮每次都重建的话，鼠标按下和抬起之间换了节点，这一次点击就落空了。
+let traceAreaEl = null;
+let traceButtons = null;
+
+// 复制出来的文字开头的说明，每项一行。不写 API key 和 baseUrl，不写任何书里的正文。
+function traceHeader(now) {
+  const s = state.settings;
+  const book = state.book;
+  const ch = currentChapter();
+  const analyzer = currentAnalyzer();
+  const seg = ch ? segmentOf(ch) : null;
+  const session = analyzer && ch ? analyzer.peek(ch) : null;
+  let chapterLine = '当前章：没有';
+  if (ch) {
+    chapterLine = `当前章（${ch}）：分析记录还没载入`;
+    if (seg && session) {
+      const analyzed = seg.paragraphs.filter((p) => p.kind === 'text' && Object.hasOwn(session.results, p.id)).length;
+      const pending = selectCandidates(session, seg.paragraphs, { includeTrailing: true }).length;
+      chapterLine = `当前章（${ch}）：已分析 ${analyzed} 段，待分析 ${pending} 段（含半截结尾），本章累计请求 ${session.usage.requests} 次`;
+    } else if (session) {
+      chapterLine = `当前章（${ch}）：没有页数据，本章累计请求 ${session.usage.requests} 次`;
+    }
+  }
+  const auto = bookAutoState();
+  const visible = state.position.visiblePageIds;
+  return [
+    '眉批调试日志',
+    `插件版本 ${chrome.runtime.getManifest().version}，提示词版本 ${PROMPT_VERSION}，复制时间 ${dateTimeText(now)}`,
+    `服务商 ${s.provider}，模型 ${s.model}，temperature ${s.temperature}，每批字数上限 ${s.maxBatchChars}，划线比例 ${Math.round(currentRatio() * 100)}%`,
+    `书名：${book ? book.title : '没有书'}，书 key：${book ? book.key : '-'}`,
+    `当前可见页：${visible.length > 0 ? visible.join(', ') : '不知道'}`,
+    `这本书自动分析：${auto === true ? '开' : auto === false ? '关' : '还不知道'}，canAuto：${canAuto() ? '是' : '否'}`,
+    `补齐目标：${ANALYZE.leadScreens} 屏且 ${ANALYZE.leadChars} 字`,
+    `最近一次补齐判断：${refillText(state.refill)}`,
+    chapterLine,
+    `日志从 ${clockText(traceLog.since())} 开始记，共 ${traceLog.list().length} 条，因超过上限丢掉 ${traceLog.dropped()} 条（最多保留最近 ${TRACE_MAX} 条）`,
+  ];
+}
+
+function buildTraceText() {
+  const now = Date.now();
+  return formatTrace({ header: traceHeader(now), entries: traceLog.list(), now, secrets: [...knownKeys] });
+}
+
+// 调试信息最上面的"调试日志"：说明、两个按钮、复制结果，复制失败时再加一个装着整段日志的文本框。
+// 结果文字和文本框的内容记在 state.ui 里，调试信息每次刷新都重建，不记的话一刷新就没了。
+function traceBlock() {
+  if (!traceButtons) {
+    traceButtons = [
+      h('button', { type: 'button', text: '复制调试日志', onclick: () => onCopyTrace().catch((e) => console.error('[dra]', e)) }),
+      h('button', { type: 'button', text: '清空日志', onclick: onClearTrace }),
+    ];
+  }
+  const nodes = [
+    h('h3', { text: '调试日志' }),
+    h('div', {
+      class: 'note',
+      text: `已记录 ${traceLog.list().length} 条（从 ${fmtTime(traceLog.since())} 起，最多保留最近 ${TRACE_MAX} 条）。先点清空，翻几页，再点复制，粘贴给 AI 检查。`,
+    }),
+    h('div', { class: 'btn-row' }, ...traceButtons),
+  ];
+  if (state.ui.traceMsg) nodes.push(h('div', { class: 'msg' + (state.ui.traceErr ? ' err' : ''), text: state.ui.traceMsg }));
+  if (state.ui.traceText) {
+    if (!traceAreaEl) traceAreaEl = h('textarea', { class: 'trace-text', readonly: true, rows: 8 });
+    if (traceAreaEl.value !== state.ui.traceText) traceAreaEl.value = state.ui.traceText;
+    nodes.push(traceAreaEl);
+  }
+  return nodes;
+}
+
+// 复制按钮和清空按钮和导出样本一样，只刷新调试信息那一块（refreshDebug），不调用 renderPanel(true)。
+async function onCopyTrace() {
+  const text = buildTraceText();
+  const count = traceLog.list().length;
+  try {
+    await navigator.clipboard.writeText(text);
+    state.ui.traceErr = false;
+    state.ui.traceMsg = `已复制 ${count} 条日志，共 ${text.length} 字`;
+    state.ui.traceText = '';
+    refreshDebug();
+  } catch (err) {
+    state.ui.traceErr = true;
+    state.ui.traceMsg = `复制失败，请在下面的框里全选后手动复制（${String(err && err.message ? err.message : err)}）`;
+    state.ui.traceText = text;
+    refreshDebug();
+    // 文本框出现后直接选中全部，用户只要按复制快捷键
+    if (traceAreaEl && traceAreaEl.isConnected) {
+      traceAreaEl.focus();
+      traceAreaEl.select();
+    }
+  }
+}
+
+function onClearTrace() {
+  traceLog.clear();
+  state.flipWatch = null;
+  state.refillSig = '';
+  state.ui.traceErr = false;
+  state.ui.traceMsg = '已清空日志';
+  state.ui.traceText = '';
+  refreshDebug();
+}
+
 function debugView(ch) {
-  const out = [];
+  const out = [...traceBlock()];
   const book = state.book;
   out.push(h('h3', { text: '书' }));
   out.push(
@@ -1579,26 +1892,28 @@ function debugView(ch) {
     return out;
   }
 
+  // 三个明细默认收起，展开状态记在 state.ui 里，调试信息每次刷新重建时保持
   out.push(
-    h(
-      'details',
-      { open: true },
-      h('summary', { text: `页列表（${seg.diagnostics.pages.length} 页，共 ${seg.diagnostics.totalChars} 字，正文字号 ${seg.diagnostics.bodyFontSize ?? '-'}）` }),
-      table(
-        ['pageId', 'begin', 'idx', '字数', 'left', 'right', 'font'],
-        seg.diagnostics.pages.map((p) => ({
-          cells: [p.pageId, p.beginOffset, p.pageIndex, p.chars, p.leftMargin, p.rightEdge == null ? '' : Math.round(p.rightEdge), p.bodyFontSize],
-        })),
-      ),
-      seg.diagnostics.images.length ? h('div', { class: 'note', text: `图片 ${seg.diagnostics.images.length} 张；页面不连续 ${seg.diagnostics.discontinuities.length} 处` }) : null,
+    foldBlock(
+      `页列表（${seg.diagnostics.pages.length} 页，共 ${seg.diagnostics.totalChars} 字，正文字号 ${seg.diagnostics.bodyFontSize ?? '-'}）`,
+      'pagesOpen',
+      [
+        table(
+          ['pageId', 'begin', 'idx', '字数', 'left', 'right', 'font'],
+          seg.diagnostics.pages.map((p) => ({
+            cells: [p.pageId, p.beginOffset, p.pageIndex, p.chars, p.leftMargin, p.rightEdge == null ? '' : Math.round(p.rightEdge), p.bodyFontSize],
+          })),
+        ),
+        seg.diagnostics.images.length ? h('div', { class: 'note', text: `图片 ${seg.diagnostics.images.length} 张；页面不连续 ${seg.diagnostics.discontinuities.length} 处` }) : null,
+      ],
+      null,
     ),
   );
 
   out.push(
-    h(
-      'details',
-      { open: true },
-      h('summary', { text: `分段预览（${seg.paragraphs.length} 段）` }),
+    foldBlock(
+      `分段预览（${seg.paragraphs.length} 段）`,
+      'segmentsOpen',
       table(
         ['start', 'kind', 'signals', '头尾', '前 40 字'],
         seg.paragraphs.map((p) => ({
@@ -1611,14 +1926,14 @@ function debugView(ch) {
           ],
         })),
       ),
+      null,
     ),
   );
 
   out.push(
-    h(
-      'details',
-      { open: true },
-      h('summary', { text: `批次日志（最近 ${session.batches.length} 条）` }),
+    foldBlock(
+      `批次日志（最近 ${session.batches.length} 条）`,
+      'batchesOpen',
       table(
         ['时间', '类型', '耗时', '段', '字', '小节', '命中', '未命中', '输出', '结果'],
         [...session.batches].reverse().map((b) => ({
@@ -1639,6 +1954,7 @@ function debugView(ch) {
         })),
         (r) => (r.bad ? 'bad' : null),
       ),
+      null,
     ),
   );
   return out;
@@ -1651,6 +1967,8 @@ function refreshDebug() {
   // debug-box 是设置页重画时才创建的节点，不在 sidepanel.html 里，所以不用 $() 按 id 取，用最近一次创建时记下的引用
   const box = debugBoxEl;
   if (!box || !box.isConnected || !state.ui.debugOpen || state.ui.tab !== 'settings') return;
+  // 用户正在复制失败后出现的文本框里选字：重建会让文本框丢掉焦点和选区，这时先不刷新，等它失去焦点后的下一次渲染再刷
+  if (traceAreaEl && traceAreaEl.isConnected && document.activeElement === traceAreaEl) return;
   const panel = $('panel');
   const scrollTop = panel.scrollTop;
   box.replaceChildren(...debugView(currentChapter()));
@@ -1679,6 +1997,15 @@ function refreshCache() {
   const els = cacheEls;
   if (!els || !els.btn.isConnected || state.ui.tab !== 'settings') return;
   fillCache(els);
+}
+
+// 保存设置时哪些字段改了，给调试日志用，只写字段名。API key 只写"API key 有改动"，绝不写 key 的值；
+// profiles 里存着每个服务商的 key，同样只比较、不记录内容。
+function changedSettingsText(before, after) {
+  const items = ['provider', 'baseUrl', 'model', 'temperature', 'maxBatchChars'].filter((k) => String(before[k]) !== String(after[k]));
+  const keyOf = (settings, id) => (settings.profiles && settings.profiles[id] && settings.profiles[id].apiKey) || '';
+  if (before.apiKey !== after.apiKey || PROVIDER_IDS.some((id) => keyOf(before, id) !== keyOf(after, id))) items.push('API key 有改动');
+  return items.length > 0 ? `改动的字段：${items.join('、')}` : '没有改动';
 }
 
 function field(label, input, note) {
@@ -1788,7 +2115,9 @@ function settingsView() {
     type: 'button',
     text: '保存',
     onclick: async () => {
-      await saveSettings(read());
+      const next = read();
+      trace('action', { name: '保存设置', detail: changedSettingsText(state.settings, next) });
+      await saveSettings(next);
       showMsg('已保存', false);
       scheduleRender();
       scheduleRefill({ force: true });
@@ -1898,6 +2227,7 @@ async function onClear() {
     return;
   }
   state.ui.clearArmed = false;
+  trace('action', { name: '清除本章缓存', detail: `章 ${ch}` });
   await analyzer.clearChapter(ch);
   state.errors.delete(ch);
   state.ui.checklistError = '';
@@ -1911,6 +2241,7 @@ async function onClear() {
 async function onForceAnalyze() {
   const book = state.book;
   if (!book) return;
+  trace('action', { name: '仍然分析' });
   try {
     await saveBookRecord(book.key, { auto: true });
   } finally {
@@ -1923,6 +2254,7 @@ async function onForceAnalyze() {
 async function onToggleAuto(checked) {
   const book = state.book;
   if (!book) return;
+  trace('action', { name: checked ? '勾选自动分析' : '取消自动分析' });
   try {
     await saveBookRecord(book.key, { auto: checked });
   } finally {
@@ -1936,6 +2268,7 @@ async function onToggleAuto(checked) {
 async function onRejudge() {
   const book = state.book;
   if (!book) return;
+  trace('action', { name: '重新判断' });
   state.judgeFailed.delete(book.key);
   state.rejudge.add(book.key);
   try {
@@ -1949,6 +2282,7 @@ async function onRejudge() {
 async function onAnalyze() {
   const ch = currentChapter();
   if (!ch) return;
+  trace('action', { name: '立即分析', detail: `章 ${ch}` });
   await runAnalyze(ch, true);
 }
 
@@ -1959,6 +2293,7 @@ async function onChecklist() {
   if (!ch || !analyzer || !seg) return;
   // 按钮的禁用状态要等下一次渲染才更新，这里同步挡住重复点击：同一时间只生成一份清单
   if (state.ui.checklistBusy) return;
+  trace('action', { name: '生成本章清单', detail: `章 ${ch}` });
   state.ui.checklistBusy = true;
   state.ui.checklistError = '';
   scheduleRender();
@@ -1978,6 +2313,7 @@ async function onChecklist() {
   } catch (err) {
     state.ui.checklistError = String(err && err.message ? err.message : err);
   }
+  if (state.ui.checklistError) trace('error', { chapterId: ch, text: `生成清单失败：${state.ui.checklistError}` });
   state.ui.checklistBusy = false;
   renderTabs();
   renderPanel(true);
@@ -1999,10 +2335,12 @@ function init() {
   $('btn-checklist').addEventListener('click', () => onChecklist().catch((e) => console.error('[dra]', e)));
   $('chk-auto').addEventListener('change', (e) => onToggleAuto(e.target.checked).catch((err) => console.error('[dra]', err)));
   $('chk-highlight').addEventListener('change', async (e) => {
+    trace('action', { name: '高亮', detail: e.target.checked ? '开' : '关' });
     await saveSettings({ highlight: e.target.checked });
     scheduleRender();
   });
   $('chk-legend').addEventListener('change', async (e) => {
+    trace('action', { name: '图例', detail: e.target.checked ? '开' : '关' });
     await saveSettings({ legend: e.target.checked });
     scheduleRender();
   });
@@ -2029,6 +2367,7 @@ function init() {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[SETTINGS_KEY]) return;
     state.settings = normalizeSettings(changes[SETTINGS_KEY].newValue, DEFAULT_SETTINGS);
+    rememberKeys();
     scheduleJudge();
     scheduleRender();
   });
