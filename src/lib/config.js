@@ -26,7 +26,8 @@ export function paceKey(bookKey) {
   return `${STORAGE_PREFIX}pace:${bookKey}`;
 }
 
-// 一本书的术语缓存，整本书一份。值是 { items: [{ term, explain, chapterId, at }] }，按加入的先后排列，
+// 一本书的术语缓存，整本书一份。值是 { items: [{ term, explain, chapterId, at, aliases? }] }，按加入的先后排列，
+// aliases 是同一个术语在书里的其他写法（v0.27 起，没有别名时不带这个字段），
 // 超过 ANALYZE.maxTerms 时丢弃最旧的。analyzer 读写，侧边栏通过 analyzer.terms() 看。
 export function termsKey(bookKey) {
   return `${STORAGE_PREFIX}terms:${bookKey}`;
@@ -111,7 +112,7 @@ export const ANALYZE = {
   maxBatchLogs: 50, // session 里只保留最近这么多条批次日志
   emptyRetries: 1, // content 为空时的重试次数
   maxTerms: 2000, // 一本书的术语缓存最多这么多条，超出时丢弃最旧的
-  maxKnownTerms: 50, // 每批的 user 消息里最多列这么多个已解释过的术语
+  maxKnownTerms: 50, // 每批的 user 消息里最多列这么多个已解释过的术语名（一个术语的几种写法各算一个）
   sectionMaxChars: 3000, // 一个小节的正文超过这么多字，就在这之后切开，后面算新的一节（重点句按小节选，见 sections.js）
   maxSectionsPerBatch: 4, // 每次请求（批次或单独的小节重点请求）最多列这么多个已结束的小节，多出的留到下一次
   // 补齐分析的目标：从当前屏往后连续分析好的内容少于这么多屏、或者少于这么多字时，补齐（判断见 src/lib/refill.js）。

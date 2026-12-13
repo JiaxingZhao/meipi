@@ -1605,6 +1605,76 @@ test('terms() 在读进内存之前是空数组，loadTerms() 之后是缓存内
   }
 });
 
+test('同一个术语的不同写法（只差"的"、间隔号）：不新加一条，记成最早那条的别名，解释不变；正文里出现别名时名单里列别名', async () => {
+  const { analyzer, client, storage } = setup({
+    maxBatchChars: 20,
+    handler: ({ idx, ids }) =>
+      withTerms(
+        idx === 0
+          ? [
+              { term: '有限的理性', explain: '最早的解释' },
+              { term: '有限理性', explain: '同一批里的另一种写法' },
+              { term: '有限理性（Bounded Rationality）', explain: '和已有的别名只差末尾括号，不再记' },
+            ]
+          : [
+              { term: '亚当·斯密', explain: 'e' },
+              { term: '亚当・斯密', explain: '间隔号不同' },
+              { term: '有限理性', explain: '又解释一遍' },
+            ],
+      )({ ids }),
+  });
+  // 两批：第二批正文里只出现了别名"有限理性"
+  await analyzer.analyzePending(CH, [...paras(2), para(2, { text: '这段用到有限理性。' }), para(3)]);
+  assert.equal(client.calls.length, 2);
+  assert.ok(client.calls[1].last.includes(`${KNOWN_TERMS_HEAD}有限理性\n`), client.calls[1].last);
+  assert.deepEqual(storage.map.get(TKEY).items, [
+    { term: '有限的理性', explain: '最早的解释', chapterId: CH, at: 1700000000000, aliases: ['有限理性'] },
+    { term: '亚当·斯密', explain: 'e', chapterId: CH, at: 1700000000000, aliases: ['亚当・斯密'] },
+  ]);
+  assert.equal(analyzer.terms().length, 2);
+});
+
+test('读入术语缓存时，以前存下的同一术语的不同写法合并成一条：保留最早那条和它的解释，写回存储，日志记一条"合并重复术语"', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, {
+    items: [
+      cachedTerm('有限的理性', 'Section1.xhtml', 1),
+      cachedTerm('边际效用', 'Section1.xhtml', 2),
+      cachedTerm('有限理性', 'Section2.xhtml', 3),
+      cachedTerm('亚当・斯密', 'Section2.xhtml', 4),
+      // 后面这条自己带着别名：别名一起并过去，和已有写法匹配键相同的不重复记
+      { ...cachedTerm('亚当·斯密', 'Section3.xhtml', 5), aliases: ['亚当 斯密', '亚当・斯密', '', 7] },
+    ],
+  });
+  const { analyzer, events } = setupTrace({ storage });
+  const items = await analyzer.loadTerms();
+  assert.deepEqual(items, [
+    { term: '有限的理性', explain: '解释有限的理性', chapterId: 'Section1.xhtml', at: 1, aliases: ['有限理性'] },
+    { term: '边际效用', explain: '解释边际效用', chapterId: 'Section1.xhtml', at: 2 },
+    { term: '亚当・斯密', explain: '解释亚当・斯密', chapterId: 'Section2.xhtml', at: 4, aliases: ['亚当·斯密', '亚当 斯密'] },
+  ]);
+  assert.deepEqual(storage.map.get(TKEY), { items });
+  const actions = events.filter((e) => e.type === 'action' && e.name === '合并重复术语');
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].detail, '合并了 2 条写法不同的重复术语'); // 只有条数，不含术语名
+});
+
+test('读入术语缓存时没有重复的写法就不写存储，也不记日志；存下的别名照样读回来', async () => {
+  const storage = mockStorage();
+  storage.map.set(TKEY, { items: [{ ...cachedTerm('有限的理性'), aliases: ['有限理性'] }, cachedTerm('边际效用')] });
+  let writes = 0;
+  const set = storage.set.bind(storage);
+  storage.set = async (key, value) => {
+    if (key === TKEY) writes += 1;
+    return set(key, value);
+  };
+  const { analyzer, events } = setupTrace({ storage });
+  const items = await analyzer.loadTerms();
+  assert.deepEqual(items.map((t) => t.aliases), [['有限理性'], undefined]);
+  assert.equal(writes, 0);
+  assert.deepEqual(events, []);
+});
+
 test('清除本章缓存：缓存里这一章解释过的术语一并删掉，别的章的保留，重新分析时可以再解释一次', async () => {
   const storage = mockStorage();
   storage.map.set(TKEY, { items: [cachedTerm('别章术语', 'Section9.xhtml')] });

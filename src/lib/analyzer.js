@@ -12,6 +12,7 @@
 //
 // 术语整本书共用一份缓存（termsKey），一个术语整本书只解释一次：每批发送前，把缓存里出现在本批正文里的术语名
 // 列在这一批的 user 消息里，让模型不再重复解释；模型新给出的术语追加进缓存。session.terms 不再写入。
+// 同一个术语在书里有几种写法时（比如多一个"的"），只存一条，其他写法记成它的别名（见 addTerms）。
 //
 // 补齐式分析：什么时候调用 analyzePending 由侧边栏决定（判断规则见 refill.js），这里只管调用时怎么分析：
 //   holdLastPage 为 true 时，本章已加载的最后一页上、又不在可见页（visiblePageIds）上的候选段落这一次先不分析，
@@ -33,7 +34,8 @@
 //   round-end    一轮结束（正常、出错、会话被清除时提前返回都有）：chapterId、error
 //   request-start  每次请求发出之前：kind（batch、section、checklist）、chapterId、paragraphIds、pageIds、chars、contextChars、supplement、sections
 //   request-end    每次写批次日志时：kind、chapterId、ms、paragraphs、chars、contextChars、usage、ok、error、sections、tops、results
-//   action       清掉碎片结果时（见 coveredResults）：name 为"清掉碎片结果"，detail 是章节 id 和删掉的段落 id
+//   action       清掉碎片结果时（见 coveredResults）：name 为"清掉碎片结果"，detail 是章节 id 和删掉的段落 id；
+//                读入术语缓存时合并了重复的术语（见 normalizeTerms）：name 为"合并重复术语"，detail 只有条数，不含术语名
 //   内容为空时 callModel 里的重试算同一次请求，不单独通知；输出被截断拆成两半时，每一半各发一次请求。
 //
 // session 里记着 promptVersion。读出来的 session 版本与当前 PROMPT_VERSION 不一致（包括没有这个字段的
@@ -41,7 +43,7 @@
 // 存储里的旧数据在下次 persist 时被覆盖。
 
 import { ANALYZE, DEFAULT_SETTINGS, LABEL_IDS, MARK_TYPE_IDS, resultKey, sessionKey, termsKey } from './config.js';
-import { termKey, termsInText } from './points.js';
+import { termKey, termLooseKey, termNamesInText } from './points.js';
 import { PROMPT_VERSION, SYSTEM_PROMPT, buildBatchMessage, buildChecklistMessage, buildSectionTopMessage } from './prompt.js';
 import { heldIds } from './refill.js';
 import { coveredByResult, readySections } from './sections.js';
@@ -433,7 +435,7 @@ export function createAnalyzer({
 }) {
   const sessions = new Map(); // chapterId -> session（内存缓存，与存储保持一致）
   const flows = new Map(); // chapterId -> { promise, rerun, inflight, sectionInflight, queued }
-  let termsCache = null; // 整本书的术语缓存 { items: [{ term, explain, chapterId, at }] }，第一次用到时才从存储读
+  let termsCache = null; // 整本书的术语缓存 { items: [{ term, explain, chapterId, at, aliases? }] }，第一次用到时才从存储读
   let termsLoading = null;
 
   function getFlow(chapterId) {
@@ -474,26 +476,63 @@ export function createAnalyzer({
     trace({ type: 'action', name: '清掉碎片结果', detail: `${chapterId}：${ids.join('、')}（被起点更靠前的整段结果盖住）` });
   }
 
+  // 把 name 记成术语 item 的别名，返回是否记上了。和 item 已有的某个写法匹配键相同（只差末尾括号或大小写）时不记。
+  // 没有别名的术语不带 aliases 字段。
+  function addAlias(item, name) {
+    const key = termKey(name);
+    if (!key) return false;
+    const aliases = Array.isArray(item.aliases) ? item.aliases : [];
+    if ([item.term, ...aliases].some((n) => termKey(n) === key)) return false;
+    item.aliases = [...aliases, name];
+    return true;
+  }
+
+  // 把存储里的术语缓存整理成 { items, merged }：丢掉坏条目；宽松键（termLooseKey）相同的几条合并成一条，
+  // 保留最早的那条和它的解释，后面几条的写法记成它的别名。merged 是合并掉的条数。
+  // v0.27 以前按匹配键去重，"有限的理性"和"有限理性"这样只差一个字的写法会各存一条、各有解释。
   function normalizeTerms(stored) {
     const raw = stored && typeof stored === 'object' && Array.isArray(stored.items) ? stored.items : [];
-    const items = raw
-      .filter((t) => t && typeof t.term === 'string' && t.term && typeof t.explain === 'string' && t.explain)
-      .map((t) => ({
+    const items = [];
+    const byLoose = new Map();
+    let merged = 0;
+    for (const t of raw) {
+      if (!t || typeof t.term !== 'string' || !t.term || typeof t.explain !== 'string' || !t.explain) continue;
+      const aliases = Array.isArray(t.aliases) ? t.aliases.filter((a) => typeof a === 'string' && a) : [];
+      const loose = termLooseKey(t.term);
+      const same = byLoose.get(loose);
+      if (same) {
+        for (const name of [t.term, ...aliases]) addAlias(same, name);
+        merged += 1;
+        continue;
+      }
+      const item = {
         term: t.term,
         explain: t.explain,
         chapterId: typeof t.chapterId === 'string' ? t.chapterId : '',
         at: Number.isFinite(t.at) ? t.at : 0,
-      }));
-    return { items: items.length > ANALYZE.maxTerms ? items.slice(items.length - ANALYZE.maxTerms) : items };
+      };
+      for (const a of aliases) addAlias(item, a);
+      byLoose.set(loose, item);
+      items.push(item);
+    }
+    return { items: items.length > ANALYZE.maxTerms ? items.slice(items.length - ANALYZE.maxTerms) : items, merged };
   }
 
   // 把术语缓存读进内存，同一个 analyzer 里只读一次：并发的两个章节流程共用这一份内存数据。
+  // 读入时合并了重复的术语，就写回存储，并在调试日志里记一条。
   async function loadTerms() {
     if (termsCache) return termsCache.items;
     if (!termsLoading) {
       termsLoading = (async () => {
         const stored = await storage.get(termsKey(bookKey));
-        if (!termsCache) termsCache = normalizeTerms(stored);
+        if (termsCache) return;
+        const { items, merged } = normalizeTerms(stored);
+        termsCache = { items };
+        if (merged > 0) {
+          trace({ type: 'action', name: '合并重复术语', detail: `合并了 ${merged} 条写法不同的重复术语` });
+          // 写回失败不影响这次使用：内存里已经合并好，下次有新术语写存储时会一起写回。
+          await persistTerms().catch((err) => console.warn('[dra] 写回合并后的术语缓存失败', err));
+        }
       })().finally(() => {
         termsLoading = null;
       });
@@ -507,15 +546,23 @@ export function createAnalyzer({
   }
 
   // 把新术语追加进内存里的缓存（调用前缓存必须已经读进来），返回是否有变化。
-  // 匹配键（termKey）已经在缓存里的不再加：一个术语整本书只解释一次。超过上限时丢弃最旧的。
+  // 一个术语整本书只解释一次：宽松键（termLooseKey）已经在缓存里的不再新加一条。写法和那一条已有的写法都不同时
+  // （比如多了或少了一个"的"），记成它的别名，解释仍是最早的那条；之后正文里出现这个写法，侧边栏也显示这一条，
+  // 列给模型的"已解释过的术语"里也有这个写法。超过上限时丢弃最旧的。
   function addTerms(chapterId, terms) {
-    const keys = new Set(termsCache.items.map((t) => termKey(t.term)));
+    const byLoose = new Map(termsCache.items.map((t) => [termLooseKey(t.term), t]));
     let changed = false;
     for (const t of terms) {
-      const key = termKey(t.term);
-      if (!key || keys.has(key)) continue;
-      keys.add(key);
-      termsCache.items.push({ term: t.term, explain: t.explain, chapterId, at: now() });
+      const loose = termLooseKey(t.term);
+      if (!loose) continue;
+      const same = byLoose.get(loose);
+      if (same) {
+        if (addAlias(same, t.term)) changed = true;
+        continue;
+      }
+      const item = { term: t.term, explain: t.explain, chapterId, at: now() };
+      byLoose.set(loose, item);
+      termsCache.items.push(item);
       changed = true;
     }
     const over = termsCache.items.length - ANALYZE.maxTerms;
@@ -746,9 +793,8 @@ export function createAnalyzer({
     // 整本书里已经解释过、并且出现在本批正文里的术语，列在这一批的 user 消息里（不进 SYSTEM_PROMPT，保证前缀固定）
     await loadTerms();
     if (isStale(session)) return; // 等术语缓存的时候这一章被清掉了
-    const knownTerms = termsInText(termsCache.items, texts.map((p) => p.text).join('\n'))
-      .slice(0, ANALYZE.maxKnownTerms)
-      .map((t) => t.term);
+    // 列的是正文里实际出现的写法（别名出现时列别名），模型才认得出来。
+    const knownTerms = termNamesInText(termsCache.items, texts.map((p) => p.text).join('\n')).slice(0, ANALYZE.maxKnownTerms);
     // 已经结束、段落都有着落的小节（本批的段落算有着落）一起列在这一批的消息里，模型在 sectionTop 里给出重点句。
     // 拆半重试时每一半重新计算：只有这一半的段落算有着落，另一半的段落还没有结果。
     const listed = readyFor(session, ctx, ids);

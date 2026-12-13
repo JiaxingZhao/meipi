@@ -314,17 +314,46 @@ export function termKey(term) {
   return lowerAscii(stripped || t);
 }
 
-// 返回匹配键出现在 text 里的术语，保持传入的先后。terms 的每一项至少有 term 字段。
+// 比较两个术语名时额外忽略的字："的"、间隔号、空白、各种连字符和破折号。
+const LOOSE_IGNORED_RE = /[的·・•‧\s\-‐‑–—－]/g;
+
+// 术语的宽松键：在匹配键的基础上再去掉"的"、间隔号、空白和连字符，只用来比较两个术语名是不是同一个术语，
+// 比如"有限的理性"和"有限理性"、"亚当·斯密"和"亚当・斯密"。
+// 不用来在正文里找术语：正文里普通的"X的Y"不能因此被认成术语 XY。去掉之后为空时用匹配键。
+export function termLooseKey(term) {
+  const key = termKey(term);
+  return key.replace(LOOSE_IGNORED_RE, '') || key;
+}
+
+// 一个术语的所有写法：term 在前，后面是 aliases（同一个术语在书里的其他写法，见 analyzer.js 的 addTerms）。
+function termNames(t) {
+  const names = [t.term];
+  if (Array.isArray(t.aliases)) for (const a of t.aliases) if (typeof a === 'string' && a) names.push(a);
+  return names;
+}
+
+// 一个术语在 hay（已经转过小写）里出现的写法：匹配键出现在 hay 里的那些，按 term、别名的先后。
+function namesIn(t, hay) {
+  return termNames(t).filter((name) => {
+    const key = termKey(name);
+    return key && hay.includes(key);
+  });
+}
+
+// 返回出现在 text 里的术语（term 或任何一个别名的匹配键出现在 text 里），保持传入的先后。
+// terms 的每一项至少有 term 字段，可以有 aliases。
 export function termsInText(terms, text) {
   const hay = lowerAscii(String(text ?? ''));
   if (!hay) return [];
-  const out = [];
-  for (const t of terms || []) {
-    if (!t) continue;
-    const key = termKey(t.term);
-    if (key && hay.includes(key)) out.push(t);
-  }
-  return out;
+  return (terms || []).filter((t) => t && namesIn(t, hay).length > 0);
+}
+
+// 和 termsInText 一样找出现在 text 里的术语，但返回的是正文里实际出现的写法（一个术语的几种写法都出现时都列上），
+// 按术语的先后。列给模型的"已解释过的术语"用它：模型看到的名字和正文里的写法一致，才认得出来。
+export function termNamesInText(terms, text) {
+  const hay = lowerAscii(String(text ?? ''));
+  if (!hay) return [];
+  return (terms || []).flatMap((t) => (t ? namesIn(t, hay) : []));
 }
 
 // ---------- 章末判断 ----------

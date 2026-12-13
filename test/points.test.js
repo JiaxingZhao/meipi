@@ -18,7 +18,9 @@ import {
   reasonWithPages,
   sortByMentions,
   termKey,
+  termLooseKey,
   termsInText,
+  termNamesInText,
   lastPageOf,
   leftChapterAtEnd,
   latestSummary,
@@ -628,6 +630,52 @@ test('termsInText：匹配键出现在文字里的术语，括号术语用括号
   assert.deepEqual(termsInText(null, '文字'), []);
   // 空匹配键的术语不会匹配所有文字
   assert.deepEqual(termsInText([{ term: '   ', explain: 'x' }], '任何文字'), []);
+});
+
+test('termLooseKey：在匹配键的基础上再去掉"的"、间隔号、空白和连字符，只差这些的写法宽松键相同', () => {
+  assert.equal(termLooseKey('有限的理性'), '有限理性');
+  assert.equal(termLooseKey('有限理性'), '有限理性');
+  assert.equal(termLooseKey('有限的理性（Bounded Rationality）'), '有限理性'); // 末尾括号照旧去掉
+  for (const name of ['亚当·斯密', '亚当・斯密', '亚当•斯密', '亚当‧斯密', '亚当 斯密', '亚当斯密']) {
+    assert.equal(termLooseKey(name), '亚当斯密', name);
+  }
+  for (const name of ['Self-Interest', 'self interest', 'self‐interest', 'self–interest', 'self—interest', 'self－interest']) {
+    assert.equal(termLooseKey(name), 'selfinterest', name);
+  }
+  // 去掉之后为空时用匹配键，空词仍是空
+  assert.equal(termLooseKey('的'), '的');
+  assert.equal(termLooseKey(' - '), '-');
+  assert.equal(termLooseKey(''), '');
+  assert.equal(termLooseKey(null), '');
+  // 别的字不动：不同的术语宽松键不同
+  assert.notEqual(termLooseKey('有限理性'), termLooseKey('无限理性'));
+});
+
+test('termsInText：术语的别名出现在文字里也算；没有 aliases 或 aliases 里的坏值不影响', () => {
+  const terms = [
+    { term: '有限的理性', explain: 'a', aliases: ['有限理性'] },
+    { term: '边际效用', explain: 'b', aliases: 'x' },
+    { term: '机会成本', explain: 'c', aliases: [null, '', 5] },
+  ];
+  assert.deepEqual(termsInText(terms, '这一节讲有限理性。').map((t) => t.explain), ['a']);
+  assert.deepEqual(termsInText(terms, '这一节讲有限的理性。').map((t) => t.explain), ['a']);
+  assert.deepEqual(termsInText(terms, '边际效用和机会成本').map((t) => t.explain), ['b', 'c']);
+  // 正文里的写法只是宽松键相同、不是任何一种写法时不算出现：宽松键不用来在正文里找术语
+  assert.deepEqual(termsInText([{ term: '有限理性', explain: 'd' }], '这一节讲有限的理性。'), []);
+});
+
+test('termNamesInText：返回正文里实际出现的写法，按术语的先后，一个术语的几种写法都出现时都列上', () => {
+  const terms = [
+    { term: '有限的理性（Bounded Rationality）', explain: 'a', aliases: ['有限理性'] },
+    { term: 'GDP', explain: 'b' },
+    { term: '边际效用', explain: 'c' },
+    null,
+  ];
+  assert.deepEqual(termNamesInText(terms, '先讲有限理性，再讲 gdp。'), ['有限理性', 'GDP']);
+  assert.deepEqual(termNamesInText(terms, '有限的理性，也写作有限理性。'), ['有限的理性（Bounded Rationality）', '有限理性']);
+  assert.deepEqual(termNamesInText(terms, '没有术语'), []);
+  assert.deepEqual(termNamesInText(terms, ''), []);
+  assert.deepEqual(termNamesInText(null, '有限理性'), []);
 });
 
 test('lastPageOf：某一章按书序排最后的页，没有时返回 null', () => {
