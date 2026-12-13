@@ -15,16 +15,19 @@
 //   request-start  请求发出（来自 analyzer，侧边栏另加 visiblePageCount）：kind、chapterId、paragraphIds、pageIds、chars、contextChars、supplement、sections
 //   request-end    请求结束：kind、chapterId、ms、paragraphs、chars、contextChars、usage、ok、error、sections、tops、results
 //   judge          书籍判断：phase（existing、request、done、fail）、suitable、kind、error、ms
-//   action         操作：name、detail
-//   error          错误：chapterId、text
-// 连续相同的操作和错误合并成一条（见 createTraceLog），合并后的那条另有 repeat（一共几次）和 lastAt（最后一次的时间）。
+//   action         操作：name、detail，可选 tally
+//   error          错误：chapterId、text，可选 tally
+// 操作和错误都可以带 tally：分类计数用的一小段文字（比如"拿不到快照"是什么事件触发的）。
+// 连续的同一件事合并成一条（见 createTraceLog），判断是不是同一件事时不看 tally；
+// 合并后的那条另有 repeat（一共几次）、lastAt（最后一次的时间），带过 tally 的还有 tallies（按 tally 分别计数），没有 tally 字段。
 
 // 只有操作和错误会合并：同一件事反复失败时（比如一直拿不到快照）不至于把日志挤满。
 // 翻页、请求这些事件各有自己的序号或耗时，合并了反而看不出先后。
 const MERGE_TYPES = new Set(['action', 'error']);
-const META_KEYS = new Set(['at', 'repeat', 'lastAt']);
+const META_KEYS = new Set(['at', 'repeat', 'lastAt', 'tally', 'tallies']);
+const NO_TALLY = '未注明'; // 合并的几次里有的带 tally、有的不带时，不带的记在这一项下
 
-// 除了时间和合并计数，类型和其余字段都相同。字段值只比较字符串、数字这类简单值，操作和错误的字段都是这样。
+// 除了时间、合并计数和 tally，类型和其余字段都相同。字段值只比较字符串、数字这类简单值，操作和错误的字段都是这样。
 function sameEvent(a, b) {
   if (a.type !== b.type) return false;
   const keysA = Object.keys(a).filter((k) => !META_KEYS.has(k));
@@ -33,9 +36,26 @@ function sameEvent(a, b) {
   return keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k]);
 }
 
+const tallyOf = (e) => (typeof e.tally === 'string' && e.tally.trim() ? e.tally.trim() : null);
+
+// 合并时的分类计数：[[tally, 次数], ...]，按第一次出现的先后排。这一串里都没带过 tally 时返回 null。
+function mergedTallies(last, entry) {
+  const next = tallyOf(entry);
+  let pairs;
+  if (Array.isArray(last.tallies)) pairs = last.tallies.map(([k, n]) => [k, n]);
+  else if (tallyOf(last) || next) pairs = [[tallyOf(last) || NO_TALLY, last.repeat || 1]];
+  else return null;
+  const key = next || NO_TALLY;
+  const hit = pairs.find((p) => p[0] === key);
+  if (hit) hit[1] += 1;
+  else pairs.push([key, 1]);
+  return pairs;
+}
+
 // 环形缓冲：超过 max 条时丢掉最旧的。
-//   add(type, data)  记一条，返回这一条。操作和错误如果和上一条完全相同，不新增，
-//                    而是把上一条换成 repeat 加一、lastAt 改成现在的新对象，返回它；之前 list() 拿到的副本不受影响。
+//   add(type, data)  记一条，返回这一条。操作和错误如果和上一条是同一件事（除了 tally 都相同），不新增，
+//                    而是把上一条换成 repeat 加一、lastAt 改成现在、tallies 加上这一次的新对象，返回它；
+//                    之前 list() 拿到的副本不受影响。
 //   clear()          清空，丢弃计数和起始时间一起重置
 //   list()           全部记录（副本），从早到晚
 //   dropped()        清空以来因为超过上限丢掉了几条
@@ -50,9 +70,15 @@ export function createTraceLog({ max = 300, now = () => Date.now() } = {}) {
       const entry = { at: now(), type, ...(data && typeof data === 'object' ? data : {}) };
       delete entry.repeat;
       delete entry.lastAt;
+      delete entry.tallies;
+      if (tallyOf(entry)) entry.tally = tallyOf(entry);
+      else delete entry.tally;
       const last = entries[entries.length - 1];
       if (last && MERGE_TYPES.has(type) && sameEvent(last, entry)) {
         const merged = { ...last, repeat: (last.repeat || 1) + 1, lastAt: entry.at };
+        const tallies = mergedTallies(last, entry);
+        delete merged.tally;
+        if (tallies) merged.tallies = tallies;
         entries[entries.length - 1] = merged;
         return merged;
       }
@@ -364,7 +390,8 @@ function statsText(s) {
 //   now：现在的时间（毫秒）。
 //   secrets：要从整段文字里替换掉的串（API key），见 redactSecrets。
 // 每条事件一行：HH:MM:SS.mmm  +和上一条的间隔秒数  [类型] 内容，第一条的间隔是 +0.0s。
-// 合并过的事件（repeat 大于 1）行尾写"连续 N 次，最后一次在几点"，下一条的间隔从最后一次算起。
+// 合并过的事件（repeat 大于 1）行尾写"连续 N 次，最后一次在几点"，有分类计数时接着写每类几次；
+// 下一条的间隔从最后一次算起。没合并、带 tally 的事件行尾写"（tally）"。
 export function formatTrace({ header = [], entries = [], stats, now = Date.now(), secrets = [] } = {}) {
   const list = Array.isArray(entries) ? entries : [];
   const lines = [...(Array.isArray(header) ? header : []).map((x) => clip(x, 400)), '', statsText(stats || flipStats(list, now)), '', '时间线（从早到晚）：'];
@@ -375,8 +402,18 @@ export function formatTrace({ header = [], entries = [], stats, now = Date.now()
     const repeated = e.repeat > 1 && Number.isFinite(e.lastAt);
     prev = repeated ? e.lastAt : e.at;
     const label = LABELS[e.type] || text(e.type);
-    const tail = repeated ? `（连续 ${e.repeat} 次，最后一次 ${clockText(e.lastAt)}）` : '';
-    lines.push(`${clockText(e.at)}  +${gap.toFixed(1)}s  [${label}] ${eventText(e)}${tail}`);
+    lines.push(`${clockText(e.at)}  +${gap.toFixed(1)}s  [${label}] ${eventText(e)}${mergeTail(e, repeated)}`);
   }
   return redactSecrets(lines.join('\n'), secrets);
+}
+
+function mergeTail(e, repeated) {
+  if (!repeated) return typeof e.tally === 'string' && e.tally.trim() ? `（${clip(e.tally, 60)}）` : '';
+  const counts = Array.isArray(e.tallies)
+    ? e.tallies
+        .filter((p) => Array.isArray(p) && p.length === 2)
+        .map(([k, n]) => `${clip(k, 60)} ${num(n)} 次`)
+        .join('，')
+    : '';
+  return `（连续 ${e.repeat} 次，最后一次 ${clockText(e.lastAt)}${counts ? `；${counts}` : ''}）`;
 }

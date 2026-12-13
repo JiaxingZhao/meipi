@@ -1100,13 +1100,13 @@ async function requestSnapshot(reason) {
     scheduleJudge();
   } catch (err) {
     // 拿不到快照：标签页换成了别的站点，或内容脚本没有加载。丢掉旧页面的数据，免得界面上还显示上一本书。
-    // 日志里不写网址和标签页 id，只写原因和是不是得到的页面，同一种情况连续出现时会合并成一条（见 trace.js）。
+    // 日志里不写网址和标签页 id，只写是不是得到的页面和错误文字；触发原因放在 tally 里，
+    // 连续失败时不管原因是否相同都合并成一条，按原因分别计数（见 trace.js）。
     const dedao = isDedao(state.tab.url);
     trace('action', {
       name: '拿不到快照',
-      detail: `${REFRESH_REASONS[reason] || reason || '-'}；${dedao ? '得到的页面，但没有插件脚本' : '不是得到的页面'}；${
-        err && err.message ? err.message : err
-      }`,
+      detail: `${dedao ? '得到的页面，但没有插件脚本' : '不是得到的页面'}；${err && err.message ? err.message : err}`,
+      tally: REFRESH_REASONS[reason] || reason || '-',
     });
     state.book = null;
     resetBookData();

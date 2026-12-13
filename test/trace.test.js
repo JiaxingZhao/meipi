@@ -130,6 +130,54 @@ test('createTraceLog：合并时换成新对象，之前 list() 拿到的记录�
   assert.equal(log.dropped(), 1);
 });
 
+test('createTraceLog：tally 不同也算同一件事，合并后按 tally 分别计数，按第一次出现的先后排', () => {
+  const now = clock(T0);
+  const log = createTraceLog({ now });
+  const fail = (tally) => log.add('action', { name: '拿不到快照', detail: '不是得到的页面；Receiving end does not exist.', tally });
+  const single = fail('切换标签页');
+  assert.equal(single.tally, '切换标签页');
+  assert.equal(single.tallies, undefined);
+  // 实际浏览别的网站时：切换标签页和页面加载完成交替出现
+  for (const [i, t] of ['页面加载完成', '切换标签页', '页面加载完成', '页面加载完成', '切换标签页'].entries()) {
+    now.set(T0 + (i + 1) * 1000);
+    fail(t);
+  }
+  const [e] = log.list();
+  assert.equal(log.list().length, 1);
+  assert.equal(e.repeat, 6);
+  assert.equal(e.lastAt, T0 + 5000);
+  assert.equal(e.tally, undefined);
+  assert.deepEqual(e.tallies, [['切换标签页', 3], ['页面加载完成', 3]]);
+  // 错误文字不同时不合并
+  log.add('action', { name: '拿不到快照', detail: '不是得到的页面；内容脚本没有返回数据', tally: '切换标签页' });
+  assert.equal(log.list().length, 2);
+});
+
+test('createTraceLog：合并的几次有的带 tally 有的不带，不带的记在"未注明"下；都不带时没有 tallies；空白 tally 当作没有', () => {
+  const log = createTraceLog();
+  log.add('action', { name: 'a' });
+  log.add('action', { name: 'a' });
+  log.add('action', { name: 'a', tally: '切换标签页' });
+  log.add('action', { name: 'a', tally: '  ' });
+  assert.deepEqual(log.list()[0].tallies, [['未注明', 3], ['切换标签页', 1]]);
+  assert.equal(log.list()[0].repeat, 4);
+
+  const l2 = createTraceLog();
+  l2.add('error', { chapterId: 'c', text: '超时' });
+  l2.add('error', { chapterId: 'c', text: '超时' });
+  assert.equal(l2.list()[0].tallies, undefined);
+  const blank = l2.add('error', { chapterId: 'd', text: '超时', tally: ' ' });
+  assert.equal(blank.tally, undefined);
+  const trimmed = l2.add('action', { name: 'x', tally: ' 打开侧边栏 ', tallies: [['伪造', 9]] }); // 调用方传的 tallies 不算数
+  assert.equal(trimmed.tally, '打开侧边栏');
+  assert.equal(trimmed.tallies, undefined);
+  // 翻页这类不合并的事件带 tally 也只是原样记下
+  const p1 = l2.add('pages', { chapterId: 'c', tally: 't' });
+  l2.add('pages', { chapterId: 'c', tally: 't' });
+  assert.equal(p1.tally, 't');
+  assert.equal(l2.list().length, 5); // 合并的错误 c、错误 d、操作 x、两条页加载
+});
+
 // ---------- visibleProgress ----------
 
 // 5 个段落：标题、三个正文、一个半截结尾。页：A 上有 h 和 p1，B 上有 p2 和 p3，C 上有 p4。
@@ -321,6 +369,29 @@ test('formatTrace：合并过的事件写连续几次和最后一次的时间，
     '09:30:05.123  +0.0s  [操作] 拿不到快照：切换标签页（连续 4 次，最后一次 09:30:35.123）',
     '09:30:37.623  +2.5s  [操作] 读到书：书 key k',
     '09:30:45.123  +7.5s  [操作] 高亮：开',
+  ]);
+});
+
+test('formatTrace：合并过的行尾接着写每类几次；没合并、带 tally 的写在括号里；从记录到整理成文字走一遍', () => {
+  const now = clock(at(0));
+  const log = createTraceLog({ now });
+  const detail = '不是得到的页面；Receiving end does not exist.';
+  log.add('action', { name: '拿不到快照', detail, tally: '打开侧边栏' });
+  now.set(at(1));
+  log.add('action', { name: '读到书', detail: '书 key k' });
+  for (const [i, t] of ['切换标签页', '页面加载完成', '切换标签页'].entries()) {
+    now.set(at(10 + i * 5));
+    log.add('action', { name: '拿不到快照', detail, tally: t });
+  }
+  now.set(at(26));
+  log.add('error', { chapterId: 'c', text: '超时' });
+  now.set(at(27));
+  log.add('error', { chapterId: 'c', text: '超时' }); // 都没带 tally，只写次数
+  assert.deepEqual(lines(formatTrace({ entries: log.list(), now: at(30) })).slice(-4), [
+    '09:30:05.123  +0.0s  [操作] 拿不到快照：不是得到的页面；Receiving end does not exist.（打开侧边栏）',
+    '09:30:06.123  +1.0s  [操作] 读到书：书 key k',
+    '09:30:15.123  +9.0s  [操作] 拿不到快照：不是得到的页面；Receiving end does not exist.（连续 3 次，最后一次 09:30:25.123；切换标签页 2 次，页面加载完成 1 次）',
+    '09:30:31.123  +6.0s  [错误] 章 c：超时（连续 2 次，最后一次 09:30:32.123）', // 间隔从上一条的最后一次（09:30:25.123）算起
   ]);
 });
 
